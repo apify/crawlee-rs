@@ -255,7 +255,7 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 
 - **HTTP crawling:**
   - `FileDownload`, and streaming a response body inside a handler;
-  - a pluggable `DOMParser` (`DOMCrawler`), and parsing XML responses in XML mode;
+  - a pluggable `DOMParser` (`DOMCrawler`);
   - HTML traversal (`parent`, `children`, `closest`, `siblings`, …) and jQuery pseudo-selectors
     such as `:contains`;
   - `sendRequest` defaults (the current request) and its options (`form`, `json`,
