@@ -218,7 +218,8 @@ const DEDUP_CACHE_MAX_SLOTS: usize = 1 << 22;
 /// whenever it is 3/4 full, keeping every key, up to [`DEDUP_CACHE_MAX_SLOTS`]. From there a new
 /// key replaces the one in its slot, so the table stays at most 3/4 full and a lookup a short
 /// probe. A fingerprint collision would make the cache report an unseen request as present; with
-/// 63-bit fingerprints, that is a chance of about 2^-63 a lookup.
+/// 63-bit fingerprints and n keys cached, that is a chance of about n × 2^-63 a lookup (about
+/// 2^-41 at 3M keys).
 struct DedupCache {
     /// Empty slots are zero. A power of two long, or empty before the first add.
     slots: Box<[u64]>,

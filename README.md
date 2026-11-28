@@ -73,8 +73,8 @@ duplicates). Concurrency is pinned (min = max) in both, and storage is in memory
 
 | Crate | Crawlee for JS counterpart | Contents |
 |---|---|---|
-| `crawlee` | `crawlee` | Re-exports everything below |
-| `crawlee-utils` | `@crawlee/utils`, `@apify/utilities` | `normalize_url`, enqueue strategies, public-suffix domains, glob/regex URL filters, streaming link extraction (`lol_html`), HTML attribute entity decoding, charset prescan, robots.txt and sitemap parsing, `Retry-After` |
+| `crawlee` | `crawlee` | Re-exports the crates below as modules (`crawlee::basic`, `crawlee::http`, …) and their main types at the top level. `crawlee-impit` is not included; add it as a dependency of its own |
+| `crawlee-utils` | Part of `@crawlee/utils`, `@apify/utilities` | `normalize_url`, enqueue strategies, public-suffix domains, glob/regex URL filters, streaming link extraction (`lol_html`), HTML attribute entity decoding, charset prescan, robots.txt and sitemap parsing, `Retry-After`. The social-handle, `htmlToText`, Open Graph and microdata helpers are not ported yet |
 | `crawlee-core` | `@crawlee/core`, `@crawlee/types`, `@crawlee/fs-storage` | `Request` (with the JS wire format), `Dataset`, `KeyValueStore`, `RequestQueue`, `RequestList`, the 4-trait `StorageBackend` contract, the file-system and in-memory backends, request-scoped `StorageTransaction`, `Configuration` (`CRAWLEE_*` variables, `crawlee.json`), `RequestLoader` / `RequestManagerTandem`, `EventManager`, `RecoverableState`, system info (cgroup-aware), `Services` |
 | `crawlee-http-client` | `@crawlee/http-client` | The `HttpClient` / `Transport` traits, the shared redirect and cookie logic, a reqwest transport |
 | `crawlee-basic` | `@crawlee/basic` | `BasicCrawler`: task loop, retries and error classification, sessions and proxies, router, statistics, `enqueue_urls` filtering, the typed context pipeline, autoscaling (`ConcurrencySystem`, `SystemStatus`, load signals), robots.txt, `Sitemap` / `SitemapRequestLoader`, `ThrottlingRequestManager` |
@@ -100,8 +100,9 @@ storage/
 - **Restarts.** A request queue keeps its handled requests across runs. With
   `CRAWLEE_PURGE_ON_START=false`, a crawl resumes where it stopped.
 - **Settings:** `CRAWLEE_STORAGE_DIR`, `CRAWLEE_PURGE_ON_START`, `CRAWLEE_PERSIST_STORAGE`
-  (`false` keeps everything in memory), `CRAWLEE_INTERNAL_TIMEOUT`, or the same keys in
-  `crawlee.json`.
+  (`false` keeps everything in memory), `CRAWLEE_INTERNAL_TIMEOUT`. The same settings can go in
+  `crawlee.json` under camelCase keys, as in JS: `storageDir`, `purgeOnStart`, `persistStorage`,
+  `internalTimeoutMillis`. The environment wins over the file.
 - **In code:** `Services::from_configuration(...)`, or `Services::in_memory()` for tests.
 - **One instance per storage.** `Services::open_dataset` (and the other `open_*`) returns the
   instance already open for the same id, name or alias, as `StorageInstanceManager` does in JS.
@@ -184,7 +185,12 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
     handler (or `error_handler`) makes to the request are therefore kept for the retry, as in JS.
   - This works even when the handler times out or panics.
 - **Transactions.** Storage writes made through the context are journaled and applied only when
-  the handler succeeds, as in v4.
+  the handler succeeds, as with v4's default policy.
+  - Dataset items and key-value records are journaled. Requests are added to the queue right
+    away, as with v4's `writeThrough` queue policy.
+  - Not ported yet: turning transactions off (`transactionalStorage: false`), the `deferred` queue
+    policy and the commit timeout. `after_storage_commit` callbacks are synchronous, get no error
+    and run only after a successful commit.
   - Items are serialized once, when pushed, into `RawValue` bytes. There is no `structuredClone`
     step, and a backend (such as a future Apify one) can send those bytes as they are.
 - **HTML without `unsafe`.**
@@ -244,6 +250,43 @@ These are planned in this order, following `docs/plan.md`:
    both implementations against the fixture server, comparing their outputs. Today the two are
    compared function by function (golden files) and by benchmark.
 2. **Later:** browser and adaptive crawlers.
+
+Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
+
+- **HTTP crawling:**
+  - `FileDownload`, and streaming a response body inside a handler;
+  - a pluggable `DOMParser` (`DOMCrawler`), and parsing XML responses in XML mode;
+  - HTML traversal (`parent`, `children`, `closest`, `siblings`, …) and jQuery pseudo-selectors
+    such as `:contains`;
+  - `sendRequest` defaults (the current request) and its options (`form`, `json`,
+    `searchParams`, auth, per-call proxy, cookie jar and timeout);
+  - the impit options `http3`, `ignoreTlsErrors`, default headers and `localAddress`.
+- **Crawler:**
+  - the `transactionalStorage` options;
+  - `ErrorSnapshotter`;
+  - the `Statistics` options (`logIntervalSecs`, `logMessage`, `persistenceOptions`,
+    `keyValueStore`, `stateExtension`);
+  - the options of `run()`;
+  - the crawler's `pushData`, `getData`, `getDataset` and `teardown`, and CSV in `export_data`;
+  - `Router.use()` middlewares, and validating `userData` when requests are added;
+  - `sessionId` and `skipNavigation` in `EnqueueLinksOptions`;
+  - the `SessionPool` options `persistStateKey` and `persistStateKeyValueStoreId`, and
+    `newSession()`;
+  - async `newUrlFunction` and `createSessionFunction`;
+  - the context's `id`, `getKeyValueStore()` and `registerDeferredCleanup()`;
+  - `maybeRunIntervalSecs` and `taskTimeoutSecs` in `taskLoopOptions`;
+  - `requestManagerOpener` in `ThrottlingRequestManager`.
+- **Storage and configuration:**
+  - `CRAWLEE_LOG_LEVEL`;
+  - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
+    `persistenceTimeoutMillis`;
+  - the key-value store's `values`, `entries` and `forEachKey`;
+  - `useState` with a named store, and `purgeDefaultStorages()`.
+- **Utilities:**
+  - the social-handle helpers, `htmlToText`, `parseOpenGraph` and `extractMicrodata`;
+  - `discoverValidSitemaps`, `Sitemap.fromXmlString` and the nested-sitemap options;
+  - public `extractUrls` and `downloadListOfUrls`.
+- **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs
 crawlers as Actors on the Apify platform.
