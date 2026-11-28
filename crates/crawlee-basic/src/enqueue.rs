@@ -1,5 +1,5 @@
 //! Adding requests the way `crawler.addRequests()` of Crawlee for JS does: depth limits,
-//! robots.txt, strategy and pattern filtering, transforms and the `max_requests_per_crawl`
+//! pattern and strategy filtering, robots.txt, transforms and the `max_requests_per_crawl`
 //! budget. `enqueue_links` is the same, for the links found on a page.
 
 use std::future::Future;
@@ -390,7 +390,7 @@ impl CrawlerShared {
         }
     }
 
-    /// `crawler.addRequests()`: filters `requests` by depth, robots.txt, patterns, strategy and
+    /// `crawler.addRequests()`: filters `requests` by depth, patterns, strategy, robots.txt and
     /// transform, then adds them in batches within the `max_requests_per_crawl` budget. Returns
     /// the result of the add and the skipped requests, already reported.
     pub(crate) async fn add_requests_filtered(
@@ -426,10 +426,6 @@ impl CrawlerShared {
                 skipped.push((request, SkipReason::Depth));
                 continue;
             }
-            if !self.is_allowed_by_robots(&request.url).await {
-                skipped.push((request, SkipReason::RobotsTxt));
-                continue;
-            }
             let in_strategy = options.base_url.as_ref().is_none_or(|base| {
                 Url::parse(&request.url).is_ok_and(|url| {
                     matches!(url.scheme(), "http" | "https") && matches_enqueue_strategy(strategy, &url, base)
@@ -437,6 +433,11 @@ impl CrawlerShared {
             });
             if !filter.is_allowed(&request.url) || !in_strategy {
                 skipped.push((request, SkipReason::Filters));
+                continue;
+            }
+            // After the filters, as in JS: the check may fetch the robots.txt of the request's origin.
+            if !self.is_allowed_by_robots(&request.url).await {
+                skipped.push((request, SkipReason::RobotsTxt));
                 continue;
             }
             let request = match &options.transform {

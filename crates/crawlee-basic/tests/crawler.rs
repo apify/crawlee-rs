@@ -1044,6 +1044,58 @@ async fn context_add_requests_skips_what_is_too_deep_disallowed_or_filtered_out(
     assert!(skipped.contains(&("https://a.dev/level/2".to_owned(), Depth)), "{skipped:?}");
 }
 
+/// Like [`RobotsClient`], and records the origins whose robots.txt was fetched.
+struct CountingRobotsClient(Arc<Mutex<Vec<String>>>);
+
+#[async_trait::async_trait]
+impl crawlee_http_client::HttpClient for CountingRobotsClient {
+    async fn send_request(
+        &self,
+        request: crawlee_http_client::HttpRequest,
+        options: &crawlee_http_client::SendOptions,
+    ) -> Result<crawlee_http_client::HttpResponse, crawlee_http_client::HttpClientError> {
+        if request.url.path() == "/robots.txt" {
+            self.0.lock().push(request.url.origin().ascii_serialization());
+        }
+        RobotsClient.send_request(request, options).await
+    }
+}
+
+#[tokio::test]
+async fn robots_txt_is_checked_after_the_filters() {
+    // As in JS: the filters run first, so a request they drop never fetches the robots.txt of its
+    // origin, and is reported as filtered even when robots.txt would disallow it too.
+    let (skipped, on_skipped) = skip_log();
+    let fetched = Arc::new(Mutex::new(Vec::new()));
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .respect_robots_txt(true)
+        .http_client(Arc::new(CountingRobotsClient(fetched.clone())))
+        .on_skipped_request(on_skipped)
+        .request_handler(|ctx: BasicContext| async move {
+            if ctx.request().crawl_depth() == 0 {
+                let options = crawlee_basic::CrawlerAddRequestsOptions::new()
+                    .exclude(["https://other.dev/**", "https://a.dev/private/excluded"]);
+                ctx.add_requests_with_options(
+                    ["https://other.dev/page", "https://a.dev/private/excluded", "https://a.dev/private/kept"],
+                    options,
+                )
+                .await?;
+            }
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(*fetched.lock(), ["https://a.dev"], "no robots.txt fetched for a filtered-out origin");
+    let skipped = skipped.lock().clone();
+    use crawlee_basic::SkipReason::{Filters, RobotsTxt};
+    assert!(skipped.contains(&("https://other.dev/page".to_owned(), Filters)), "{skipped:?}");
+    assert!(skipped.contains(&("https://a.dev/private/excluded".to_owned(), Filters)), "{skipped:?}");
+    assert!(skipped.contains(&("https://a.dev/private/kept".to_owned(), RobotsTxt)), "{skipped:?}");
+}
+
 /// A request queue that answers fetches after a delay, like a remote one.
 struct SlowFetches(crawlee_core::RequestQueue);
 
