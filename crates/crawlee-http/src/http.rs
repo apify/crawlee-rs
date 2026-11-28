@@ -229,6 +229,12 @@ impl ContentType {
         matches!(self.mime.as_str(), MIME_HTML | MIME_XHTML | MIME_XML | MIME_TEXT_XML)
     }
 
+    /// Whether the document is parsed in XML mode: any type that contains `xml`, XHTML included,
+    /// as `CheerioCrawler` decides `xmlMode`.
+    pub fn parses_as_xml(&self) -> bool {
+        self.mime.contains("xml")
+    }
+
     pub fn is_xml(&self) -> bool {
         self.mime.contains("xml") && self.mime != MIME_XHTML
     }
@@ -530,9 +536,10 @@ impl HttpContext {
         F: FnOnce(&Document) -> R + Send + 'static,
         R: Send + 'static,
     {
-        let body = self.response(member)?.body.clone();
+        let response = self.response(member)?;
+        let (body, xml) = (response.body.clone(), response.content_type.parses_as_xml());
         let slot = self.document.clone();
-        Ok(tokio::task::spawn_blocking(move || crate::html::with_document(&body, &slot, f)).await?)
+        Ok(tokio::task::spawn_blocking(move || crate::html::with_document(&body, xml, &slot, f)).await?)
     }
 
     /// The body decoded with the response's encoding. Valid UTF-8 is not copied.

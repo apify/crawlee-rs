@@ -59,6 +59,8 @@ tracing = "0.1"
 url = "2"
 web_atoms = "0.2"
 uuid = { version = "1", features = ["v4"] }
+# The XML parser of html5ever, building the same `scraper` DOM; keep its version with scraper's html5ever.
+xml5ever = "0.39"
 
 # dev
 axum = "0.8"

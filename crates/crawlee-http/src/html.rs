@@ -76,6 +76,19 @@ impl Document {
         Document { html: scraper::Html::parse_fragment(html) }
     }
 
+    /// Parses `xml` as XML, as cheerio's `xmlMode` does: tag names keep their case, CDATA is
+    /// text, and no element is void, so `<link>` in a feed keeps its content.
+    pub fn parse_xml(xml: &str) -> Self {
+        use xml5ever::tendril::TendrilSink;
+        let sink = scraper::HtmlTreeSink::new(scraper::Html::new_document());
+        Document { html: xml5ever::driver::parse_document(sink, Default::default()).one(xml) }
+    }
+
+    /// Parses `text` as [XML](Self::parse_xml) when `xml` is set, as HTML otherwise.
+    pub(crate) fn parse_as(text: &str, xml: bool) -> Self {
+        if xml { Document::parse_xml(text) } else { Document::parse(text) }
+    }
+
     /// Every element matching `css`, in document order.
     pub fn select(&self, css: &str) -> Result<Selection<'_>, SelectorError> {
         let selector = compiled_selector(css)?;
@@ -236,9 +249,14 @@ impl CrawlingContext for HtmlContext {
     }
 }
 
-pub(crate) fn with_document<R>(body: &Body, slot: &Mutex<Option<Document>>, f: impl FnOnce(&Document) -> R) -> R {
+pub(crate) fn with_document<R>(
+    body: &Body,
+    xml: bool,
+    slot: &Mutex<Option<Document>>,
+    f: impl FnOnce(&Document) -> R,
+) -> R {
     let mut slot = slot.lock();
-    let document = slot.get_or_insert_with(|| Document::parse(body.text()));
+    let document = slot.get_or_insert_with(|| Document::parse_as(body.text(), xml));
     f(document)
 }
 
@@ -266,7 +284,8 @@ impl HtmlContext {
     /// Like [`with_html`](Self::with_html), but on the current thread. Fine for small pages;
     /// large documents are better parsed with `with_html`.
     pub fn with_html_inline<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
-        with_document(self.http.body_handle(), self.http.document_slot(), f)
+        let xml = self.http.content_type().parses_as_xml();
+        with_document(self.http.body_handle(), xml, self.http.document_slot(), f)
     }
 
     /// Absolute URLs of the `href`s of elements matching `selector` (default `a`), honoring
@@ -282,7 +301,8 @@ impl HtmlContext {
         let selector = selector.unwrap_or(DEFAULT_LINK_SELECTOR).to_owned();
         let base = self.http.url().clone();
 
-        if is_streaming_selector(&selector) {
+        // The streaming extractor tokenizes HTML; XML goes through its DOM, as in JS.
+        if is_streaming_selector(&selector) && !self.http.content_type().parses_as_xml() {
             // Streaming extraction: no DOM, linear time.
             return match extract_links(self.http.text().as_bytes(), &selector, &base) {
                 Ok(links) => Ok(links),
@@ -368,6 +388,15 @@ impl HtmlCrawler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_names_with_a_prefix_match_by_their_local_name() {
+        let doc = Document::parse_xml(
+            r#"<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><item><dc:creator>Ann</dc:creator></item></rss>"#,
+        );
+        assert_eq!(doc.select("creator").unwrap().map(|el| el.text()), ["Ann"]);
+        assert_eq!(doc.select(r"dc\:creator").unwrap().len(), 0, "unlike cheerio's XML mode");
+    }
 
     #[test]
     fn document_facade() {

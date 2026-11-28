@@ -93,6 +93,9 @@ Differences that make runs faster or waits shorter without doing less work.
     on malformed markup, and `<template>` contents are not part of the scraper DOM.
   - Streaming link extraction does match htmlparser2 on every golden case. That includes
     `<noscript>` links, which are re-scanned for this reason.
+- **XML responses.** A content type that contains `xml` (XHTML included) is parsed as XML, as
+  `CheerioCrawler` does with `xmlMode`, by xml5ever. It resolves namespace prefixes, so
+  `<dc:creator>` matches the selector `creator`, where cheerio matches it as `dc\:creator`.
 - **Globs.**
   - Matched by `globset`, not `minimatch`, in both cases case-insensitively.
   - A `*` also matches segments that start with a dot, which `minimatch` does not do by default.
