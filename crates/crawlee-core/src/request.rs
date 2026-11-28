@@ -501,6 +501,48 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// A string as it is, a number or a boolean as JS would print it; `None` for anything else, such
+/// as the `null`s other implementations leave in `errorMessages`.
+fn scalar_text(value: Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text),
+        Value::Number(_) | Value::Bool(_) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+/// `userData.__crawlee`. A field of another type than crawlee-rs expects (written by another
+/// implementation, or by hand) does not fail the request: it is kept in
+/// [`extra`](CrawleeRequestData::extra) as it was, so it survives a round trip, and the other
+/// fields are read.
+fn crawlee_request_data(bag: Map<String, Value>) -> CrawleeRequestData {
+    let bag = Value::Object(bag);
+    if let Ok(data) = CrawleeRequestData::deserialize(&bag) {
+        return data;
+    }
+    let Value::Object(bag) = bag else { unreachable!("built as an object above") };
+    let mut data = CrawleeRequestData::default();
+    for (key, value) in bag {
+        let single = Value::Object(Map::from_iter([(key.clone(), value)]));
+        match CrawleeRequestData::deserialize(&single) {
+            Ok(field) => {
+                data.skip_navigation = data.skip_navigation.or(field.skip_navigation);
+                data.crawl_depth = data.crawl_depth.or(field.crawl_depth);
+                data.session_id = data.session_id.or(field.session_id);
+                data.max_retries = data.max_retries.or(field.max_retries);
+                data.enqueue_strategy = data.enqueue_strategy.or(field.enqueue_strategy);
+                data.state = data.state.or(field.state);
+                data.extra.extend(field.extra);
+            }
+            Err(_) => {
+                let Value::Object(single) = single else { unreachable!("built as an object above") };
+                data.extra.extend(single);
+            }
+        }
+    }
+    data
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RequestWire {
@@ -516,10 +558,12 @@ struct RequestWire {
     no_retry: bool,
     #[serde(default, deserialize_with = "null_as_default")]
     retry_count: u32,
+    /// Entries are not checked, as in JS: persisted requests can hold `null`s there.
     #[serde(default, deserialize_with = "null_as_default")]
-    error_messages: Vec<String>,
+    error_messages: Vec<Value>,
+    /// Values are not checked, as in JS.
     #[serde(default, deserialize_with = "null_as_default")]
-    headers: IndexMap<String, String>,
+    headers: Map<String, Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     user_data: Map<String, Value>,
     #[serde(default)]
@@ -532,7 +576,7 @@ impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut wire = RequestWire::deserialize(deserializer)?;
         let crawlee = match wire.user_data.remove("__crawlee") {
-            Some(bag @ Value::Object(_)) => serde_json::from_value(bag).map_err(serde::de::Error::custom)?,
+            Some(Value::Object(bag)) => crawlee_request_data(bag),
             _ => CrawleeRequestData::default(),
         };
         Ok(Request {
@@ -541,12 +585,12 @@ impl<'de> Deserialize<'de> for Request {
             unique_key: wire.unique_key,
             method: wire.method.to_ascii_uppercase(),
             payload: wire.payload,
-            headers: wire.headers,
+            headers: wire.headers.into_iter().filter_map(|(name, value)| Some((name, scalar_text(value)?))).collect(),
             user_data: wire.user_data,
             crawlee,
             no_retry: wire.no_retry,
             retry_count: wire.retry_count,
-            error_messages: wire.error_messages,
+            error_messages: wire.error_messages.into_iter().filter_map(scalar_text).collect(),
             loaded_url: wire.loaded_url,
             handled_at: wire.handled_at,
         })
@@ -557,6 +601,30 @@ impl<'de> Deserialize<'de> for Request {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn stored_requests_of_other_implementations_are_read_leniently() {
+        // JS checks only that `errorMessages` is an array and `headers` an object (#4087).
+        let stored = json!({
+            "url": "https://example.com/",
+            "uniqueKey": "https://example.com",
+            "errorMessages": ["first", null, 42],
+            "headers": { "Accept": "text/html", "X-Count": 3, "X-Null": null },
+            "userData": { "__crawlee": { "crawlDepth": "2", "sessionId": "s1", "custom": true } },
+        });
+        let request: Request = serde_json::from_value(stored).unwrap();
+        assert_eq!(request.error_messages, ["first", "42"]);
+        assert_eq!(
+            request.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(),
+            [("Accept", "text/html"), ("X-Count", "3")]
+        );
+        assert_eq!(request.crawlee.session_id.as_deref(), Some("s1"));
+        assert_eq!(request.crawlee.crawl_depth, None, "not a number");
+
+        // A Crawlee value of another type is kept as it was, for the implementation that wrote it.
+        let written = serde_json::to_value(&request).unwrap();
+        assert_eq!(written["userData"]["__crawlee"], json!({ "sessionId": "s1", "crawlDepth": "2", "custom": true }));
+    }
 
     #[test]
     fn unique_keys() {

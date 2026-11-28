@@ -119,6 +119,11 @@ Differences that make runs faster or waits shorter without doing less work.
   of the proxy URL, as `decodeURIComponent` does. Where that throws, nothing fails: a text whose
   escapes do not decode to UTF-8 (such as `%FF`) is kept as it is, and a `%` not followed by two
   hex digits stays a `%`.
+- **Stored requests with values of other types.** As in JS, a stored request may hold `null`s or
+  numbers in `errorMessages` and non-string header values. crawlee-rs keeps the strings, prints
+  numbers and booleans as text and drops the rest, so a request it writes back has no `null`s
+  there; JS keeps them. A `userData.__crawlee` field of another type is kept as it was and
+  otherwise ignored.
 - **`Request.state` is not tracked.** Crawlee for JS sets `request.state` (`RequestState`) as a
   request goes through navigation, its handler and its error handling. crawlee-rs never sets it:
   the field only keeps a state another implementation wrote, so it survives a round trip through
