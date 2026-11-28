@@ -390,6 +390,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn xml_names_with_a_prefix_match_by_their_local_name() {
+        let doc = Document::parse_xml(
+            r#"<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><item><dc:creator>Ann</dc:creator></item></rss>"#,
+        );
+        assert_eq!(doc.select("creator").unwrap().map(|el| el.text()), ["Ann"]);
+        assert_eq!(doc.select(r"dc\:creator").unwrap().len(), 0, "unlike cheerio's XML mode");
+    }
+
+    #[test]
     fn document_facade() {
         let doc = Document::parse(
             r#"<html><head><title> Shop </title></head><body>
