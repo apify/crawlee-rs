@@ -48,9 +48,10 @@ static GLOBAL: OnceLock<Services> = OnceLock::new();
 pub struct ServiceConflictError;
 
 impl Services {
-    /// Services with the default [`Configuration`] and the given storage.
+    /// Services with the given storage and the [`Configuration`] of the environment and
+    /// `crawlee.json` ([`Configuration::from_env`]), as `new Configuration()` reads them in JS.
     pub fn new(storage: Arc<dyn StorageBackend>) -> Self {
-        Services::with_configuration(Configuration::default(), storage)
+        Services::with_configuration(Configuration::from_env(), storage)
     }
 
     /// Services with the given storage and the local event manager (see [`EventManager::local`]).
@@ -83,9 +84,11 @@ impl Services {
         Services::with_configuration(configuration, Arc::new(MemoryStorageBackend::new()))
     }
 
-    /// Services backed by a fresh in-memory storage, with the default configuration.
+    /// Services backed by a fresh in-memory storage, with the built-in defaults of
+    /// [`Configuration`]: the environment and `crawlee.json` are not read, so tests do not depend
+    /// on them.
     pub fn in_memory() -> Self {
-        Services::new(Arc::new(MemoryStorageBackend::new()))
+        Services::with_configuration(Configuration::default(), Arc::new(MemoryStorageBackend::new()))
     }
 
     /// The process-wide services. Unless [`set_global`](Self::set_global) was called first, they
