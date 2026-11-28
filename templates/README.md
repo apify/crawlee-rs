@@ -5,12 +5,14 @@ templates.
 
 | Template | Counterpart in JS | What it shows |
 |---|---|---|
-| [`getting-started`](getting-started) | `getting-started-ts` | `HtmlCrawler` on crawlee.dev. It logs page titles, follows links on the same hostname and exports the results. |
+| [`getting-started`](getting-started) | `getting-started-ts`, which uses `PlaywrightCrawler` | `HtmlCrawler` on crawlee.dev, since crawlee-rs has no browser crawlers yet. It logs page titles, follows links on the same hostname and exports the results. |
 | [`html`](html) | `cheerio-ts` | `HtmlCrawler` with a `Router`. The start page enqueues `detail` pages, and detail pages are scraped (title, meta description, `h1`s). |
 | [`json-api`](json-api) | — | `HttpCrawler` on the Hacker News API. It parses JSON into `serde` structs with `ctx.json()`, uses labeled requests, and takes typed `user_data` through `add_typed_handler`. |
 | [`empty`](empty) | `empty-ts` | A `BasicCrawler` skeleton that fetches with `send_request`. |
 
-Every template writes its results to `storage/results.json`.
+Every template writes its results to `storage/results.json`, which the JS templates do not. The JS
+templates fetch with `ImpitHttpClient`; these use the default reqwest transport. The JS browser
+templates (`playwright-*`, `puppeteer-*`, `camoufox-ts`) have no counterpart yet.
 
 ## Run a template inside this repository
 
