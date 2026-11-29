@@ -471,6 +471,39 @@ impl KeyValueStore {
         }
     }
 
+    /// The values of the keys starting with `prefix` (all keys for `None`), in key order, each
+    /// read as [`get_value`](Self::get_value) reads it (`values()` in JS).
+    pub async fn values<T: DeserializeOwned>(&self, prefix: Option<&str>) -> StorageResult<Vec<T>> {
+        Ok(self.entries(prefix).await?.into_iter().map(|(_, value)| value).collect())
+    }
+
+    /// The keys starting with `prefix` and their values, as [`values`](Self::values) reads them
+    /// (`entries()` in JS).
+    pub async fn entries<T: DeserializeOwned>(&self, prefix: Option<&str>) -> StorageResult<Vec<(String, T)>> {
+        let mut entries = Vec::new();
+        for item in self.keys(prefix).await? {
+            // A record deleted since the keys were listed is left out.
+            if let Some(value) = self.get_value(&item.key).await? {
+                entries.push((item.key, value));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Calls `f` with each key starting with `prefix`, its index and the size of its record
+    /// (`forEachKey()` in JS).
+    pub async fn for_each_key<F, Fut, E>(&self, prefix: Option<&str>, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(String, usize, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: From<StorageError>,
+    {
+        for (index, item) in self.keys(prefix).await?.into_iter().enumerate() {
+            f(item.key, index, item.size).await?;
+        }
+        Ok(())
+    }
+
     pub async fn get_info(&self) -> StorageResult<KeyValueStoreInfo> {
         self.backend.get_metadata().await
     }
@@ -492,6 +525,26 @@ impl KeyValueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn values_entries_and_for_each_key_as_in_js() {
+        let storage = MemoryStorageBackend::new();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        store.set_value("a", &json!({ "n": 1 })).await.unwrap();
+        store.set_text("b", "two").await.unwrap();
+
+        assert_eq!(store.values::<Value>(None).await.unwrap(), [json!({ "n": 1 }), json!("two")]);
+        assert_eq!(store.entries::<Value>(Some("b")).await.unwrap(), [("b".to_owned(), json!("two"))], "with a prefix");
+        let mut seen = Vec::new();
+        store
+            .for_each_key(None, |key, index, size| {
+                seen.push((key, index, size > 0));
+                async { Ok::<_, StorageError>(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, [("a".to_owned(), 0, true), ("b".to_owned(), 1, true)]);
+    }
     use crate::storage::memory::MemoryStorageBackend;
     use serde_json::json;
 

@@ -54,6 +54,11 @@ impl std::fmt::Debug for Dataset {
 pub struct DatasetPage<T> {
     pub total: usize,
     pub offset: usize,
+    /// The number of items on the page.
+    pub count: usize,
+    /// The limit the backend applied; `None` when it has none.
+    pub limit: Option<usize>,
+    pub desc: bool,
     pub items: Vec<T>,
 }
 
@@ -105,7 +110,14 @@ impl Dataset {
         self.counters.read.fetch_add(1, Ordering::Relaxed);
         let page = self.backend.get_data(options).await?;
         let items = page.items.iter().map(|item| serde_json::from_str(item.get())).collect::<Result<Vec<T>, _>>()?;
-        Ok(DatasetPage { total: page.total, offset: page.offset, items })
+        Ok(DatasetPage {
+            total: page.total,
+            offset: page.offset,
+            count: items.len(),
+            limit: page.limit,
+            desc: page.desc,
+            items,
+        })
     }
 
     /// All items, fetched in pages of [`DATASET_ITERATORS_DEFAULT_LIMIT`].
@@ -168,6 +180,30 @@ impl Dataset {
     }
 
     /// Folds the items into `memo`, as [`for_each`](Self::for_each) visits them.
+    /// [`reduce`](Self::reduce) without a memo: the first item is the memo, and `f` gets the items
+    /// from the second (index 1) on, as `dataset.reduce(f)` in JS. `None` for an empty dataset.
+    pub async fn reduce_first<T, F, Fut, E>(&self, options: DatasetListOptions, mut f: F) -> Result<Option<T>, E>
+    where
+        T: DeserializeOwned,
+        F: FnMut(T, T, usize) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+        E: From<StorageError>,
+    {
+        let mut pages = IterationPages::new(options);
+        let mut index = 0;
+        let mut memo: Option<T> = None;
+        while let Some(items) = pages.next::<T>(self).await? {
+            for item in items {
+                memo = Some(match memo.take() {
+                    None => item,
+                    Some(memo) => f(memo, item, index).await?,
+                });
+                index += 1;
+            }
+        }
+        Ok(memo)
+    }
+
     pub async fn reduce<T, M, F, Fut, E>(&self, options: DatasetListOptions, mut memo: M, mut f: F) -> Result<M, E>
     where
         T: DeserializeOwned,
@@ -559,6 +595,37 @@ fn not_an_object(json: &str) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn pages_and_reduce_without_a_memo_as_in_js() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        for n in 1..=4 {
+            dataset.push_data(&serde_json::json!({ "n": n })).await.unwrap();
+        }
+        let options = DatasetListOptions { offset: 1, limit: Some(2), ..Default::default() };
+        let page: DatasetPage<Value> = dataset.get_data(options).await.unwrap();
+        assert_eq!((page.total, page.offset, page.count, page.limit, page.desc), (4, 1, 2, Some(2), false));
+
+        // Without a memo, the first item is the memo and the reducer starts at the second (index 1).
+        let sum = dataset
+            .reduce_first(DatasetListOptions::default(), |memo: Value, item: Value, index| async move {
+                let n = memo["n"].as_i64().unwrap() + item["n"].as_i64().unwrap();
+                Ok::<_, StorageError>(serde_json::json!({ "n": n, "last": index }))
+            })
+            .await
+            .unwrap();
+        assert_eq!(sum, Some(serde_json::json!({ "n": 10, "last": 3 })));
+
+        let empty = Dataset::open(&storage, &StorageIdentifier::name("empty")).await.unwrap();
+        let none = empty
+            .reduce_first(DatasetListOptions::default(), |memo: Value, _: Value, _| async move {
+                Ok::<_, StorageError>(memo)
+            })
+            .await
+            .unwrap();
+        assert_eq!(none, None);
+    }
     use crate::storage::memory::MemoryStorageBackend;
     use serde::Deserialize;
     use serde_json::json;
