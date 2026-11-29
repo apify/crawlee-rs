@@ -162,6 +162,28 @@ impl Request {
         self.error_messages.push(message.into());
     }
 
+    /// Sets the unique key again from the URL, method and payload, as `new Request()` computes it
+    /// in Crawlee for JS with these options. For a transform that wants `keepUrlFragment` or
+    /// `useExtendedUniqueKey` (a transform that only changes the URL needs no call: the default
+    /// key is computed again after it).
+    pub fn recompute_unique_key(&mut self, keep_url_fragment: bool, use_extended_unique_key: bool) {
+        self.unique_key = compute_unique_key(
+            &self.url,
+            &self.method,
+            self.payload.as_deref(),
+            keep_url_fragment,
+            use_extended_unique_key,
+            false,
+        );
+    }
+
+    /// Whether the unique key is the one computed from the URL with the default options, rather
+    /// than one set explicitly (or with `keep_url_fragment`, `use_extended_unique_key` or
+    /// `always_enqueue`).
+    pub fn has_default_unique_key(&self) -> bool {
+        self.unique_key == compute_unique_key(&self.url, &self.method, self.payload.as_deref(), false, false, false)
+    }
+
     /// The queue id derived from the unique key, as on the Apify platform.
     pub fn compute_id(&self) -> String {
         unique_key_to_request_id(&self.unique_key)

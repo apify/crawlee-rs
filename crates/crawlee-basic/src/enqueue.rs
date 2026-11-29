@@ -141,6 +141,10 @@ impl EnqueueLinksOptions {
         self
     }
 
+    /// Changes or drops (`None`) each request that passed the filters (`transformRequestFunction`).
+    /// A unique key the transform leaves as it was, and that was computed from the URL, is
+    /// computed again from the URL it returns, as JS builds the request after the transform.
+    /// Call [`Request::recompute_unique_key`] for `keepUrlFragment` or `useExtendedUniqueKey`.
     pub fn transform(mut self, transform: impl Fn(Request) -> Option<Request> + Send + Sync + 'static) -> Self {
         self.transform = Some(Arc::new(transform));
         self
@@ -295,6 +299,10 @@ impl CrawlerAddRequestsOptions {
         self
     }
 
+    /// Changes or drops (`None`) each request that passed the filters (`transformRequestFunction`).
+    /// A unique key the transform leaves as it was, and that was computed from the URL, is
+    /// computed again from the URL it returns, as JS builds the request after the transform.
+    /// Call [`Request::recompute_unique_key`] for `keepUrlFragment` or `useExtendedUniqueKey`.
     pub fn transform(mut self, transform: impl Fn(Request) -> Option<Request> + Send + Sync + 'static) -> Self {
         self.transform = Some(Arc::new(transform));
         self
@@ -443,7 +451,14 @@ impl CrawlerShared {
             }
             let request = match &options.transform {
                 Some(transform) => match transform(request.clone()) {
-                    Some(transformed) => transformed,
+                    Some(mut transformed) => {
+                        // JS builds the request after the transform, so a unique key nobody set
+                        // follows the URL (and method and payload) the transform left.
+                        if transformed.unique_key == request.unique_key && request.has_default_unique_key() {
+                            transformed.recompute_unique_key(false, false);
+                        }
+                        transformed
+                    }
                     None => {
                         skipped.push((request, SkipReason::Transform));
                         continue;
