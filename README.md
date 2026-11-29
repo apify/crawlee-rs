@@ -100,9 +100,11 @@ storage/
 - **Restarts.** A request queue keeps its handled requests across runs. With
   `CRAWLEE_PURGE_ON_START=false`, a crawl resumes where it stopped.
 - **Settings:** `CRAWLEE_STORAGE_DIR`, `CRAWLEE_PURGE_ON_START`, `CRAWLEE_PERSIST_STORAGE`
-  (`false` keeps everything in memory), `CRAWLEE_INTERNAL_TIMEOUT`. The same settings can go in
-  `crawlee.json` under camelCase keys, as in JS: `storageDir`, `purgeOnStart`, `persistStorage`,
-  `internalTimeoutMillis`. The environment wins over the file.
+  (`false` keeps everything in memory), `CRAWLEE_INTERNAL_TIMEOUT`, `CRAWLEE_LOG_LEVEL`. The same
+  settings can go in `crawlee.json` under camelCase keys, as in JS: `storageDir`, `purgeOnStart`,
+  `persistStorage`, `internalTimeoutMillis`, `logLevel`. The environment wins over the file.
+  crawlee-rs logs through `tracing`: the log level applies through the application's subscriber,
+  with `Configuration::log_level_filter()`, as the templates do.
 - **In code:** `Services::from_configuration(...)`, or `Services::in_memory()` for tests.
 - **One instance per storage.** `Services::open_dataset` (and the other `open_*`) returns the
   instance already open for the same id, name or alias, as `StorageInstanceManager` does in JS.
@@ -268,14 +270,8 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
   - the `Statistics` options (`logIntervalSecs`, `logMessage`, `persistenceOptions`,
     `keyValueStore`, `stateExtension`);
   - `Router.use()` middlewares, and validating `userData` when requests are added;
-  - the `SessionPool` options `persistStateKey` and `persistStateKeyValueStoreId`, and
-    `newSession()`;
-  - async `newUrlFunction` and `createSessionFunction`;
-  - the context's `id`, `getKeyValueStore()` and `registerDeferredCleanup()`;
-  - `maybeRunIntervalSecs` and `taskTimeoutSecs` in `taskLoopOptions`;
-  - `requestManagerOpener` in `ThrottlingRequestManager`.
+  - async `newUrlFunction` and `createSessionFunction`.
 - **Storage and configuration:**
-  - `CRAWLEE_LOG_LEVEL`;
   - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
     `persistenceTimeoutMillis`.
 - **Utilities:**

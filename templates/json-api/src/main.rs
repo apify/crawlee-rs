@@ -33,7 +33,10 @@ struct ItemData {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+            // `RUST_LOG`, else `CRAWLEE_LOG_LEVEL`, else `INFO`.
+            EnvFilter::default().add_directive(crawlee::Configuration::from_env().log_level_filter().into())
+        }))
         .init();
 
     let max_stories: usize = std::env::var("MAX_STORIES").ok().and_then(|v| v.parse().ok()).unwrap_or(30);

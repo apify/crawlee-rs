@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use serde_json::{Map, Value};
+use tracing::level_filters::LevelFilter;
 
 /// Global settings.
 ///
@@ -38,6 +39,70 @@ pub struct Configuration {
     /// (`internalTimeoutMillis`). When unset, crawlers use twice their request handler timeout,
     /// but at least 5 minutes.
     pub internal_timeout: Option<Duration>,
+    /// `CRAWLEE_LOG_LEVEL`: the level to log at. Crawlee for JS sets it on its logger; crawlee-rs
+    /// logs through `tracing`, whose subscriber the application installs, so the application
+    /// applies it ([`log_level_filter`](Self::log_level_filter)), as the templates do.
+    pub log_level: Option<LogLevel>,
+}
+
+/// The levels of Crawlee for JS's logger (`LogLevel` of `@apify/log`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogLevel {
+    Off = 0,
+    Error = 1,
+    SoftFail = 2,
+    Warning = 3,
+    Info = 4,
+    Debug = 5,
+    Perf = 6,
+}
+
+impl LogLevel {
+    const ALL: [LogLevel; 7] = [
+        LogLevel::Off,
+        LogLevel::Error,
+        LogLevel::SoftFail,
+        LogLevel::Warning,
+        LogLevel::Info,
+        LogLevel::Debug,
+        LogLevel::Perf,
+    ];
+
+    /// The level with this number (`LogLevel.INFO` is 4).
+    pub fn from_number(n: f64) -> Option<LogLevel> {
+        Self::ALL.into_iter().find(|level| *level as u8 as f64 == n)
+    }
+
+    /// A level given by its name in any case (`"debug"`, `"SOFT_FAIL"`) or its number (`"5"`),
+    /// as JS's configuration reads it.
+    pub fn parse(text: &str) -> Option<LogLevel> {
+        if let Some(n) = parse_number(text) {
+            return Self::from_number(n);
+        }
+        Some(match text.to_ascii_uppercase().as_str() {
+            "OFF" => LogLevel::Off,
+            "ERROR" => LogLevel::Error,
+            "SOFT_FAIL" => LogLevel::SoftFail,
+            "WARNING" => LogLevel::Warning,
+            "INFO" => LogLevel::Info,
+            "DEBUG" => LogLevel::Debug,
+            "PERF" => LogLevel::Perf,
+            _ => return None,
+        })
+    }
+
+    /// The `tracing` level that lets the same messages through: soft failures are warnings, and
+    /// performance messages are traces.
+    pub fn level_filter(self) -> LevelFilter {
+        match self {
+            LogLevel::Off => LevelFilter::OFF,
+            LogLevel::Error => LevelFilter::ERROR,
+            LogLevel::SoftFail | LogLevel::Warning => LevelFilter::WARN,
+            LogLevel::Info => LevelFilter::INFO,
+            LogLevel::Debug => LevelFilter::DEBUG,
+            LogLevel::Perf => LevelFilter::TRACE,
+        }
+    }
 }
 
 impl Default for Configuration {
@@ -53,6 +118,7 @@ impl Default for Configuration {
             max_used_cpu_ratio: 0.95,
             containerized: None,
             internal_timeout: None,
+            log_level: None,
         }
     }
 }
@@ -68,7 +134,7 @@ pub struct ConfigurationError {
 }
 
 /// The `crawlee.json` keys crawlee-rs reads, with the environment variable that overrides each.
-const FILE_KEYS: [(&str, Option<&str>); 10] = [
+const FILE_KEYS: [(&str, Option<&str>); 11] = [
     ("storageDir", Some("CRAWLEE_STORAGE_DIR")),
     ("persistStorage", Some("CRAWLEE_PERSIST_STORAGE")),
     ("purgeOnStart", Some("CRAWLEE_PURGE_ON_START")),
@@ -79,7 +145,10 @@ const FILE_KEYS: [(&str, Option<&str>); 10] = [
     ("maxUsedCpuRatio", None),
     ("containerized", Some("CRAWLEE_CONTAINERIZED")),
     ("internalTimeoutMillis", Some("CRAWLEE_INTERNAL_TIMEOUT")),
+    ("logLevel", Some("CRAWLEE_LOG_LEVEL")),
 ];
+
+const LOG_LEVEL_EXPECTED: &str = "a log level: OFF, ERROR, SOFT_FAIL, WARNING, INFO, DEBUG, PERF or 0 to 6";
 
 /// `'0'` and `'false'` (any case) are false; any other non-empty value is true, as in JS.
 fn parse_bool(value: &str) -> bool {
@@ -124,6 +193,13 @@ impl Configuration {
     /// [`try_from_env`](Self::try_from_env).
     pub fn from_env() -> Self {
         Self::try_from_env().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// The `tracing` level of [`log_level`](Self::log_level), `INFO` when unset (the default
+    /// level of Crawlee for JS): what an application's subscriber filters by unless `RUST_LOG`
+    /// says otherwise.
+    pub fn log_level_filter(&self) -> LevelFilter {
+        self.log_level.map_or(LevelFilter::INFO, LogLevel::level_filter)
     }
 
     /// [`from_env`](Self::from_env), returning an invalid value as an error.
@@ -199,6 +275,13 @@ impl Configuration {
         if let Some(v) = number("CRAWLEE_INTERNAL_TIMEOUT")? {
             config.internal_timeout = Some(Duration::from_millis(whole(v)));
         }
+        if let Some(v) = var("CRAWLEE_LOG_LEVEL") {
+            config.log_level = Some(LogLevel::parse(&v).ok_or_else(|| ConfigurationError {
+                name: "CRAWLEE_LOG_LEVEL".to_owned(),
+                value: format!("{v:?}"),
+                expected: LOG_LEVEL_EXPECTED,
+            })?);
+        }
         Ok(config)
     }
 
@@ -235,6 +318,14 @@ impl Configuration {
                 "maxUsedCpuRatio" => self.max_used_cpu_ratio = number()?,
                 "containerized" => self.containerized = Some(boolean()?),
                 "internalTimeoutMillis" => self.internal_timeout = Some(Duration::from_millis(whole(number()?))),
+                "logLevel" => {
+                    let level = match value {
+                        Value::Number(n) => n.as_f64().and_then(LogLevel::from_number),
+                        Value::String(s) => LogLevel::parse(s),
+                        _ => None,
+                    };
+                    self.log_level = Some(level.ok_or_else(|| invalid(LOG_LEVEL_EXPECTED))?);
+                }
                 _ => unreachable!("every key of FILE_KEYS is handled"),
             }
         }
@@ -245,6 +336,40 @@ impl Configuration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_level_from_names_or_numbers() {
+        let env = |value: &'static str| move |name: &str| (name == "CRAWLEE_LOG_LEVEL").then(|| value.to_owned());
+        let level = |value| Configuration::try_from_sources(env(value), None).map(|config| config.log_level);
+        assert_eq!(level("debug"), Ok(Some(LogLevel::Debug)));
+        assert_eq!(level("SOFT_FAIL"), Ok(Some(LogLevel::SoftFail)));
+        assert_eq!(level("0"), Ok(Some(LogLevel::Off)));
+        assert_eq!(level(" 6 "), Ok(Some(LogLevel::Perf)));
+        assert!(level("7").is_err());
+        assert!(level("verbose").is_err());
+        assert!(level("4.5").is_err());
+        assert_eq!(Configuration::try_from_sources(|_| None, None).unwrap().log_level, None);
+
+        let file = |text: &str| Configuration::try_from_sources(|_| None, Some(text.to_owned())).map(|c| c.log_level);
+        assert_eq!(file(r#"{ "logLevel": 3 }"#), Ok(Some(LogLevel::Warning)));
+        assert_eq!(file(r#"{ "logLevel": "Error" }"#), Ok(Some(LogLevel::Error)));
+        assert!(file(r#"{ "logLevel": true }"#).is_err());
+        // The environment wins.
+        let config = Configuration::try_from_sources(env("perf"), Some(r#"{ "logLevel": "nope" }"#.to_owned()));
+        assert_eq!(config.unwrap().log_level, Some(LogLevel::Perf));
+    }
+
+    #[test]
+    fn log_levels_map_to_tracing_levels() {
+        assert_eq!(Configuration::default().log_level_filter(), LevelFilter::INFO);
+        let filter = |level| Configuration { log_level: Some(level), ..Default::default() }.log_level_filter();
+        assert_eq!(filter(LogLevel::Off), LevelFilter::OFF);
+        assert_eq!(filter(LogLevel::Error), LevelFilter::ERROR);
+        assert_eq!(filter(LogLevel::SoftFail), LevelFilter::WARN);
+        assert_eq!(filter(LogLevel::Warning), LevelFilter::WARN);
+        assert_eq!(filter(LogLevel::Debug), LevelFilter::DEBUG);
+        assert_eq!(filter(LogLevel::Perf), LevelFilter::TRACE);
+    }
 
     #[test]
     fn precedence_env_over_file_over_defaults() {

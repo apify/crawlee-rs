@@ -41,7 +41,7 @@ pub use crawlee_core::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError,
 };
 pub use crawlee_core::{
-    Configuration, Dataset, EnqueueStrategy, KeyValueStore, Request, RequestManager, RequestQueue, Services,
+    Configuration, Dataset, EnqueueStrategy, KeyValueStore, LogLevel, Request, RequestManager, RequestQueue, Services,
     StorageIdentifier,
 };
 pub use crawlee_http::{Document, HtmlContext, HtmlCrawler, HttpContext, HttpCrawler, HttpCrawlerOptions};
