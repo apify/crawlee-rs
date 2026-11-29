@@ -113,7 +113,8 @@ fn proxy_info_json(proxy: &ProxyInfo) -> Value {
     let mut json = json!({
         "url": proxy.url.as_str(),
         "hostname": proxy.hostname,
-        "port": proxy.port,
+        // A string, `''` for the scheme's default port, as JS saves `new URL().port`.
+        "port": proxy.port.map(|port| port.to_string()).unwrap_or_default(),
         "username": proxy.username,
         "password": proxy.password,
     });
@@ -599,6 +600,17 @@ impl PersistedState for SessionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proxy_ports_are_saved_as_js_does() {
+        // `new URL(url).port`: a string, empty for the scheme's default port.
+        let default_port = ProxyInfo::from_url(url::Url::parse("http://user:pass@proxy.test/").unwrap());
+        assert_eq!(default_port.port, None);
+        assert_eq!(proxy_info_json(&default_port)["port"], "");
+        let explicit = ProxyInfo::from_url(url::Url::parse("http://proxy.test:8000/").unwrap());
+        assert_eq!(explicit.port, Some(8000));
+        assert_eq!(proxy_info_json(&explicit)["port"], "8000");
+    }
 
     #[test]
     fn scoring_and_retirement() {

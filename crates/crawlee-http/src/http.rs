@@ -563,11 +563,32 @@ pub struct HttpPipeline {
 }
 
 impl HttpPipeline {
+    /// # Panics
+    ///
+    /// On an `additional_mime_types` entry that is not a valid type, as the JS constructor
+    /// throws. See [`try_new`](Self::try_new).
     pub fn new(options: HttpCrawlerOptions) -> Self {
+        Self::try_new(options).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// The pipeline, or an error for an `additional_mime_types` entry that is not a valid type.
+    /// Each entry is parsed as a `Content-Type`, as in JS: `text/plain; charset=utf-8` adds
+    /// `text/plain`.
+    pub fn try_new(options: HttpCrawlerOptions) -> Result<Self, anyhow::Error> {
         let mut supported: HashSet<String> =
             [MIME_HTML, MIME_XHTML, MIME_XML, MIME_TEXT_XML, MIME_JSON].into_iter().map(str::to_owned).collect();
-        supported.extend(options.additional_mime_types.iter().map(|m| m.to_ascii_lowercase()));
-        HttpPipeline { options: Arc::new(options), supported_mime_types: Arc::new(supported) }
+        for mime_type in &options.additional_mime_types {
+            if mime_type == "*/*" {
+                supported.insert(mime_type.clone());
+                continue;
+            }
+            let parsed = parse_content_type(mime_type);
+            if !is_type_valid(&parsed.mime) {
+                anyhow::bail!("Can not parse mime type {mime_type} from \"options.additionalMimeTypes\".");
+            }
+            supported.insert(parsed.mime);
+        }
+        Ok(HttpPipeline { options: Arc::new(options), supported_mime_types: Arc::new(supported) })
     }
 
     pub fn options(&self) -> &HttpCrawlerOptions {
@@ -585,15 +606,44 @@ impl HttpPipeline {
             .map_err(|err| NonRetryableError::new(format!("Invalid URL '{}': {err}", request.url)))?;
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| NonRetryableError::new(format!("Invalid HTTP method '{}'", request.method)))?;
+        // A `cookie` and a `Cookie` header are merged into one, as JS does (`mergeCookies`).
+        let merged_cookies = match (request.headers.get("cookie"), request.headers.get("Cookie")) {
+            (Some(lower), Some(upper)) => {
+                tracing::warn!(
+                    "Encountered mixed casing for the cookie headers for request {} ({}). Their values will be merged.",
+                    request.url,
+                    request.id.as_deref().unwrap_or_default()
+                );
+                let jar = crawlee_http_client::CookieJar::new();
+                for pair in [lower, upper].into_iter().flat_map(|header| header.split(';')).map(str::trim) {
+                    if !pair.is_empty() {
+                        jar.set_cookie(pair, &url);
+                    }
+                }
+                Some(jar.cookie_header(&url).unwrap_or_default())
+            }
+            _ => None,
+        };
         let mut headers = HeaderMap::with_capacity(request.headers.len());
         for (name, value) in &request.headers {
+            if merged_cookies.is_some() && (name == "cookie" || name == "Cookie") {
+                continue;
+            }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| NonRetryableError::new(format!("Invalid header name '{name}'")))?;
             let value = HeaderValue::from_str(value)
                 .map_err(|_| NonRetryableError::new(format!("Invalid value of header '{name}'")))?;
             headers.append(name, value);
         }
-        Ok(HttpRequest { method, url, headers, body: request.payload.clone().map(Bytes::from) })
+        if let Some(cookies) = merged_cookies.filter(|cookies| !cookies.is_empty()) {
+            let value = HeaderValue::from_str(&cookies)
+                .map_err(|_| NonRetryableError::new("Invalid value of header 'Cookie'".to_owned()))?;
+            headers.insert(http::header::COOKIE, value);
+        }
+        // A body only with PATCH, POST and PUT, an empty one without a payload, as in JS.
+        let body = matches!(method, Method::PATCH | Method::POST | Method::PUT)
+            .then(|| Bytes::from(request.payload.clone().unwrap_or_default()));
+        Ok(HttpRequest { method, url, headers, body })
     }
 
     /// The encoding the response declares, else the suggested one (`encodeResponse`). An encoding
@@ -888,6 +938,22 @@ impl HttpCrawler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_mime_types_are_parsed_as_in_js() {
+        let options = HttpCrawlerOptions {
+            additional_mime_types: vec!["Text/Plain; charset=utf-8".into(), "*/*".into()],
+            ..HttpCrawlerOptions::default()
+        };
+        let pipeline = HttpPipeline::try_new(options).unwrap();
+        assert!(pipeline.supported_mime_types.contains("text/plain"));
+        assert!(pipeline.supported_mime_types.contains("*/*"));
+
+        let invalid =
+            HttpCrawlerOptions { additional_mime_types: vec!["plain".into()], ..HttpCrawlerOptions::default() };
+        let err = HttpPipeline::try_new(invalid).unwrap_err();
+        assert_eq!(err.to_string(), "Can not parse mime type plain from \"options.additionalMimeTypes\".");
+    }
 
     fn content_type(header: Option<&str>, url: &str) -> (String, Option<String>) {
         let mut headers = HeaderMap::new();

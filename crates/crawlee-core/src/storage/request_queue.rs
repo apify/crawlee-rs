@@ -401,6 +401,8 @@ pub struct RequestQueue {
     expected_processing_time: Arc<Mutex<Duration>>,
     counters: Arc<RequestQueueCounters>,
     url_list_fetcher: Arc<Mutex<Option<Arc<dyn UrlListFetcher>>>>,
+    /// The proxy each remote list is downloaded through (`proxyConfiguration` in JS).
+    url_list_proxy: Arc<Mutex<Option<crate::storage::request_list::ProxyUrlFunction>>>,
     in_progress_batches: InProgressBatches,
     /// Set on the `Migrating` event: nothing is fetched any more (`#queuePausedForMigration`).
     paused_for_migration: Arc<AtomicBool>,
@@ -428,6 +430,7 @@ impl RequestQueue {
             expected_processing_time: Arc::default(),
             counters: Arc::default(),
             url_list_fetcher: Arc::default(),
+            url_list_proxy: Arc::default(),
             in_progress_batches: InProgressBatches::default(),
             paused_for_migration: Arc::default(),
         }
@@ -492,6 +495,12 @@ impl RequestQueue {
         *self.url_list_fetcher.lock() = Some(fetcher);
     }
 
+    /// Sets the proxy that [`add_requests_from_url`](Self::add_requests_from_url) downloads each
+    /// list through: a new one for each list, as JS asks `proxyConfiguration.newProxyInfo()`.
+    pub fn set_url_list_proxy(&self, proxy_url: impl Fn() -> Option<String> + Send + Sync + 'static) {
+        *self.url_list_proxy.lock() = Some(Arc::new(proxy_url));
+    }
+
     /// Whether a [`UrlListFetcher`] was set.
     pub fn has_url_list_fetcher(&self) -> bool {
         self.url_list_fetcher.lock().is_some()
@@ -507,7 +516,8 @@ impl RequestQueue {
         forefront: bool,
     ) -> StorageResult<Vec<ProcessedRequest>> {
         let fetcher = self.url_list_fetcher.lock().clone();
-        let requests = source.fetch_requests(fetcher.as_deref(), None).await?;
+        let proxy_url = self.url_list_proxy.lock().clone().and_then(|proxy_url| proxy_url());
+        let requests = source.fetch_requests(fetcher.as_deref(), proxy_url.as_deref()).await?;
         if requests.is_empty() {
             return Ok(Vec::new());
         }
@@ -1028,12 +1038,14 @@ mod tests {
     struct FixedFetcher {
         body: &'static str,
         fetched: Mutex<Vec<String>>,
+        proxies: Mutex<Vec<Option<String>>>,
     }
 
     #[async_trait]
     impl UrlListFetcher for FixedFetcher {
-        async fn fetch(&self, url: &str, _proxy_url: Option<&str>) -> Result<Vec<u8>, BoxError> {
+        async fn fetch(&self, url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, BoxError> {
             self.fetched.lock().push(url.to_owned());
+            self.proxies.lock().push(proxy_url.map(str::to_owned));
             if self.body == "fail" {
                 return Err("connection refused".into());
             }
@@ -1078,6 +1090,19 @@ mod tests {
         let text = "詳細はhttps://example.comをご覧ください 请访问https://www.google.com获取更多信息";
         let expected = ["https://example.com", "https://www.google.com"];
         assert_eq!(extract_urls(text, None), expected);
+    }
+
+    #[tokio::test]
+    async fn a_remote_list_is_downloaded_through_the_queues_proxy() {
+        // `RequestQueue.open({ proxyConfiguration })` in JS.
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let fetcher = Arc::new(FixedFetcher { body: "https://a.com/1", ..Default::default() });
+        queue.set_url_list_fetcher(fetcher.clone());
+        queue.add_requests_from_url(RequestsFromUrl::new("https://example.com/a.txt"), false).await.unwrap();
+        queue.set_url_list_proxy(|| Some("http://proxy.test:8000".to_owned()));
+        queue.add_requests_from_url(RequestsFromUrl::new("https://example.com/b.txt"), false).await.unwrap();
+        assert_eq!(*fetcher.proxies.lock(), [None, Some("http://proxy.test:8000".to_owned())]);
     }
 
     #[tokio::test]

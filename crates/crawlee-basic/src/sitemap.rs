@@ -20,8 +20,9 @@ pub struct SitemapOptions {
     /// one with corrupt gzip data, is not fetched again: the pages before the error are kept.
     pub retries: u32,
     pub timeout: Duration,
-    /// Log failed fetches (malformed sitemaps are always logged).
-    pub report_network_errors: bool,
+    /// Log failed fetches (malformed sitemaps are always logged). `None` is the default of each
+    /// method, as in JS: yes for [`Sitemap::load`], no for [`Sitemap::try_common_names`].
+    pub report_network_errors: Option<bool>,
     /// Pages and nested sitemaps outside this strategy, relative to the sitemap listing them,
     /// are dropped.
     pub enqueue_strategy: EnqueueStrategy,
@@ -35,7 +36,7 @@ impl Default for SitemapOptions {
         SitemapOptions {
             retries: 3,
             timeout: Duration::from_secs(30),
-            report_network_errors: true,
+            report_network_errors: None,
             enqueue_strategy: EnqueueStrategy::SameHostname,
             max_depth: None,
             proxy_url: None,
@@ -75,7 +76,7 @@ pub async fn fetch_sitemap(url: &str, client: &dyn HttpClient, options: &Sitemap
         let response = match client.send_request(request, &send_options).await {
             Ok(response) if response.status.is_success() => response,
             other => {
-                if options.report_network_errors {
+                if options.report_network_errors.unwrap_or(true) {
                     let status =
                         other.as_ref().map(|r| r.status.as_u16().to_string()).unwrap_or_else(|e| e.to_string());
                     tracing::warn!(
@@ -189,7 +190,25 @@ impl Sitemap {
                 base.to_string()
             })
             .collect();
-        let options = SitemapOptions { report_network_errors: false, ..options.clone() };
-        Self::load(&candidates, client, &options).await
+        Self::load(&candidates, client, &common_names_options(options)).await
+    }
+}
+
+/// The options of [`Sitemap::try_common_names`]: failed fetches are not logged unless asked for,
+/// as `{ reportNetworkErrors: false, ...parseSitemapOptions }` in JS.
+fn common_names_options(options: &SitemapOptions) -> SitemapOptions {
+    SitemapOptions { report_network_errors: Some(options.report_network_errors.unwrap_or(false)), ..options.clone() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_names_report_network_errors_only_when_asked_as_in_js() {
+        // `{ reportNetworkErrors: false, ...parseSitemapOptions }` in JS.
+        assert_eq!(common_names_options(&SitemapOptions::default()).report_network_errors, Some(false));
+        let asked = SitemapOptions { report_network_errors: Some(true), ..SitemapOptions::default() };
+        assert_eq!(common_names_options(&asked).report_network_errors, Some(true));
     }
 }
