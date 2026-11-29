@@ -21,6 +21,7 @@ use crawlee_basic::{
     BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware, NavigationSkippedError,
     RequestSkipped,
 };
+use crawlee_core::RequestState;
 use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionError};
 use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
@@ -741,6 +742,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         if ctx.request().skip_navigation() {
             return Ok(HttpContext { basic: ctx, response: None, document: Arc::default() });
         }
+        ctx.request_mut().set_state(RequestState::BeforeNav);
 
         // One navigation window covers the pre-navigation hooks, the request, the post-navigation
         // hooks and reading the body; `extend_timeout` pushes it back.
@@ -773,6 +775,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             .send_request_streaming(http_request, &send_options)
             .await
             .map_err(|err| self.map_client_error(err))?;
+        ctx.request_mut().set_state(RequestState::AfterNav);
         let request_url = ctx.request().url.clone();
 
         // `abortDownloadOfBody`, then the user's hooks: all before the body is read.

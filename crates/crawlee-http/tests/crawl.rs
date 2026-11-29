@@ -176,6 +176,70 @@ async fn html_crawl_follows_same_hostname_links() {
 }
 
 #[tokio::test]
+async fn request_state_follows_the_request_as_in_js() {
+    use crawlee_core::RequestState;
+    let (addr, _) = serve().await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (pre, post, handler, errors, failed) = (seen.clone(), seen.clone(), seen.clone(), seen.clone(), seen.clone());
+    let options = crawlee_http::HttpCrawlerOptions::default()
+        .pre_navigation_hook(move |ctx| {
+            let pre = pre.clone();
+            async move {
+                pre.lock().push(("pre", ctx.request().state()));
+                Ok(ctx)
+            }
+        })
+        .post_navigation_hook(move |ctx| {
+            let post = post.clone();
+            async move {
+                post.lock().push(("post", ctx.request().state()));
+                Ok(ctx)
+            }
+        });
+    let crawler = HtmlCrawler::builder_with_options(options)
+        .services(Services::in_memory())
+        .max_request_retries(1)
+        .request_handler(move |ctx: HtmlContext| {
+            let handler = handler.clone();
+            async move {
+                handler.lock().push(("handler", ctx.request().state()));
+                anyhow::bail!("always fails")
+            }
+        })
+        .failed_request_handler(move |ctx: crawlee_basic::BasicContext, _| {
+            let failed = failed.clone();
+            async move {
+                failed.lock().push(("failed handler", ctx.request().state()));
+                Ok(())
+            }
+        })
+        .error_handler(move |ctx: crawlee_basic::BasicContext, _| {
+            let errors = errors.clone();
+            async move {
+                errors.lock().push(("error handler", ctx.request().state()));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    assert_eq!(
+        *seen.lock(),
+        [
+            ("pre", RequestState::BeforeNav),
+            ("post", RequestState::AfterNav),
+            ("handler", RequestState::RequestHandler),
+            ("error handler", RequestState::ErrorHandler),
+            ("pre", RequestState::BeforeNav),
+            ("post", RequestState::AfterNav),
+            ("handler", RequestState::RequestHandler),
+            ("failed handler", RequestState::ErrorHandler),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn enqueue_options_filter_and_label() {
     let (addr, hits) = serve().await;
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));

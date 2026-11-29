@@ -17,6 +17,40 @@ use crawlee_utils::url::normalize_url;
 /// Length of [`Request::id`], as on the Apify platform.
 pub const REQUEST_ID_LENGTH: usize = 15;
 
+/// Where a request is in the crawler (`RequestState` of Crawlee for JS, with its numeric values).
+/// The crawler sets it as the request goes through navigation, its handler and its error
+/// handling, and it is stored with the request (`userData.__crawlee.state`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RequestState {
+    #[default]
+    Unprocessed = 0,
+    BeforeNav = 1,
+    AfterNav = 2,
+    RequestHandler = 3,
+    Done = 4,
+    ErrorHandler = 5,
+    Error = 6,
+    Skipped = 7,
+}
+
+impl RequestState {
+    /// The state of a stored numeric value; `None` for a value JS does not define.
+    pub fn from_u8(value: u8) -> Option<Self> {
+        Some(match value {
+            0 => RequestState::Unprocessed,
+            1 => RequestState::BeforeNav,
+            2 => RequestState::AfterNav,
+            3 => RequestState::RequestHandler,
+            4 => RequestState::Done,
+            5 => RequestState::ErrorHandler,
+            6 => RequestState::Error,
+            7 => RequestState::Skipped,
+            _ => return None,
+        })
+    }
+}
+
 /// Crawlee's own per-request settings, stored under `userData.__crawlee`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +65,7 @@ pub struct CrawleeRequestData {
     pub max_retries: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enqueue_strategy: Option<EnqueueStrategy>,
-    /// `RequestState` of Crawlee for JS, kept as its numeric value.
+    /// [`RequestState`], stored as its numeric value, as in JS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<u8>,
     /// Keys written by other implementations, preserved on round trips.
@@ -151,6 +185,15 @@ impl Request {
 
     pub fn session_id(&self) -> Option<&str> {
         self.crawlee.session_id.as_deref()
+    }
+
+    /// Where the request is in the crawler; `Unprocessed` until the crawler sets it, as in JS.
+    pub fn state(&self) -> RequestState {
+        self.crawlee.state.and_then(RequestState::from_u8).unwrap_or_default()
+    }
+
+    pub fn set_state(&mut self, state: RequestState) {
+        self.crawlee.state = Some(state as u8);
     }
 
     pub fn is_handled(&self) -> bool {
