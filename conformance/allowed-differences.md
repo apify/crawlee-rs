@@ -81,6 +81,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | The `latin1` and `iso-8859-1` labels | iconv-lite decodes them as ISO-8859-1, so the bytes 0x80–0x9F become control characters | The WHATWG Encoding Standard, which browsers follow, maps these labels to windows-1252. A page labeled `latin1` with a `€` or `“` shows them in a browser, and a crawler should read what the browser shows | Labels are resolved with the WHATWG Encoding Standard (`encoding_rs`), as browsers do |
 | Handled state of a cached batch add | A batch add served from the 1M-slot cache of keys and ids reports `wasAlreadyHandled: false`, also for a handled request | The cache does not keep the handled state, so it reports a guess as a fact | Every cached add reports the handled state it cached |
 | `requestsFromUrl` given to `crawler.addRequests()` | Accepted, then dropped without a message: the source has no `url` | The requests of the list are silently not crawled | The crawler's `add_requests` takes requests only, so such a source cannot be passed; see `requestsFromUrl` above |
+| A request the queue's backend rejects | `RequestQueue.addRequest` returns `processedRequests[0]` of the backend's answer, which is missing: a result without `requestId` or `wasAlreadyPresent` | The result reads as "added", so the caller never learns that the request is not in the queue | `RequestQueue::add_request` fails with `StorageError::InvalidArgument`, naming the request. Batched adds warn and skip it, as in JS |
 
 ## API and design differences
 
