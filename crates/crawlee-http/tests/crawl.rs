@@ -129,6 +129,25 @@ async fn serve() -> (SocketAddr, Hits) {
                 Redirect::temporary(&format!("http://localhost:{port}/page/elsewhere"))
             }),
         )
+        .route(
+            "/leave-to-captcha",
+            get(|headers: HeaderMap| async move {
+                let port = headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|h| h.rsplit(':').next())
+                    .unwrap_or("80")
+                    .to_owned();
+                Redirect::temporary(&format!("http://localhost:{port}/captcha"))
+            }),
+        )
+        .route(
+            "/captcha",
+            get(|State(hits): State<Hits>| async move {
+                hits.hit("/captcha");
+                Html(r#"<html><body><iframe src="/_Incapsula_Resource?x=1"></iframe></body></html>"#)
+            }),
+        )
         .with_state(hits.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -341,6 +360,30 @@ async fn typed_json_legacy_charsets_and_cookies() {
     assert!(items.contains(&json!({ "id": 2, "name": "two" })));
     assert!(items.contains(&json!({ "title": "Žluťoučký kůň", "encoding": "windows-1250" })));
     assert!(items.contains(&json!({ "title": "Private", "encoding": "UTF-8" })));
+}
+
+#[tokio::test]
+async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strategy() {
+    // As in JS, the enqueue strategy is checked last, after the blocked-page check: a block is
+    // retried with another session, which may not be redirected out of scope.
+    let (addr, hits) = serve().await;
+    let options = crawlee_http::HttpCrawlerOptions { retry_on_blocked: true, ..Default::default() };
+    let crawler = HtmlCrawler::builder_with_options(options)
+        .services(Services::in_memory())
+        .max_request_retries(1)
+        .request_handler(|_ctx: HtmlContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    let request = crawlee_core::Request::builder(format!("http://{addr}/leave-to-captcha"))
+        .enqueue_strategy(crawlee_core::EnqueueStrategy::SameHostname)
+        .build()
+        .unwrap();
+    let stats = crawler.run([request]).await.unwrap();
+
+    assert_eq!(stats.requests_skipped, 0);
+    assert_eq!(stats.requests_failed, 1);
+    assert_eq!(hits.get("/captcha"), 2, "retried once");
 }
 
 #[tokio::test]
