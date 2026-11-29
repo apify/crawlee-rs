@@ -11,6 +11,8 @@ use url::Url;
 pub struct ProxyInfo {
     pub url: Url,
     pub hostname: String,
+    /// The port of `url` when it has one other than its scheme's default, as `new URL().port` of
+    /// JS (which is `''` there).
     pub port: Option<u16>,
     /// The username of `url`, percent-decoded.
     pub username: String,
@@ -30,7 +32,7 @@ impl ProxyInfo {
     pub fn from_url(url: Url) -> Self {
         ProxyInfo {
             hostname: url.host_str().unwrap_or_default().to_owned(),
-            port: url.port_or_known_default(),
+            port: url.port(),
             username: decode_credential(url.username()),
             password: decode_credential(url.password().unwrap_or_default()),
             url,
