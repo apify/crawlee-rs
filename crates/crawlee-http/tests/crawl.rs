@@ -638,3 +638,97 @@ async fn file_download_streams_files() {
     }
     assert_eq!((items[2]["status"].as_u64(), items[2]["size"].as_u64()), (Some(404), Some(12)));
 }
+
+/// `DOMCrawler` with the built-in parser: queries, link extraction and `enqueue_links` through
+/// the parser.
+#[tokio::test]
+async fn dom_crawler_with_the_scraper_parser() {
+    use crawlee_http::dom::{DomContext, DomCrawler, ScraperParser};
+
+    let (addr, _hits) = serve().await;
+    let crawler = DomCrawler::builder(ScraperParser)
+        .services(Services::in_memory())
+        .max_requests_per_crawl(3)
+        .request_handler(|ctx: DomContext<ScraperParser>| async move {
+            let title = ctx.query_selector_one("title", None, |title| title.text()).await?;
+            let links = ctx.query_selector_all("a[href]", None, |links| links.len()).await.unwrap_or(0);
+            let missing = ctx.query_selector_all("article", None, |found| found.len()).await.unwrap_err();
+            ctx.push_data(&json!({ "title": title, "links": links, "missing": missing.to_string() }))?;
+            ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    items.sort_by_key(|item| item["title"].as_str().unwrap_or_default().to_owned());
+    let titles: Vec<&str> = items.iter().map(|item| item["title"].as_str().unwrap()).collect();
+    assert_eq!(titles.len(), 3, "links were enqueued through the parser: {titles:?}");
+    let start = items.iter().find(|item| item["title"] == "Start").unwrap();
+    assert_eq!(start["links"], 6);
+    assert_eq!(start["missing"], "Selector 'article' not found.");
+}
+
+/// A parser of one's own: lines of text, with "selectors" as substrings. A mutable parser waits
+/// for its selectors up to their timeout.
+#[tokio::test]
+async fn dom_crawler_with_a_parser_of_its_own() {
+    use std::time::{Duration, Instant};
+
+    use crawlee_http::dom::{DomContext, DomCrawler, DomParser, ParseInput};
+
+    struct Lines {
+        mutable: bool,
+    }
+
+    impl DomParser for Lines {
+        type Parsed = Vec<String>;
+        type Element<'a> = &'a str;
+
+        fn parse(&self, input: ParseInput<'_>) -> anyhow::Result<Vec<String>> {
+            Ok(input.body.split('>').map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect())
+        }
+
+        fn extract_links(
+            &self,
+            parsed: &Vec<String>,
+            selector: &str,
+            base_url: &url::Url,
+        ) -> anyhow::Result<Vec<url::Url>> {
+            Ok(parsed
+                .iter()
+                .filter(|line| line.contains(selector))
+                .filter_map(|line| line.split('"').nth(1))
+                .filter_map(|href| base_url.join(href).ok())
+                .collect())
+        }
+
+        fn query_selector_all<'a>(&self, parsed: &'a Vec<String>, selector: &str) -> anyhow::Result<Vec<&'a str>> {
+            Ok(parsed.iter().map(String::as_str).filter(|line| line.contains(selector)).collect())
+        }
+
+        fn mutable(&self) -> bool {
+            self.mutable
+        }
+    }
+
+    let (addr, _hits) = serve().await;
+    let crawler = DomCrawler::builder(Lines { mutable: true })
+        .services(Services::in_memory())
+        .request_handler(|ctx: DomContext<Lines>| async move {
+            let anchors = ctx.query_selector_all("<a href", None, |found| found.len()).await?;
+            let links = ctx.extract_links(Some("<a href"), None).await?;
+            let started = Instant::now();
+            let missing = ctx.query_selector_one("<article", Some(Duration::from_millis(200)), |_| ()).await;
+            assert!(missing.is_err());
+            assert!(started.elapsed() >= Duration::from_millis(200), "a mutable parser waits for its selectors");
+            ctx.push_data(&json!({ "anchors": anchors, "links": links.len() }))?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 1);
+    let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    assert_eq!(items, [json!({ "anchors": 6, "links": 6 })]);
+}
