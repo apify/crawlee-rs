@@ -714,7 +714,8 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
         .await
         .unwrap_err();
     assert!(
-        err.to_string().starts_with("Request userData for label 'DETAIL' failed schema validation:\nmissing field `sku`"),
+        err.to_string()
+            .starts_with("Request userData for label 'DETAIL' failed schema validation:\nmissing field `sku`"),
         "{err}"
     );
     // Labels without a typed route are not checked.
@@ -762,9 +763,13 @@ async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
                 if url.ends_with("/start") {
                     let attempt = ctx.request().retry_count;
                     let result = ctx
-                        .add_requests([format!("https://a.dev/child-{attempt}"), format!("https://a.dev/child-{attempt}")])
+                        .add_requests([
+                            format!("https://a.dev/child-{attempt}"),
+                            format!("https://a.dev/child-{attempt}"),
+                        ])
                         .await?;
-                    let present: Vec<bool> = result.added_requests.iter().map(|added| added.was_already_present).collect();
+                    let present: Vec<bool> =
+                        result.added_requests.iter().map(|added| added.was_already_present).collect();
                     assert_eq!(present, [false, true], "the second is the same request");
                     // Not in the queue before the commit.
                     assert_eq!(ctx.request_manager().total_count().await?, 1);

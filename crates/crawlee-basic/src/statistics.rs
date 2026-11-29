@@ -35,6 +35,8 @@ pub struct Statistics {
     key_value_store: StorageIdentifier,
     /// Custom fields (`stateExtension`).
     extension: Option<Box<dyn ExtensionState>>,
+    /// `saveErrorSnapshots`.
+    save_error_snapshots: bool,
     times: Mutex<Times>,
     /// The instance start was taken from a saved record, so `start()` keeps it.
     restored: AtomicBool,
@@ -65,6 +67,9 @@ struct Detail {
     status_codes: BTreeMap<u16, u64>,
     errors: BTreeMap<String, u64>,
     retry_errors: BTreeMap<String, u64>,
+    /// The snapshot URLs of the first occurrence of each error group (`firstErrorHtmlUrl`).
+    error_snapshots: BTreeMap<String, String>,
+    retry_error_snapshots: BTreeMap<String, String>,
 }
 
 impl Default for Statistics {
@@ -222,6 +227,7 @@ impl Statistics {
             persistence_enabled: true,
             key_value_store: StorageIdentifier::Default,
             extension: None,
+            save_error_snapshots: false,
             times: Mutex::new(Times::default()),
             restored: AtomicBool::new(false),
             succeeded: AtomicU64::new(0),
@@ -271,6 +277,26 @@ impl Statistics {
 
     pub fn log_message(&self) -> &str {
         &self.log_message
+    }
+
+    /// Save the page of the first occurrence of each error, as HTML in the default key-value store
+    /// (`saveErrorSnapshots`, `ErrorSnapshotter`). The pages of HTTP crawlers that responded with
+    /// HTML or XML are saved; [`FinalStatistics::error_snapshots`] has their public URLs.
+    pub fn with_save_error_snapshots(mut self, save: bool) -> Self {
+        self.save_error_snapshots = save;
+        self
+    }
+
+    pub fn save_error_snapshots(&self) -> bool {
+        self.save_error_snapshots
+    }
+
+    /// Records where the snapshot of the first occurrence of an error (of a retry, with `retry`)
+    /// was saved.
+    pub fn set_error_snapshot(&self, retry: bool, message: &str, url: String) {
+        let mut detail = self.detail.lock();
+        let snapshots = if retry { &mut detail.retry_error_snapshots } else { &mut detail.error_snapshots };
+        snapshots.insert(error_group(message), url);
     }
 
     /// Off, the statistics are neither restored nor saved (`persistenceOptions.enable`).
@@ -383,12 +409,22 @@ impl Statistics {
 
     /// Records the error of an attempt that will be retried. `requests_retries` counts finished
     /// requests that needed retries instead (see [`record_success`](Self::record_success)).
-    pub fn record_retry(&self, message: &str) {
-        *self.detail.lock().retry_errors.entry(error_group(message)).or_default() += 1;
+    /// Counts the error of a request about to be retried. Returns whether it is the first one of
+    /// its group.
+    pub fn record_retry(&self, message: &str) -> bool {
+        let mut detail = self.detail.lock();
+        let count = detail.retry_errors.entry(error_group(message)).or_default();
+        *count += 1;
+        *count == 1
     }
 
-    pub fn record_error(&self, message: &str) {
-        *self.detail.lock().errors.entry(error_group(message)).or_default() += 1;
+    /// Counts the error of a request that failed for good. Returns whether it is the first one of
+    /// its group.
+    pub fn record_error(&self, message: &str) -> bool {
+        let mut detail = self.detail.lock();
+        let count = detail.errors.entry(error_group(message)).or_default();
+        *count += 1;
+        *count == 1
     }
 
     pub fn record_status_code(&self, status: u16) {
@@ -490,6 +526,8 @@ impl Statistics {
             status_codes: detail.status_codes.clone(),
             errors: detail.errors.clone(),
             retry_errors: detail.retry_errors.clone(),
+            error_snapshots: detail.error_snapshots.clone(),
+            retry_error_snapshots: detail.retry_error_snapshots.clone(),
         }
     }
 
@@ -551,6 +589,8 @@ impl Statistics {
             status_codes,
             errors: serde_json::from_value(record.errors).unwrap_or_default(),
             retry_errors: serde_json::from_value(record.retry_errors).unwrap_or_default(),
+            error_snapshots: BTreeMap::new(),
+            retry_error_snapshots: BTreeMap::new(),
         };
         let mut times = self.times.lock();
         // Rebased so the runtime continues from where the saved run was.
@@ -641,6 +681,11 @@ pub struct FinalStatistics {
     pub status_codes: BTreeMap<u16, u64>,
     pub errors: BTreeMap<String, u64>,
     pub retry_errors: BTreeMap<String, u64>,
+    /// The public URL of the snapshot of the first occurrence of each error group in `errors`, with
+    /// [`Statistics::with_save_error_snapshots`] (`firstErrorHtmlUrl`).
+    pub error_snapshots: BTreeMap<String, String>,
+    /// The same for `retry_errors`.
+    pub retry_error_snapshots: BTreeMap<String, String>,
 }
 
 #[cfg(test)]

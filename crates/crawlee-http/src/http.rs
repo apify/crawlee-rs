@@ -884,6 +884,11 @@ impl Middleware<BasicContext> for HttpPipeline {
             content_type,
             body: Arc::new(Body::new(body, encoding)),
         };
+        // `context.body` is a string, which error snapshots save, only for HTML and XML in JS.
+        if response.content_type.is_html_or_xml() {
+            let body = response.body.clone();
+            ctx.set_error_snapshot_html(move || body.text().to_owned());
+        }
         let http_ctx = HttpContext { basic: ctx, response: Some(response), document: Arc::default() };
         if self.options.retry_on_blocked
             && let Some(reason) = self.blocked_reason(&http_ctx).await?

@@ -197,8 +197,9 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
   - `after_storage_commit` callbacks run once the commit was attempted, with its error if it
     failed. The commit has a timeout of its own (the crawler's internal timeout), outside the
     request timeout.
-  - Not ported yet: turning transactions off (`transactionalStorage: false`) and the `deferred`
-    queue policy.
+  - `.transactional_storage(false)` turns transactions off: a failed attempt keeps its writes.
+    `StorageWritePolicy { request_queue: StorageWriteMode::Deferred }` adds the requests a handler
+    enqueues only when it succeeds (v4's `deferred` policy).
   - Items are serialized once, when pushed, into `RawValue` bytes. There is no `structuredClone`
     step, and a backend (such as a future Apify one) can send those bytes as they are.
 - **HTML without `unsafe`.**
@@ -268,10 +269,6 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
   - cheerio's positional pseudo-classes (`:first`, `:last`, `:eq()`, `:nth()`, `:gt()`, `:lt()`,
     `:even`, `:odd`), which select by position in the result rather than in the document;
   - the impit options `http3`, `ignoreTlsErrors`, default headers and `localAddress`.
-- **Crawler:**
-  - the `transactionalStorage` options;
-  - `ErrorSnapshotter`;
-  - validating `userData` when requests are added.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

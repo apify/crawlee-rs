@@ -16,6 +16,8 @@ use crate::handler::{BoxFuture, RequestHandler};
 
 type Route<C> = Arc<dyn RequestHandler<C>>;
 type Middleware<C> = Arc<dyn Fn(C) -> BoxFuture<anyhow::Result<C>> + Send + Sync>;
+/// Checks the `user_data` of a request against a typed route; the error says what is wrong.
+type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 
 /// Dispatches requests to handlers by label, falling back to the default handler.
 ///
@@ -45,7 +47,7 @@ pub struct Router<C> {
     timeouts: HashMap<Option<String>, Duration>,
     middlewares: Vec<Middleware<C>>,
     /// The `user_data` checks of the typed routes, by label.
-    validators: HashMap<String, Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>>,
+    validators: HashMap<String, RouteValidator>,
 }
 
 impl<C> Default for Router<C> {

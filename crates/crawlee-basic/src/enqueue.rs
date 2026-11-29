@@ -10,9 +10,9 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crawlee_core::request::unique_key_to_request_id;
-use crawlee_core::{Request, StorageTransaction};
 use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
+use crawlee_core::{Request, StorageTransaction};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};

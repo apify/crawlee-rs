@@ -178,7 +178,12 @@ pub struct RequestScope {
     /// What runs once the attempt is over (`registerDeferredCleanup`), shared with the error
     /// handlers of the attempt.
     cleanups: Arc<DeferredCleanups>,
+    /// The page an error snapshot of this attempt saves (`context.body`).
+    pub(crate) error_snapshot_html: Mutex<Option<ErrorSnapshotSource>>,
 }
+
+/// Gives the HTML of the page an error snapshot saves.
+pub type ErrorSnapshotSource = Arc<dyn Fn() -> String + Send + Sync>;
 
 /// Cleanups registered by the handlers of one attempt.
 #[derive(Default)]
@@ -212,6 +217,7 @@ impl RequestScope {
             unpersisted_state: Arc::default(),
             id: crypto_random_object_id(10).into(),
             cleanups: Arc::default(),
+            error_snapshot_html: Mutex::new(None),
         })
     }
 
@@ -227,6 +233,7 @@ impl RequestScope {
             unpersisted_state: attempt.map(|attempt| attempt.unpersisted_state.clone()).unwrap_or_default(),
             id: attempt.map_or_else(|| crypto_random_object_id(10).into(), |attempt| attempt.id.clone()),
             cleanups: attempt.map(|attempt| attempt.cleanups.clone()).unwrap_or_default(),
+            error_snapshot_html: Mutex::new(None),
         })
     }
 
@@ -324,6 +331,16 @@ impl BasicContext {
 
     pub fn session(&self) -> Option<&Arc<Session>> {
         self.scope.session.as_ref()
+    }
+
+    /// Registers the HTML an error snapshot of this attempt saves, when the statistics save them
+    /// ([`Statistics::with_save_error_snapshots`](crate::Statistics::with_save_error_snapshots)):
+    /// the page, which HTTP crawlers register once they read an HTML or XML response. `html` is
+    /// called only when a snapshot is taken.
+    pub fn set_error_snapshot_html(&self, html: impl Fn() -> String + Send + Sync + 'static) {
+        if self.scope.shared.statistics.save_error_snapshots() {
+            *self.scope.error_snapshot_html.lock() = Some(Arc::new(html));
+        }
     }
 
     /// A random id of this context (`context.id`): one per attempt of the request, shared by

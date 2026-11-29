@@ -39,6 +39,56 @@ pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
 const MAYBE_RUN_INTERVAL: Duration = Duration::from_millis(500);
+/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, a hash
+/// of the error and the start of its message. JS hashes the stack trace with SHA-1; Rust errors
+/// have none, so the message (with its causes) is hashed with SHA-256.
+fn error_snapshot_key(error: &anyhow::Error) -> String {
+    use sha2::Digest as _;
+    let digest = sha2::Sha256::digest(format!("{error:#}").as_bytes());
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..30].to_owned();
+    let message = error.to_string();
+    let message = if message.is_empty() { "An error occurred".to_owned() } else { message };
+    let prefix: String = message.chars().take(30).collect();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let sanitize = |text: &str| text.trim_matches(|c: char| !is_word(c)).to_owned();
+    let name = format!("ERROR_SNAPSHOT_{}_{}", sanitize(&hash), sanitize(prefix.trim()));
+    let mut key = String::with_capacity(name.len());
+    let mut in_non_word = false;
+    for c in name.chars() {
+        if is_word(c) {
+            key.push(c);
+            in_non_word = false;
+        } else if !in_non_word {
+            key.push('-');
+            in_non_word = true;
+        }
+    }
+    key.chars().take(250).collect()
+}
+
+/// Saves the page of the failed attempt as the snapshot of the first occurrence of an error
+/// (`ErrorSnapshotter.captureSnapshot`), and records its URL. Fails silently, as in JS.
+async fn capture_error_snapshot(
+    shared: &CrawlerShared,
+    attempt: Option<&RequestScope>,
+    error: &anyhow::Error,
+    message: &str,
+    retry: bool,
+) {
+    if !shared.statistics.save_error_snapshots() {
+        return;
+    }
+    let Some(html) = attempt.and_then(|attempt| attempt.error_snapshot_html.lock().clone()) else { return };
+    let key = error_snapshot_key(error);
+    let store = &shared.key_value_store;
+    if store.set_bytes(&key, bytes::Bytes::from(html()), Some("text/html")).await.is_err() {
+        return;
+    }
+    if let Ok(Some(url)) = store.get_public_url(&key).await {
+        shared.statistics.set_error_snapshot(retry, message, url);
+    }
+}
+
 /// Releases the session-specific proxy of a session nothing will use again, once the attempt
 /// (with its error handlers) is over, however it ends.
 struct ReleaseProxy {
@@ -1853,7 +1903,9 @@ where
         let error = Arc::new(error);
 
         if self.can_be_retried(request, kind) {
-            shared.statistics.record_retry(&message);
+            if shared.statistics.record_retry(&message) {
+                capture_error_snapshot(shared, attempt, &error, &message, true).await;
+            }
             if let Some(handler) = &self.inner.error_handler
                 && let Err(handler_error) =
                     self.call_error_handler(handler, shared, attempt, request, error.clone()).await
@@ -1893,7 +1945,9 @@ where
         {
             session.retire();
         }
-        shared.statistics.record_error(&message);
+        if shared.statistics.record_error(&message) {
+            capture_error_snapshot(shared, attempt, &error, &message, false).await;
+        }
         manager.mark_request_as_handled(request).await?;
         shared.statistics.record_failure(started.elapsed(), request.retry_count);
         tracing::error!("Request failed and reached maximum retries. {message}");
