@@ -148,6 +148,15 @@ async fn serve() -> (SocketAddr, Hits) {
                 Html(r#"<html><body><iframe src="/_Incapsula_Resource?x=1"></iframe></body></html>"#)
             }),
         )
+        .route(
+            "/echo",
+            axum::routing::any(|method: axum::http::Method, headers: HeaderMap| async move {
+                let cookies: Vec<&str> =
+                    headers.get_all(header::COOKIE).iter().filter_map(|value| value.to_str().ok()).collect();
+                let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).map(str::to_owned);
+                axum::Json(json!({ "method": method.as_str(), "contentLength": length, "cookies": cookies }))
+            }),
+        )
         .with_state(hits.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -291,6 +300,49 @@ async fn request_state_follows_the_request_as_in_js() {
             ("failed handler", RequestState::ErrorHandler),
         ]
     );
+}
+
+#[tokio::test]
+async fn request_bodies_and_cookie_headers_as_in_js() {
+    // JS sends a body only with PATCH, POST and PUT (an empty one without a payload), and merges
+    // a `cookie` and a `Cookie` header into one.
+    let (addr, _) = serve().await;
+    let seen = Arc::new(parking_lot::Mutex::new(BTreeMap::new()));
+    let out = seen.clone();
+    let crawler = HttpCrawler::builder()
+        .services(Services::in_memory())
+        .request_handler(move |ctx: HttpContext| {
+            let out = out.clone();
+            async move {
+                let echoed: Value = ctx.json()?;
+                out.lock().insert(ctx.request().label().unwrap_or_default().to_owned(), echoed);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let echo = format!("http://{addr}/echo");
+    let request = |label: &str, method: &str, payload: Option<&str>| {
+        let mut builder = crawlee_core::Request::builder(format!("{echo}?{label}")).method(method).label(label);
+        if let Some(payload) = payload {
+            builder = builder.payload(payload);
+        }
+        builder.build().unwrap()
+    };
+    let cookies = crawlee_core::Request::builder(format!("{echo}?cookies"))
+        .label("cookies")
+        .headers([("Cookie".to_owned(), "a=1; b=2".to_owned()), ("cookie".to_owned(), "b=3; c=4".to_owned())])
+        .build()
+        .unwrap();
+    crawler.run([request("delete", "DELETE", Some("x")), request("post", "POST", None), cookies]).await.unwrap();
+
+    let seen = seen.lock();
+    assert_eq!(seen["delete"]["contentLength"], Value::Null, "no body with DELETE");
+    // POST gets an empty body, as in JS; reqwest (and impit, the JS default client, built on it)
+    // sends an empty body without a `Content-Length`.
+    assert_eq!(seen["post"]["method"], "POST");
+    assert_eq!(seen["cookies"]["cookies"], json!(["b=2; c=4; a=1"]));
 }
 
 #[tokio::test]

@@ -606,15 +606,44 @@ impl HttpPipeline {
             .map_err(|err| NonRetryableError::new(format!("Invalid URL '{}': {err}", request.url)))?;
         let method = Method::from_bytes(request.method.as_bytes())
             .map_err(|_| NonRetryableError::new(format!("Invalid HTTP method '{}'", request.method)))?;
+        // A `cookie` and a `Cookie` header are merged into one, as JS does (`mergeCookies`).
+        let merged_cookies = match (request.headers.get("cookie"), request.headers.get("Cookie")) {
+            (Some(lower), Some(upper)) => {
+                tracing::warn!(
+                    "Encountered mixed casing for the cookie headers for request {} ({}). Their values will be merged.",
+                    request.url,
+                    request.id.as_deref().unwrap_or_default()
+                );
+                let jar = crawlee_http_client::CookieJar::new();
+                for pair in [lower, upper].into_iter().flat_map(|header| header.split(';')).map(str::trim) {
+                    if !pair.is_empty() {
+                        jar.set_cookie(pair, &url);
+                    }
+                }
+                Some(jar.cookie_header(&url).unwrap_or_default())
+            }
+            _ => None,
+        };
         let mut headers = HeaderMap::with_capacity(request.headers.len());
         for (name, value) in &request.headers {
+            if merged_cookies.is_some() && (name == "cookie" || name == "Cookie") {
+                continue;
+            }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| NonRetryableError::new(format!("Invalid header name '{name}'")))?;
             let value = HeaderValue::from_str(value)
                 .map_err(|_| NonRetryableError::new(format!("Invalid value of header '{name}'")))?;
             headers.append(name, value);
         }
-        Ok(HttpRequest { method, url, headers, body: request.payload.clone().map(Bytes::from) })
+        if let Some(cookies) = merged_cookies.filter(|cookies| !cookies.is_empty()) {
+            let value = HeaderValue::from_str(&cookies)
+                .map_err(|_| NonRetryableError::new("Invalid value of header 'Cookie'".to_owned()))?;
+            headers.insert(http::header::COOKIE, value);
+        }
+        // A body only with PATCH, POST and PUT, an empty one without a payload, as in JS.
+        let body = matches!(method, Method::PATCH | Method::POST | Method::PUT)
+            .then(|| Bytes::from(request.payload.clone().unwrap_or_default()));
+        Ok(HttpRequest { method, url, headers, body })
     }
 
     /// The encoding the response declares, else the suggested one (`encodeResponse`). An encoding
