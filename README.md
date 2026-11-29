@@ -264,11 +264,9 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 
 - **HTTP crawling:**
   - `FileDownload`, and streaming a response body inside a handler;
-  - a pluggable `DOMParser` (`DOMCrawler`), and parsing XML responses in XML mode;
-  - HTML traversal (`parent`, `children`, `closest`, `siblings`, …) and jQuery pseudo-selectors
-    such as `:contains`;
-  - `sendRequest` defaults (the current request) and its options (`form`, `json`,
-    `searchParams`, auth, per-call proxy, cookie jar and timeout);
+  - a pluggable `DOMParser` (`DOMCrawler`);
+  - cheerio's positional pseudo-classes (`:first`, `:last`, `:eq()`, `:nth()`, `:gt()`, `:lt()`,
+    `:even`, `:odd`), which select by position in the result rather than in the document;
   - the impit options `http3`, `ignoreTlsErrors`, default headers and `localAddress`.
 - **Crawler:**
   - the `transactionalStorage` options;

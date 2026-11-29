@@ -509,3 +509,55 @@ fn social_matches_js() {
     }
     report.finish();
 }
+
+#[test]
+fn dom_selectors_and_traversal_match_cheerio() {
+    #[derive(Deserialize)]
+    struct Case {
+        id: String,
+        html: String,
+        selector: String,
+        ops: Vec<(String, Value)>,
+        expected: Value,
+    }
+    let mut report = Report::new("dom_traversal");
+    for case in golden::<Case>("dom_traversal") {
+        let document = Document::parse(&case.html);
+        let mut selection = document.select(&case.selector).unwrap();
+        let mut answer = None;
+        for (op, arg) in &case.ops {
+            let css = arg.as_str();
+            selection = match op.as_str() {
+                "find" => selection.find(css.unwrap()).unwrap(),
+                "filter" => selection.filter(css.unwrap()).unwrap(),
+                "not" => selection.not(css.unwrap()).unwrap(),
+                "has" => selection.has(css.unwrap()).unwrap(),
+                "is" => {
+                    answer = Some(selection.is(css.unwrap()).unwrap());
+                    break;
+                }
+                "parent" => selection.parent(css).unwrap(),
+                "parents" => selection.parents(css).unwrap(),
+                "closest" => selection.closest(css.unwrap()).unwrap(),
+                "children" => selection.children(css).unwrap(),
+                "siblings" => selection.siblings(css).unwrap(),
+                "next" => selection.next(css).unwrap(),
+                "prev" => selection.prev(css).unwrap(),
+                "nextAll" => selection.next_all(css).unwrap(),
+                "prevAll" => selection.prev_all(css).unwrap(),
+                "eq" => selection.eq(arg.as_i64().unwrap() as isize),
+                "first" => selection.first_selection(),
+                "last" => selection.last_selection(),
+                other => panic!("unknown op {other}"),
+            };
+        }
+        let actual = match answer {
+            Some(answer) => Value::from(answer),
+            None => Value::from(
+                selection.iter().map(|el| el.attr("id").unwrap_or(el.name()).to_owned()).collect::<Vec<_>>(),
+            ),
+        };
+        report.check(&case.id, actual, case.expected, &format!("{} {:?}", case.selector, case.ops));
+    }
+    report.finish();
+}

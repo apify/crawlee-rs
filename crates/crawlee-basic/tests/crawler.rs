@@ -628,6 +628,60 @@ async fn an_async_proxy_function_that_fails_is_tried_again() {
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
 
+/// Records what handlers send, answering every request with an empty 200.
+#[derive(Default)]
+struct SendRecorder(Mutex<Vec<(crawlee_http_client::HttpRequest, crawlee_http_client::SendOptions)>>);
+
+#[async_trait::async_trait]
+impl crawlee_http_client::HttpClient for SendRecorder {
+    async fn send_request(
+        &self,
+        request: crawlee_http_client::HttpRequest,
+        options: &crawlee_http_client::SendOptions,
+    ) -> Result<crawlee_http_client::HttpResponse, crawlee_http_client::HttpClientError> {
+        let url = request.url.clone();
+        self.0.lock().push((request, options.clone()));
+        Ok(crawlee_http_client::HttpResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            url,
+            body: bytes::Bytes::new(),
+            redirects: Vec::new(),
+        })
+    }
+}
+
+#[tokio::test]
+async fn send_request_with_defaults_to_the_current_request_and_session() {
+    use crawlee_basic::SendRequestOptions;
+
+    let client = Arc::new(SendRecorder::default());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .http_client(client.clone())
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.send_request_with(SendRequestOptions::new()).await?;
+            let proxy = url::Url::parse("http://per-call.proxy:8000").unwrap();
+            ctx.send_request_with(SendRequestOptions::new().proxy_url(proxy).timeout(Duration::from_secs(3))).await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let request = Request::builder("https://a.dev/api").method("POST").payload("{}").build().unwrap();
+    crawler.run([request]).await.unwrap();
+
+    let sent = client.0.lock();
+    assert_eq!(sent.len(), 2);
+    let (first, first_options) = &sent[0];
+    assert_eq!((first.method.as_str(), first.url.as_str()), ("POST", "https://a.dev/api"));
+    assert_eq!(first.body.as_deref(), Some(&b"{}"[..]));
+    assert!(first_options.cookie_jar.is_some(), "the session's cookies");
+    assert_eq!(first_options.timeout, Some(Duration::from_secs(30)));
+    let (_, second_options) = &sent[1];
+    assert_eq!(second_options.proxy_url.as_ref().unwrap().as_str(), "http://per-call.proxy:8000/");
+    assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));
+}
+
 #[tokio::test]
 async fn marker_errors_steer_retries() {
     let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();

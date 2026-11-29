@@ -27,6 +27,7 @@ use crate::enqueue::{CrawlerAddRequestsOptions, EnqueueError, SkipReason, Skippe
 use crate::errors::SkipRequestError;
 use crate::proxy::ProxyInfo;
 use crate::robots::RobotsCache;
+use crate::send_request::SendRequestOptions;
 use crate::session::Session;
 use crate::statistics::Statistics;
 use crate::timeout::{TimeoutExtensions, TimeoutWindow};
@@ -529,6 +530,26 @@ impl BasicContext {
             ..Default::default()
         };
         self.scope.shared.http_client.send_request(request, &options).await
+    }
+
+    /// Sends the request being handled again, with `options` overriding its URL, method, headers
+    /// or body, and the session's proxy, cookies or the timeout (`sendRequest(overrideRequest,
+    /// overrideOptions)`). `send_request_with(SendRequestOptions::new())` is `sendRequest()`.
+    pub async fn send_request_with(&self, options: SendRequestOptions) -> anyhow::Result<HttpResponse> {
+        let request = options.build_request(self.request())?;
+        let send_options = SendOptions {
+            proxy_url: options.proxy_url.clone().or_else(|| self.proxy_info().map(|proxy| proxy.url.clone())),
+            cookie_jar: options
+                .cookie_jar
+                .clone()
+                .or_else(|| self.session().map(|session| session.cookie_jar().clone())),
+            timeout: Some(options.timeout.unwrap_or(self.scope.shared.send_request_timeout)),
+            ignore_tls_errors: options.ignore_tls_errors
+                || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
+            fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            ..Default::default()
+        };
+        Ok(self.scope.shared.http_client.send_request(request, &send_options).await?)
     }
 }
 

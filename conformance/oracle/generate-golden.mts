@@ -602,3 +602,93 @@ write(
     await Promise.all(microdataCases.map(async ({ id, html }) => ({ id, html, expected: await extractMicrodata(html) }))),
 );
 
+
+// --- Selectors and traversal (cheerio) ----------------------------------------------------------
+
+const domHtml = `<html><head><title id="t">T</title></head><body id="body">
+<div id="fruits" class="list">
+  <h2 id="h">Fruits</h2>
+  <ul id="ul">
+    <li id="apple" class="fruit red">Apple pie</li>
+    <li id="orange" class="fruit">Orange juice</li>
+    <li id="pear" class="fruit green">Pear</li>
+    <li id="empty"></li>
+  </ul>
+  <p id="note">Fresh <b id="bold">APPLES</b> daily</p>
+</div>
+<form id="form">
+  <input id="i-text" type="text"><input id="i-empty-type" type=""><input id="i-none">
+  <input id="i-check" type="checkbox" checked><input id="i-radio" type="radio">
+  <input id="i-dis" type="text" disabled><button id="btn">Go</button><input id="i-btn" type="button">
+  <select id="sel"><option id="o1">One</option><option id="o2" selected>Two</option></select>
+  <select id="sel2"><option id="o3">Three</option><option id="o4">Four</option></select>
+  <textarea id="ta" required></textarea>
+  <fieldset id="fs" disabled><legend id="lg"><input id="i-in-legend"></legend><input id="i-in-fs"></fieldset>
+</form>
+<a id="link" href="/x">x</a><a id="anchor">no href</a>
+</body></html>`;
+
+const domCases: { id: string; selector: string; ops?: [string, string | number | null][] }[] = [
+    { id: 'contains', selector: 'li:contains("Apple")' },
+    { id: 'contains-unquoted', selector: 'li:contains(juice)' },
+    { id: 'contains-case', selector: ':contains("apples")' },
+    { id: 'icontains', selector: 'p:icontains("apples")' },
+    { id: 'contains-nested', selector: 'div:contains("Pear") > h2' },
+    { id: 'header', selector: ':header' },
+    { id: 'input', selector: ':input' },
+    { id: 'text', selector: ':text' },
+    { id: 'button', selector: ':button' },
+    { id: 'checkbox-radio', selector: ':checkbox, :radio' },
+    { id: 'checked', selector: ':checked' },
+    { id: 'selected', selector: 'option:selected' },
+    { id: 'disabled', selector: ':disabled' },
+    { id: 'enabled', selector: 'input:enabled' },
+    { id: 'required-optional', selector: 'textarea:required, select:optional' },
+    { id: 'parent-pseudo', selector: 'li:parent' },
+    { id: 'link', selector: 'a:link' },
+    { id: 'any-link', selector: ':any-link' },
+    { id: 'hover', selector: 'a:hover' },
+    { id: 'has', selector: 'div:has(b)' },
+    { id: 'find', selector: '#fruits', ops: [['find', 'li']] },
+    { id: 'find-nested', selector: 'div, ul', ops: [['find', 'li.fruit']] },
+    { id: 'filter', selector: 'li', ops: [['filter', '.fruit:not(.red)']] },
+    { id: 'not', selector: 'li', ops: [['not', '.fruit']] },
+    { id: 'is', selector: 'li', ops: [['is', '.green']] },
+    { id: 'is-not', selector: 'li', ops: [['is', 'p']] },
+    { id: 'has-method', selector: 'div, p, ul', ops: [['has', 'b']] },
+    { id: 'parent', selector: 'li', ops: [['parent', null]] },
+    { id: 'parent-filtered', selector: 'li, b', ops: [['parent', 'p']] },
+    { id: 'parents-one', selector: '#bold', ops: [['parents', null]] },
+    { id: 'parents-many', selector: '#bold, #pear', ops: [['parents', null]] },
+    { id: 'parents-filtered', selector: '#bold, #pear', ops: [['parents', 'div, ul']] },
+    { id: 'closest', selector: 'li, b', ops: [['closest', 'ul, p']] },
+    { id: 'closest-self', selector: '#pear', ops: [['closest', 'li']] },
+    { id: 'children', selector: '#fruits, #ul', ops: [['children', null]] },
+    { id: 'children-filtered', selector: '#ul', ops: [['children', '.fruit']] },
+    { id: 'siblings', selector: '#orange', ops: [['siblings', null]] },
+    { id: 'siblings-many', selector: '#orange, #pear', ops: [['siblings', null]] },
+    { id: 'next', selector: 'li', ops: [['next', null]] },
+    { id: 'next-filtered', selector: 'li', ops: [['next', '.green']] },
+    { id: 'prev', selector: '#pear, #apple', ops: [['prev', null]] },
+    { id: 'next-all', selector: '#apple, #orange', ops: [['nextAll', null]] },
+    { id: 'prev-all', selector: '#empty', ops: [['prevAll', null]] },
+    { id: 'prev-all-many', selector: '#empty, #pear', ops: [['prevAll', '.fruit']] },
+    { id: 'eq', selector: 'li', ops: [['eq', 1]] },
+    { id: 'eq-negative', selector: 'li', ops: [['eq', -1]] },
+    { id: 'eq-out-of-range', selector: 'li', ops: [['eq', 9]] },
+    { id: 'first-last', selector: 'li', ops: [['last', null]] },
+    { id: 'chain', selector: '#bold', ops: [['closest', 'div'], ['find', 'li'], ['filter', ':contains("e")'], ['first', null]] },
+];
+const $dom = cheerio.load(parseDocument(domHtml, { decodeEntities: true }));
+write(
+    'dom_traversal',
+    domCases.map(({ id, selector, ops = [] }) => {
+        let current: any = $dom(selector);
+        for (const [op, arg] of ops) {
+            current = arg === null ? current[op]() : current[op](arg);
+        }
+        const expected =
+            typeof current === 'boolean' ? current : current.toArray().map((el: any) => $dom(el).attr('id') ?? el.tagName);
+        return { id, html: domHtml, selector, ops, expected };
+    }),
+);
