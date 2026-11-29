@@ -1,18 +1,22 @@
 //! `include` / `exclude` URL patterns for `enqueue_links`.
 
+use fancy_regex::Regex;
 use globset::{GlobBuilder, GlobMatcher};
-use regex::Regex;
 
 /// A URL pattern: a glob (matched case-insensitively, `*` stays within one path segment, `**` spans
 /// segments, `{a,b}` alternatives) or a regular expression.
 ///
-/// Known differences from Crawlee for JS (listed in `allowed-differences.md`):
-/// - globs are matched by `globset`, not `minimatch`; `*` also matches a leading `.` in a segment,
-/// - regular expressions use the `regex` crate syntax (no look-around, no backreferences).
+/// Regular expressions take the syntax of a JS `RegExp`, look-around and backreferences included
+/// (`fancy-regex`, which leaves patterns without them to the `regex` crate).
+///
+/// Known differences from Crawlee for JS (listed in `allowed-differences.md`): globs are matched
+/// by `globset`, not `minimatch`.
 #[derive(Clone, Debug)]
 pub enum UrlPattern {
     Glob(String),
     Regex(Regex),
+    /// A pattern of the `regex` crate, matched by it.
+    RegexCrate(regex::Regex),
 }
 
 impl UrlPattern {
@@ -20,7 +24,7 @@ impl UrlPattern {
         UrlPattern::Glob(pattern.into())
     }
 
-    pub fn regex(pattern: &str) -> Result<Self, regex::Error> {
+    pub fn regex(pattern: &str) -> Result<Self, fancy_regex::Error> {
         Ok(UrlPattern::Regex(Regex::new(pattern)?))
     }
 }
@@ -43,6 +47,12 @@ impl From<Regex> for UrlPattern {
     }
 }
 
+impl From<regex::Regex> for UrlPattern {
+    fn from(value: regex::Regex) -> Self {
+        UrlPattern::RegexCrate(value)
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum PatternError {
     #[error("Cannot parse Glob pattern '{0}': it must be a non-empty string")]
@@ -60,6 +70,7 @@ pub enum PatternError {
 pub enum UrlMatcher {
     Glob(GlobMatcher),
     Regex(Regex),
+    RegexCrate(regex::Regex),
 }
 
 impl UrlMatcher {
@@ -80,13 +91,16 @@ impl UrlMatcher {
                 Ok(UrlMatcher::Glob(matcher))
             }
             UrlPattern::Regex(regex) => Ok(UrlMatcher::Regex(regex.clone())),
+            UrlPattern::RegexCrate(regex) => Ok(UrlMatcher::RegexCrate(regex.clone())),
         }
     }
 
     pub fn is_match(&self, url: &str) -> bool {
         match self {
             UrlMatcher::Glob(glob) => glob.is_match(url),
-            UrlMatcher::Regex(regex) => regex.is_match(url),
+            // An error means the backtracking limit was hit, where JS would run on: no match.
+            UrlMatcher::Regex(regex) => regex.is_match(url).unwrap_or(false),
+            UrlMatcher::RegexCrate(regex) => regex.is_match(url),
         }
     }
 }
@@ -130,6 +144,23 @@ mod tests {
         let single = UrlFilter::new(&["https://example.com/*".into()], &[]).unwrap();
         assert!(single.is_allowed("https://example.com/a"));
         assert!(!single.is_allowed("https://example.com/a/b"));
+    }
+
+    #[test]
+    fn regex_patterns_take_js_syntax() {
+        // Look-ahead and backreferences, as in a JS `RegExp`.
+        let filter = UrlFilter::new(
+            &[UrlPattern::regex(r"/product/(?!draft-)\w+$").unwrap(), UrlPattern::regex(r"/(\w+)/\1/").unwrap()],
+            &[],
+        )
+        .unwrap();
+        assert!(filter.is_allowed("https://shop.dev/product/shoe"));
+        assert!(!filter.is_allowed("https://shop.dev/product/draft-shoe"));
+        assert!(filter.is_allowed("https://shop.dev/twice/twice/x"));
+        assert!(!filter.is_allowed("https://shop.dev/once/twice/x"));
+        // A pattern of the regex crate still converts.
+        let plain: UrlPattern = regex::Regex::new(r"\.pdf$").unwrap().into();
+        assert!(UrlFilter::new(&[plain], &[]).unwrap().is_allowed("https://a.dev/f.pdf"));
     }
 
     #[test]
