@@ -1,0 +1,1079 @@
+//! Globs as Crawlee for JS matches `include` / `exclude` patterns: `new Minimatch(glob, { nocase:
+//! true })` of minimatch 11. A port of its matching, of the brace expansion it uses
+//! (`brace-expansion` 5) and of its matcher of one path portion (`@isaacs/nonrecursive-glob-match`,
+//! a Thompson NFA, so no pattern backtracks exponentially). Their optimizations, which do not
+//! change what matches, are left out. `conformance/golden/url_glob.json` checks it against JS.
+//!
+//! - **Negation and comments.** Each leading `!` negates the glob; a glob starting with `#` matches
+//!   nothing.
+//! - **Braces.** `{a,b}`, nested ones, and `{1..3}`, `{01..10}`, `{a..e}` and `{1..9..2}` ranges.
+//! - **Portions.** The glob and the URL are split on runs of `/`. `**` alone in a portion matches
+//!   any number of portions; `*` and `?` stay within one. Classes (`[a-z]`, `[!a]`,
+//!   `[[:alpha:]]`) and extglobs (`@(a|b)`, `?(…)`, `*(…)`, `+(…)`, `!(…)`) are supported.
+//! - **Dots.** A wildcard never matches the leading `.` of a portion, `**` never walks into one,
+//!   and `.` and `..` only match literal dots.
+//! - **Case.** Matching ignores case.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------------------------
+// Brace expansion (brace-expansion 5)
+// ---------------------------------------------------------------------------------------------
+
+const EXPANSION_MAX: usize = 100_000;
+const EXPANSION_MAX_DEPTH: usize = 1_000;
+const EXPANSION_MAX_REWRITES: usize = 1_000;
+
+const ESC_SLASH: &str = "\0SLASH\0";
+const ESC_OPEN: &str = "\0OPEN\0";
+const ESC_CLOSE: &str = "\0CLOSE\0";
+const ESC_COMMA: &str = "\0COMMA\0";
+const ESC_PERIOD: &str = "\0PERIOD\0";
+
+fn escape_braces(s: &str) -> String {
+    s.replace("\\\\", ESC_SLASH)
+        .replace("\\{", ESC_OPEN)
+        .replace("\\}", ESC_CLOSE)
+        .replace("\\,", ESC_COMMA)
+        .replace("\\.", ESC_PERIOD)
+}
+
+fn unescape_braces(s: &str) -> String {
+    s.replace(ESC_SLASH, "\\")
+        .replace(ESC_OPEN, "{")
+        .replace(ESC_CLOSE, "}")
+        .replace(ESC_COMMA, ",")
+        .replace(ESC_PERIOD, ".")
+}
+
+/// `str.indexOf(c, from)` of JS over bytes, `-1` when not found.
+fn index_of(s: &[u8], c: u8, from: isize) -> isize {
+    let from = from.max(0) as usize;
+    s.get(from..).and_then(|rest| rest.iter().position(|&b| b == c)).map_or(-1, |p| (p + from) as isize)
+}
+
+/// `range('{', '}', str)` of balanced-match: the first balanced pair.
+fn balanced_range(s: &str) -> Option<(usize, usize)> {
+    let b = s.as_bytes();
+    let mut ai = index_of(b, b'{', 0);
+    let mut bi = index_of(b, b'}', ai + 1);
+    let mut i = ai;
+    if ai < 0 || bi <= 0 {
+        return None;
+    }
+    let mut begs: Vec<isize> = Vec::new();
+    let mut left = b.len() as isize;
+    let mut right = None;
+    let mut result = None;
+    while i >= 0 && result.is_none() {
+        if i == ai {
+            begs.push(i);
+            ai = index_of(b, b'{', i + 1);
+        } else if begs.len() == 1 {
+            result = begs.pop().map(|r| (r, bi));
+        } else {
+            if let Some(beg) = begs.pop()
+                && beg < left
+            {
+                left = beg;
+                right = Some(bi);
+            }
+            bi = index_of(b, b'}', i + 1);
+        }
+        i = if ai < bi && ai >= 0 { ai } else { bi };
+    }
+    if !begs.is_empty()
+        && let Some(right) = right
+    {
+        result = Some((left, right));
+    }
+    result.map(|(a, b)| (a as usize, b as usize))
+}
+
+struct Balanced {
+    end: usize,
+    pre: String,
+    body: String,
+    post: String,
+    unmatched: bool,
+}
+
+fn balanced(s: &str, masked: &str) -> Option<Balanced> {
+    let (start, end) = balanced_range(masked)?;
+    let unmatched = masked.find('{').is_some_and(|first| first < start);
+    Some(Balanced {
+        end,
+        pre: s[..start].to_owned(),
+        body: s[start + 1..end].to_owned(),
+        post: s[end + 1..].to_owned(),
+        unmatched,
+    })
+}
+
+/// Masks the `{` that no `}` closes, so that the next search skips them.
+fn mask_unmatched_opens(masked: &str) -> String {
+    let mut open = Vec::new();
+    for (i, c) in masked.bytes().enumerate() {
+        if c == b'{' {
+            open.push(i);
+        } else if c == b'}' {
+            open.pop();
+        }
+    }
+    let mut out = masked.as_bytes().to_vec();
+    for at in open {
+        out[at] = 0;
+    }
+    String::from_utf8(out).expect("only ASCII bytes were replaced")
+}
+
+fn comma_set_follows(s: &str) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut close = false;
+    for i in (0..chars.len()).rev() {
+        match chars[i] {
+            '}' => close = true,
+            '\n' | '\r' | '\u{2028}' | '\u{2029}' => close = false,
+            ',' if close && chars.get(i + 1) != Some(&',') => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn parse_comma_parts(s: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut carry = String::new();
+    let mut s = s.to_owned();
+    loop {
+        let Some(m) = balanced(&s, &s) else {
+            let mut tail: Vec<String> = s.split(',').map(str::to_owned).collect();
+            tail[0] = format!("{carry}{}", tail[0]);
+            parts.extend(tail);
+            return parts;
+        };
+        let mut p: Vec<String> = m.pre.split(',').map(str::to_owned).collect();
+        p[0] = format!("{carry}{}", p[0]);
+        let last = p.len() - 1;
+        p[last].push_str(&format!("{{{}}}", m.body));
+        if m.post.is_empty() {
+            parts.extend(p);
+            return parts;
+        }
+        carry = p.pop().unwrap_or_default();
+        parts.extend(p);
+        s = m.post;
+    }
+}
+
+/// `numeric()`: the number, or else the code of the first char.
+fn numeric(s: &str) -> i64 {
+    s.trim().parse::<i64>().unwrap_or_else(|_| s.chars().next().map_or(0, |c| c as i64))
+}
+
+fn is_padded(s: &str) -> bool {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    let mut chars = digits.chars();
+    chars.next() == Some('0') && chars.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+fn expand_sequence(body: &str, alpha: bool) -> Vec<String> {
+    let n: Vec<&str> = body.split("..").collect();
+    let (x, y) = (numeric(n[0]), numeric(n[1]));
+    let width = n[0].chars().count().max(n[1].chars().count());
+    let mut incr = if n.len() == 3 { numeric(n[2]).abs().max(1) } else { 1 };
+    let reverse = y < x;
+    if reverse {
+        incr = -incr;
+    }
+    let pad = n.iter().any(|s| is_padded(s));
+    let mut out = Vec::new();
+    let mut i = x;
+    while (if reverse { i >= y } else { i <= y }) && out.len() < EXPANSION_MAX {
+        let c = if alpha {
+            match char::from_u32(i as u32) {
+                Some('\\') | None => String::new(),
+                Some(c) => c.to_string(),
+            }
+        } else {
+            let mut c = i.to_string();
+            if pad {
+                let need = width.saturating_sub(c.chars().count());
+                if need > 0 {
+                    let z = "0".repeat(need);
+                    c = if i < 0 { format!("-{z}{}", &c[1..]) } else { format!("{z}{c}") };
+                }
+            }
+            c
+        };
+        out.push(c);
+        i += incr;
+    }
+    out
+}
+
+fn combine(acc: &[String], pre: &str, values: &[String], drop_empties: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let non_empty: Vec<String> = values.iter().filter(|v| !v.is_empty()).cloned().collect();
+    'outer: for a in acc {
+        let prefix = format!("{a}{pre}");
+        let vs = if drop_empties && prefix.is_empty() { &non_empty } else { values };
+        for v in vs {
+            if out.len() >= EXPANSION_MAX {
+                break 'outer;
+            }
+            out.push(format!("{prefix}{v}"));
+        }
+    }
+    out
+}
+
+fn is_numeric_sequence(body: &str) -> bool {
+    let parts: Vec<&str> = body.split("..").collect();
+    let int = |s: &str| {
+        let d = s.strip_prefix('-').unwrap_or(s);
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+    };
+    (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| int(p))
+}
+
+fn is_alpha_sequence(body: &str) -> bool {
+    let parts: Vec<&str> = body.split("..").collect();
+    let letter = |s: &str| s.len() == 1 && s.bytes().all(|b| b.is_ascii_alphabetic());
+    let int = |s: &str| {
+        let d = s.strip_prefix('-').unwrap_or(s);
+        !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+    };
+    (parts.len() == 2 || parts.len() == 3)
+        && letter(parts[0])
+        && letter(parts[1])
+        && (parts.len() == 2 || int(parts[2]))
+}
+
+fn expand_inner(s: &str, depth: usize, mut is_top: bool) -> Vec<String> {
+    if depth > EXPANSION_MAX_DEPTH {
+        return vec![s.to_owned()];
+    }
+    let mut acc = vec![String::new()];
+    let mut rewrites = 0;
+    let mut drop_empties = false;
+    let mut first_group = true;
+    let mut s = s.to_owned();
+    let mut masked = s.clone();
+    loop {
+        let Some(m) = balanced(&s, &masked) else {
+            return combine(&acc, &s, &[String::new()], drop_empties);
+        };
+        if m.unmatched {
+            masked = mask_unmatched_opens(&masked);
+        }
+        let literal = |acc: &[String]| {
+            combine(acc, &format!("{}{{{}}}{}", m.pre, m.body, m.post), &[String::new()], drop_empties)
+        };
+        if m.pre.ends_with('$') {
+            acc =
+                combine(&acc, &format!("{}{{{}}}", m.pre, m.body), &[String::new()], drop_empties && m.post.is_empty());
+            first_group = false;
+            if m.post.is_empty() {
+                break;
+            }
+            masked = masked[m.end + 1..].to_owned();
+            s = m.post;
+            continue;
+        }
+        let alpha = is_alpha_sequence(&m.body);
+        let is_sequence = is_numeric_sequence(&m.body) || alpha;
+        let is_options = m.body.contains(',');
+        if !is_sequence && !is_options {
+            if rewrites < EXPANSION_MAX_REWRITES && comma_set_follows(&m.post) {
+                rewrites += 1;
+                masked = format!("{}{ESC_CLOSE}{}", &masked[..m.end], &masked[m.end + 1..]);
+                s = format!("{}{{{}{ESC_CLOSE}{}", m.pre, m.body, m.post);
+                is_top = true;
+                continue;
+            }
+            return literal(&acc);
+        }
+        if first_group {
+            drop_empties = is_top && !is_sequence;
+            first_group = false;
+        }
+        let values = if is_sequence {
+            expand_sequence(&m.body, alpha)
+        } else {
+            let mut n = parse_comma_parts(&m.body);
+            if n.len() == 1 {
+                n = expand_inner(&n[0], depth + 1, false).into_iter().map(|v| format!("{{{v}}}")).collect();
+                if n.len() == 1 {
+                    acc = combine(
+                        &acc,
+                        &format!("{}{}", m.pre, n[0]),
+                        &[String::new()],
+                        drop_empties && m.post.is_empty(),
+                    );
+                    if m.post.is_empty() {
+                        break;
+                    }
+                    masked = masked[m.end + 1..].to_owned();
+                    s = m.post;
+                    continue;
+                }
+            }
+            let drops_empties =
+                drop_empties && m.post.is_empty() && m.pre.is_empty() && acc.iter().all(|a| a.is_empty());
+            let mut values = Vec::new();
+            'outer: for part in &n {
+                for v in expand_inner(part, depth + 1, false) {
+                    if drops_empties && v.is_empty() {
+                        continue;
+                    }
+                    if values.len() >= EXPANSION_MAX {
+                        break 'outer;
+                    }
+                    values.push(v);
+                }
+            }
+            values
+        };
+        acc = combine(&acc, &m.pre, &values, drop_empties && m.post.is_empty());
+        if m.post.is_empty() {
+            break;
+        }
+        masked = masked[m.end + 1..].to_owned();
+        s = m.post;
+    }
+    acc
+}
+
+/// `expand()` of brace-expansion.
+fn expand(s: &str) -> Vec<String> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let s = match s.strip_prefix("{}") {
+        Some(rest) => format!("\\{{\\}}{rest}"),
+        None => s.to_owned(),
+    };
+    expand_inner(&escape_braces(&s), 0, true).iter().map(|v| unescape_braces(v)).collect()
+}
+
+/// `braceExpand()` of minimatch: the glob unchanged unless a `{` is closed by a `}` with no `{`
+/// (or line break) between them; escaped backslashes doubled, so they stay escaped.
+fn brace_expand(pattern: &str) -> Vec<String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let has_pair = chars.iter().enumerate().any(|(i, &c)| {
+        c == '{'
+            && chars[i + 1..]
+                .iter()
+                .take_while(|&&c| c != '{' && !matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'))
+                .any(|&c| c == '}')
+    });
+    if !has_pair {
+        return vec![pattern.to_owned()];
+    }
+    expand(&pattern.replace("\\\\", "\\\\\\\\"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// One path portion (@isaacs/nonrecursive-glob-match)
+// ---------------------------------------------------------------------------------------------
+
+/// A `[...]` class, as one regular expression tested on one char.
+#[derive(Debug)]
+enum Class {
+    Never,
+    Re(regex::Regex),
+}
+
+impl Class {
+    fn test(&self, c: char) -> bool {
+        match self {
+            Class::Never => false,
+            Class::Re(re) => re.is_match(c.encode_utf8(&mut [0; 4])),
+        }
+    }
+}
+
+const POSIX_CLASSES: [(&str, &str, bool); 14] = [
+    ("[:alnum:]", r"\p{L}\p{Nl}\p{Nd}", false),
+    ("[:alpha:]", r"\p{L}\p{Nl}", false),
+    ("[:ascii:]", r"\x00-\x7f", false),
+    ("[:blank:]", r"\p{Zs}\t", false),
+    ("[:cntrl:]", r"\p{Cc}", false),
+    ("[:digit:]", r"\p{Nd}", false),
+    ("[:graph:]", r"\p{Z}\p{C}", true),
+    ("[:lower:]", r"\p{Ll}", false),
+    ("[:print:]", r"\p{C}", true),
+    ("[:punct:]", r"\p{P}\p{S}", false),
+    ("[:space:]", r"\p{Z}\t\r\n\v\f", false),
+    ("[:upper:]", r"\p{Lu}", false),
+    ("[:word:]", r"\p{L}\p{Nl}\p{Nd}\p{Pc}", false),
+    ("[:xdigit:]", r"A-Fa-f0-9", false),
+];
+
+/// Escapes a char for a class: as JS does (`[ ] \ -`), and `& ~`, which Rust's class syntax
+/// reads as set operations when doubled.
+fn class_escape(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        if matches!(c, '[' | ']' | '\\' | '-' | '&' | '~') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `parseClass()`: the class at `pos` (a `[`), and how many chars it takes; 0 when it is not a
+/// class, and the `[` is a literal.
+fn parse_class(glob: &[char], pos: usize, nocase: bool) -> (Class, usize) {
+    let mut ranges: Vec<String> = Vec::new();
+    let mut negs: Vec<&str> = Vec::new();
+    let mut i = pos + 1;
+    let mut saw_start = false;
+    let mut escaping = false;
+    let mut negate = false;
+    let mut end_pos = pos;
+    let mut range_start: Option<char> = None;
+    'outer: while i < glob.len() {
+        let c = glob[i];
+        if (c == '!' || c == '^') && i == pos + 1 {
+            negate = true;
+            i += 1;
+            continue;
+        }
+        if c == ']' && saw_start && !escaping {
+            end_pos = i + 1;
+            break;
+        }
+        saw_start = true;
+        if c == '\\' && !escaping {
+            escaping = true;
+            i += 1;
+            continue;
+        }
+        if c == '[' && !escaping {
+            for (name, unicode, negated) in POSIX_CLASSES {
+                let name: Vec<char> = name.chars().collect();
+                if glob[i..].starts_with(&name) {
+                    if range_start.is_some() {
+                        return (Class::Never, glob.len() - pos);
+                    }
+                    i += name.len();
+                    if negated {
+                        negs.push(unicode);
+                    } else {
+                        ranges.push(unicode.to_owned());
+                    }
+                    continue 'outer;
+                }
+            }
+        }
+        escaping = false;
+        if let Some(start) = range_start.take() {
+            if c > start {
+                ranges.push(format!("{}-{}", class_escape(&start.to_string()), class_escape(&c.to_string())));
+            } else if c == start {
+                ranges.push(class_escape(&c.to_string()));
+            }
+            i += 1;
+            continue;
+        }
+        if glob.get(i + 1) == Some(&'-') && glob.get(i + 2) == Some(&']') {
+            ranges.push(class_escape(&format!("{c}-")));
+            i += 2;
+            continue;
+        }
+        if glob.get(i + 1) == Some(&'-') {
+            range_start = Some(c);
+            i += 2;
+            continue;
+        }
+        ranges.push(class_escape(&c.to_string()));
+        i += 1;
+    }
+    if end_pos < i {
+        return (Class::Never, 0);
+    }
+    if ranges.is_empty() && negs.is_empty() {
+        return (Class::Never, glob.len() - pos);
+    }
+    let sranges = format!("[{}{}]", if negate { "^" } else { "" }, ranges.join(""));
+    let snegs = format!("[{}{}]", if negate { "" } else { "^" }, negs.join(""));
+    let comb = match (ranges.is_empty(), negs.is_empty()) {
+        (false, false) => format!("({sranges}|{snegs})"),
+        (false, true) => sranges,
+        _ => snegs,
+    };
+    let flags = if nocase { "(?i)" } else { "" };
+    match regex::Regex::new(&format!("{flags}^{comb}")) {
+        Ok(re) => (Class::Re(re), end_pos - pos),
+        Err(_) => (Class::Never, end_pos - pos),
+    }
+}
+
+#[derive(Debug)]
+enum Tok {
+    Lit(char),
+    Class(Arc<Class>),
+    Open(char),
+    Bar,
+    Close,
+    Star,
+    Any,
+}
+
+#[derive(Debug)]
+enum Item {
+    Lit(char),
+    Class(Arc<Class>),
+    Star,
+    Any,
+    Ext(char, Vec<Vec<Item>>),
+}
+
+fn tokenize(p: &[char], nocase: bool, noext: bool) -> Vec<Tok> {
+    let mut toks = Vec::new();
+    let mut i = 0;
+    while i < p.len() {
+        let c = p[i];
+        if c == '\\' {
+            // A trailing `\` is a literal `\`.
+            toks.push(Tok::Lit(p.get(i + 1).copied().unwrap_or('\\')));
+            i += 2;
+            continue;
+        }
+        if c == '[' {
+            let (class, consumed) = parse_class(p, i, nocase);
+            if consumed > 0 {
+                toks.push(Tok::Class(Arc::new(class)));
+                i += consumed;
+                continue;
+            }
+        }
+        if !noext && "!?+*@".contains(c) && p.get(i + 1) == Some(&'(') {
+            toks.push(Tok::Open(c));
+            i += 2;
+            continue;
+        }
+        toks.push(match c {
+            '|' if !noext => Tok::Bar,
+            ')' if !noext => Tok::Close,
+            '*' => Tok::Star,
+            '?' => Tok::Any,
+            c => Tok::Lit(c),
+        });
+        i += 1;
+    }
+    toks
+}
+
+/// The close token of each open token.
+fn pair(toks: &[Tok]) -> HashMap<usize, usize> {
+    let mut pairs = HashMap::new();
+    let mut stack = Vec::new();
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::Open(_) => stack.push(i),
+            Tok::Close => {
+                if let Some(open) = stack.pop() {
+                    pairs.insert(open, i);
+                }
+            }
+            _ => {}
+        }
+    }
+    pairs
+}
+
+/// The alternatives between `start` and `end`. Bars and closes outside a closed extglob are
+/// literal.
+fn build(toks: &[Tok], pairs: &HashMap<usize, usize>, start: usize, end: usize, top: bool) -> Vec<Vec<Item>> {
+    let mut alts = vec![Vec::new()];
+    let mut i = start;
+    while i < end {
+        let seq = alts.last_mut().expect("never empty");
+        match &toks[i] {
+            Tok::Open(kind) => match pairs.get(&i) {
+                Some(&close) => {
+                    let sub = build(toks, pairs, i + 1, close, false);
+                    seq.push(Item::Ext(*kind, sub));
+                    i = close;
+                }
+                None => {
+                    seq.push(Item::Lit(*kind));
+                    seq.push(Item::Lit('('));
+                }
+            },
+            Tok::Bar if !top => alts.push(Vec::new()),
+            Tok::Bar => seq.push(Item::Lit('|')),
+            Tok::Close => seq.push(Item::Lit(')')),
+            Tok::Lit(c) => seq.push(Item::Lit(*c)),
+            Tok::Class(class) => seq.push(Item::Class(class.clone())),
+            Tok::Star => seq.push(Item::Star),
+            Tok::Any => seq.push(Item::Any),
+        }
+        i += 1;
+    }
+    alts
+}
+
+const MATCH: usize = 0;
+
+#[derive(Debug)]
+enum Node {
+    Match,
+    Lit(char, usize),
+    Any(usize),
+    Star(usize),
+    Class(Arc<Class>, usize),
+    Split(Vec<usize>),
+    /// A negated sub-pattern (ending in [`MATCH`]), then the node after it.
+    Neg(usize, usize),
+}
+
+struct Graph {
+    nodes: Vec<Node>,
+}
+
+impl Graph {
+    fn push(&mut self, node: Node) -> usize {
+        self.nodes.push(node);
+        self.nodes.len() - 1
+    }
+
+    fn seq(&mut self, items: &[Item], next: usize) -> usize {
+        items.iter().rev().fold(next, |next, item| self.item(item, next))
+    }
+
+    fn alts(&mut self, alts: &[Vec<Item>], next: usize) -> Vec<usize> {
+        alts.iter().map(|alt| self.seq(alt, next)).collect()
+    }
+
+    fn item(&mut self, item: &Item, next: usize) -> usize {
+        match item {
+            Item::Lit(c) => self.push(Node::Lit(*c, next)),
+            Item::Any => self.push(Node::Any(next)),
+            Item::Star => self.push(Node::Star(next)),
+            Item::Class(class) => self.push(Node::Class(class.clone(), next)),
+            Item::Ext('@', alts) => {
+                let outs = self.alts(alts, next);
+                self.push(Node::Split(outs))
+            }
+            Item::Ext('?', alts) => {
+                let mut outs = vec![next];
+                outs.extend(self.alts(alts, next));
+                self.push(Node::Split(outs))
+            }
+            Item::Ext('!', alts) => {
+                let outs = self.alts(alts, MATCH);
+                let sub = self.push(Node::Split(outs));
+                self.push(Node::Neg(sub, next))
+            }
+            // `*` and `+`: loop back after each match.
+            Item::Ext(kind, alts) => {
+                let after = self.push(Node::Split(Vec::new()));
+                let outs = self.alts(alts, after);
+                let entry = self.push(Node::Split(outs));
+                self.nodes[after] = Node::Split(vec![next, entry]);
+                if *kind == '*' { after } else { entry }
+            }
+        }
+    }
+}
+
+/// The threads at one position of the string.
+#[derive(Clone, Debug, Default)]
+struct State {
+    threads: Vec<usize>,
+    matched: bool,
+    runs: Vec<Run>,
+    /// The sorted ids of the threads, with [`MATCH`] first when matched, once done.
+    ids: Vec<usize>,
+}
+
+impl State {
+    fn dead(&self) -> bool {
+        self.threads.is_empty() && !self.matched && self.runs.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Run {
+    neg: usize,
+    state: State,
+}
+
+fn same_state(a: &State, b: &State) -> bool {
+    a.ids == b.ids
+        && a.runs.len() == b.runs.len()
+        && a.runs.iter().all(|r| b.runs.iter().any(|o| o.neg == r.neg && same_state(&o.state, &r.state)))
+}
+
+/// A state being built, with the nodes it walked through and the threads it holds.
+#[derive(Default)]
+struct Building {
+    state: State,
+    seen: HashSet<usize>,
+    has: HashSet<usize>,
+}
+
+impl Building {
+    fn done(mut self) -> State {
+        let mut ids = self.state.threads.clone();
+        ids.sort_unstable();
+        if self.state.matched {
+            ids.insert(0, MATCH);
+        }
+        self.state.ids = ids;
+        self.state
+    }
+}
+
+struct Sim<'a> {
+    nodes: &'a [Node],
+    nocase: bool,
+    /// The string is `.` or `..`, which only literal dots match.
+    dots: bool,
+    /// The string starts with `.`, which a wildcard does not match.
+    dot_start: bool,
+}
+
+impl Sim<'_> {
+    /// Wildcards do not match a leading dot. In a negated sub-pattern this does not apply,
+    /// because the negation itself cannot match a leading dot.
+    fn restricted(&self, i: usize, top: bool) -> bool {
+        top && (self.dots || (self.dot_start && i == 0))
+    }
+
+    fn add(&self, b: &mut Building, node: usize, i: usize, top: bool) {
+        match &self.nodes[node] {
+            Node::Split(outs) => {
+                if !b.seen.insert(node) {
+                    return;
+                }
+                for &out in outs {
+                    self.add(b, out, i, top);
+                }
+            }
+            Node::Neg(sub, _) => {
+                if !b.seen.insert(node) {
+                    return;
+                }
+                let mut sub_state = Building::default();
+                self.add(&mut sub_state, *sub, i, false);
+                self.add_run(b, Run { neg: node, state: sub_state.done() }, i, top);
+            }
+            Node::Star(next) => {
+                // A `*` cannot start a dotfile, even if it matches nothing.
+                if self.restricted(i, top) {
+                    return;
+                }
+                if b.has.insert(node) {
+                    b.state.threads.push(node);
+                    self.add(b, *next, i, top);
+                }
+            }
+            Node::Match => b.state.matched = true,
+            _ => {
+                if b.has.insert(node) {
+                    b.state.threads.push(node);
+                }
+            }
+        }
+    }
+
+    fn add_run(&self, b: &mut Building, run: Run, i: usize, top: bool) {
+        if b.state.runs.iter().any(|r| r.neg == run.neg && same_state(&r.state, &run.state)) {
+            return;
+        }
+        let matched = run.state.matched;
+        let Node::Neg(_, next) = self.nodes[run.neg] else { unreachable!("a run is of a negation") };
+        b.state.runs.push(run);
+        if !matched {
+            self.add(b, next, i, top);
+        }
+    }
+
+    fn lit_match(&self, l: char, c: char) -> bool {
+        c == l || (self.nocase && (c.to_lowercase().eq(l.to_lowercase()) || c.to_uppercase().eq(l.to_uppercase())))
+    }
+
+    /// The threads after char `c` at index `i`.
+    fn step(&self, state: &State, c: char, i: usize, top: bool) -> State {
+        let mut b = Building::default();
+        for &th in &state.threads {
+            match &self.nodes[th] {
+                Node::Lit(l, next) if self.lit_match(*l, c) => self.add(&mut b, *next, i + 1, top),
+                Node::Any(next) if !self.restricted(i, top) => self.add(&mut b, *next, i + 1, top),
+                Node::Class(class, next) if !self.restricted(i, top) && class.test(c) => {
+                    self.add(&mut b, *next, i + 1, top)
+                }
+                Node::Star(_) if !self.restricted(i, top) => self.add(&mut b, th, i + 1, top),
+                _ => {}
+            }
+        }
+        if !self.restricted(i, top) {
+            for run in &state.runs {
+                // A sub-pattern with no threads cannot match again, so the run stays the same.
+                if run.state.dead() {
+                    self.add_run(&mut b, run.clone(), i + 1, top);
+                    continue;
+                }
+                let sub = self.step(&run.state, c, i, false);
+                self.add_run(&mut b, Run { neg: run.neg, state: sub }, i + 1, top);
+            }
+        }
+        b.done()
+    }
+}
+
+/// A matcher of one path portion (`Matcher` of `@isaacs/nonrecursive-glob-match`).
+#[derive(Debug)]
+struct PortionMatcher {
+    nodes: Vec<Node>,
+    start: usize,
+    nocase: bool,
+}
+
+impl PortionMatcher {
+    fn new(pattern: &str, nocase: bool) -> Self {
+        let chars: Vec<char> = pattern.chars().collect();
+        // A pattern that is only an empty extglob is literal, except for `!()`, which matches any
+        // non-empty string.
+        let literal = chars.len() == 3 && "?*+@".contains(chars[0]) && chars[1] == '(' && chars[2] == ')';
+        let toks = tokenize(&chars, nocase, literal);
+        let alts = build(&toks, &pair(&toks), 0, toks.len(), true);
+        let mut graph = Graph { nodes: vec![Node::Match] };
+        let start = graph.seq(&alts[0], MATCH);
+        PortionMatcher { nodes: graph.nodes, start, nocase }
+    }
+
+    fn test(&self, s: &str) -> bool {
+        let dots = s == "." || s == "..";
+        let sim = Sim { nodes: &self.nodes, nocase: self.nocase, dots, dot_start: !dots && s.starts_with('.') };
+        let mut b = Building::default();
+        sim.add(&mut b, self.start, 0, true);
+        let mut state = b.done();
+        for (i, c) in s.chars().enumerate() {
+            if state.dead() {
+                return false;
+            }
+            state = sim.step(&state, c, i, true);
+        }
+        state.matched
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Minimatch
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+enum Portion {
+    /// `**` alone in a portion.
+    Globstar,
+    /// An empty portion, as before a leading or after a trailing `/`.
+    Empty,
+    Matcher(PortionMatcher),
+}
+
+impl Portion {
+    fn matches(&self, f: &str) -> bool {
+        match self {
+            Portion::Globstar => false,
+            Portion::Empty => f.is_empty(),
+            Portion::Matcher(m) => !f.is_empty() && m.test(f),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum Kind {
+    /// `#...`: matches nothing.
+    Comment,
+    /// An empty glob: matches only the empty string.
+    Empty,
+    Rows(Vec<Vec<Portion>>),
+}
+
+/// A glob, matched as `new Minimatch(glob, options).match(url)` does in JS.
+#[derive(Debug)]
+pub struct Minimatch {
+    negate: bool,
+    kind: Kind,
+}
+
+/// Splits on runs of `/`, as `split(/\/+/)` does in JS.
+fn slash_split(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'/' {
+            parts.push(&s[start..i]);
+            while i < bytes.len() && bytes[i] == b'/' {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// `levelOneOptimize`: adjacent `**` collapse, and `..` takes away the portion before it.
+fn level_one_optimize(parts: Vec<&str>) -> Vec<&str> {
+    let mut set: Vec<&str> = Vec::new();
+    for part in parts {
+        let prev = set.last().copied();
+        if part == "**" && prev == Some("**") {
+            continue;
+        }
+        if part == ".."
+            && let Some(prev) = prev
+            && !prev.is_empty()
+            && !matches!(prev, ".." | "." | "**")
+        {
+            set.pop();
+            continue;
+        }
+        set.push(part);
+    }
+    if set.is_empty() { vec![""] } else { set }
+}
+
+impl Minimatch {
+    /// `new Minimatch(pattern, { nocase })`.
+    pub fn new(pattern: &str, nocase: bool) -> Self {
+        if pattern.starts_with('#') {
+            return Minimatch { negate: false, kind: Kind::Comment };
+        }
+        if pattern.is_empty() {
+            return Minimatch { negate: false, kind: Kind::Empty };
+        }
+        let bangs = pattern.chars().take_while(|&c| c == '!').count();
+        let negate = bangs % 2 == 1;
+        let pattern = &pattern[bangs..];
+
+        let mut globs: Vec<String> = Vec::new();
+        for glob in brace_expand(pattern) {
+            if !globs.contains(&glob) {
+                globs.push(glob);
+            }
+        }
+        let rows = globs
+            .iter()
+            .map(|glob| {
+                level_one_optimize(slash_split(glob))
+                    .into_iter()
+                    .map(|part| match part {
+                        "**" => Portion::Globstar,
+                        "" => Portion::Empty,
+                        part => Portion::Matcher(PortionMatcher::new(part, nocase)),
+                    })
+                    .collect()
+            })
+            .collect();
+        Minimatch { negate, kind: Kind::Rows(rows) }
+    }
+
+    /// `match(f)`.
+    pub fn is_match(&self, f: &str) -> bool {
+        let rows = match &self.kind {
+            Kind::Comment => return false,
+            Kind::Empty => return f.is_empty(),
+            Kind::Rows(rows) => rows,
+        };
+        let file = slash_split(f);
+        if rows.iter().any(|row| match_one(&file, 0, row, 0)) { !self.negate } else { self.negate }
+    }
+}
+
+/// A portion `**` does not walk: `.`, `..`, or a dotfile.
+fn is_dot_portion(f: &str) -> bool {
+    f.starts_with('.')
+}
+
+/// `matchOne`, with the walk of `**`.
+fn match_one(file: &[&str], mut fi: usize, pattern: &[Portion], mut pi: usize) -> bool {
+    let (fl, pl) = (file.len(), pattern.len());
+    while fi < fl && pi < pl {
+        if let Portion::Globstar = pattern[pi] {
+            let pr = pi + 1;
+            if pr == pl {
+                // A trailing `**` takes the rest, unless a portion is a dotfile.
+                return !file[fi..].iter().any(|f| is_dot_portion(f));
+            }
+            let mut fr = fi;
+            while fr < fl {
+                if match_one(file, fr, pattern, pr) {
+                    return true;
+                }
+                if is_dot_portion(file[fr]) {
+                    break;
+                }
+                fr += 1;
+            }
+            return false;
+        }
+        if !pattern[pi].matches(file[fi]) {
+            return false;
+        }
+        fi += 1;
+        pi += 1;
+    }
+    if fi == fl && pi == pl {
+        true
+    } else if fi == fl {
+        false
+    } else {
+        // Out of pattern: only the empty portion after a trailing `/` may be left (`a/*` matches
+        // `a/b/`).
+        fi == fl - 1 && file[fi].is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brace_expansion_as_in_js() {
+        assert_eq!(expand("a{b,c}d"), ["abd", "acd"]);
+        assert_eq!(expand("{1..3}"), ["1", "2", "3"]);
+        assert_eq!(expand("{01..03}"), ["01", "02", "03"]);
+        assert_eq!(expand("{a..c}"), ["a", "b", "c"]);
+        assert_eq!(expand("{1..9..4}"), ["1", "5", "9"]);
+        assert_eq!(expand("{3..1}"), ["3", "2", "1"]);
+        assert_eq!(expand("a{,b}"), ["a", "ab"]);
+        assert_eq!(expand("{a,b{1,2}}x"), ["ax", "b1x", "b2x"]);
+        assert_eq!(expand("a{b}c"), ["a{b}c"]);
+        assert_eq!(expand("${a,b}"), ["${a,b}"]);
+        assert_eq!(expand("a\\{b,c}"), ["a{b,c}"]);
+    }
+
+    #[test]
+    fn portions_as_in_js() {
+        let m = |p: &str, s: &str| PortionMatcher::new(p, true).test(s);
+        assert!(m("*.js", "a.js"));
+        assert!(!m("*.js", ".a.js"));
+        assert!(m(".*", ".a"));
+        assert!(!m(".*", "."));
+        assert!(m("a*a!(y|z)", "abcax"));
+        assert!(!m("a*a!(y|z)", "abcay"));
+        assert!(m("a*a!(y|z)", "aa"));
+        assert!(m("@(a|b)c", "BC"));
+        assert!(m("+(a)", "aaa"));
+        assert!(!m("+(a)", "ab"));
+        assert!(m("[[:digit:]]x", "1x"));
+        assert!(!m("[!a-c]", "b"));
+        assert!(m("[!a-c]", "d"));
+        assert!(m("!()", "x"));
+        assert!(m("@()", "@()"));
+    }
+}

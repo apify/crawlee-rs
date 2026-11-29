@@ -13,6 +13,7 @@ use url::Url;
 use crawlee::core::request::unique_key_to_request_id;
 use crawlee::utils::http::parse_retry_after;
 use crawlee::utils::links::{extract_charset_from_html_bytes, extract_links};
+use crawlee::utils::patterns::{UrlFilter, UrlPattern};
 use crawlee::utils::robots::RobotsTxt;
 use crawlee::utils::sitemap::{SitemapItem, parse_sitemap_xml};
 use crawlee::utils::url::{matches_enqueue_strategy, normalize_url, registrable_domain};
@@ -381,6 +382,33 @@ fn retry_after_matches_js() {
     for case in golden::<Case>("retry_after") {
         let millis = parse_retry_after(Some(&case.value), chrono::Utc::now()).map(|d| d.as_millis() as u64);
         report.check(&case.value, millis, case.millis, &case.value);
+    }
+    report.finish();
+}
+
+#[test]
+fn url_globs_match_js() {
+    #[derive(Deserialize)]
+    struct Case {
+        glob: String,
+        url: Option<String>,
+        expected: Option<bool>,
+    }
+    let mut report = Report::new("url_glob");
+    for (i, case) in golden::<Case>("url_glob").into_iter().enumerate() {
+        let filter = UrlFilter::new(&[UrlPattern::glob(case.glob.clone())], &[]);
+        match (case.url, case.expected) {
+            // JS drops an empty glob, which leaves no include filter: everything passes.
+            (None, _) => {
+                let dropped = filter.is_ok_and(|filter| filter.is_allowed("https://anything.test/"));
+                report.check(format!("{i}/dropped"), dropped, true, &format!("{:?}", case.glob));
+            }
+            (Some(url), Some(expected)) => {
+                let actual = filter.map(|filter| filter.is_allowed(&url)).map_err(|err| err.to_string());
+                report.check(format!("{i}"), actual, Ok(expected), &format!("{:?} on {url}", case.glob));
+            }
+            (Some(_), None) => panic!("case {i} has a URL and no expected result"),
+        }
     }
     report.finish();
 }

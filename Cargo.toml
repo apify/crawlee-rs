@@ -31,7 +31,6 @@ encoding_rs = "0.8"
 fancy-regex = "0.20"
 flate2 = "1"
 futures = "0.3"
-globset = "0.4"
 http = "1"
 indexmap = { version = "2", features = ["serde"] }
 lol_html = "3"
