@@ -816,17 +816,11 @@ impl Middleware<BasicContext> for HttpPipeline {
             return Err(SessionError::new(format!("Request blocked - received {status} status code.")).into());
         }
 
-        // A redirect may leave the scope the request was enqueued under.
-        if let Some(strategy) = ctx.request().crawlee.enqueue_strategy
-            && !redirects.is_empty()
-            && let Ok(original) = Url::parse(&request_url)
-            && !matches_enqueue_strategy(strategy, &url, &original)
-        {
-            return Err(RequestSkipped {
-                reason: format!("redirected to {url} outside of the '{strategy}' enqueue strategy"),
-            }
-            .into());
-        }
+        // A redirect may leave the scope the request was enqueued under. Checked last, after the
+        // blocked-page check, as in JS: a blocked page is retried with another session first.
+        let out_of_scope = ctx.request().crawlee.enqueue_strategy.filter(|&strategy| {
+            Url::parse(&request_url).is_ok_and(|original| !matches_enqueue_strategy(strategy, &url, &original))
+        });
 
         ctx.request_mut().loaded_url = Some(url.to_string());
         let response = Response {
@@ -842,6 +836,13 @@ impl Middleware<BasicContext> for HttpPipeline {
             && let Some(reason) = self.blocked_reason(&http_ctx).await?
         {
             return Err(SessionError::new(reason).into());
+        }
+        if let Some(strategy) = out_of_scope {
+            let url = http_ctx.url();
+            return Err(RequestSkipped {
+                reason: format!("redirected to {url} outside of the '{strategy}' enqueue strategy"),
+            }
+            .into());
         }
         Ok(http_ctx)
     }

@@ -50,8 +50,9 @@ where
 pub struct EnqueueLinksOptions {
     /// CSS selector of the link elements (default `a`). Used by crawlers that extract links.
     pub selector: Option<String>,
-    /// Base URL the found links are filtered against (default: the request URL, see
-    /// [`resolve_base_url_for_filtering`]).
+    /// Base URL relative links are resolved against (default: the loaded URL), and the found
+    /// links are filtered against (default: the request URL, see
+    /// [`resolve_base_url_for_filtering`]), as `baseUrl` in JS.
     pub base_url: Option<Url>,
     pub strategy: EnqueueStrategy,
     pub include: Vec<UrlPattern>,
