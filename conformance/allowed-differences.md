@@ -142,15 +142,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **An invalid configuration value.** `new Configuration()` throws on a value its schema rejects.
-  crawlee-rs skips the value with a warning and applies the others.
-- **JSON5.** JS parses `crawlee.json` and JSON key-value records with JSON5, which allows comments,
-  trailing commas and single quotes. crawlee-rs parses them as strict JSON: a `crawlee.json` with a
-  comment is ignored (with a warning), and `get_value` fails on such a record.
-- **Sitemaps that fail to decompress.** A sitemap is parsed whole once fetched. When its gzip
-  data is corrupt, it is discarded and fetched again, like a failed fetch. JS streams it and keeps
-  the entries before the error. A malformed XML sitemap keeps the entries before the error and is
-  not fetched again, as in JS.
 - **`Request.state` is not tracked.** Crawlee for JS sets `request.state` (`RequestState`) as a
   request goes through navigation, its handler and its error handling. crawlee-rs never sets it:
   the field only keeps a state another implementation wrote, so it survives a round trip through

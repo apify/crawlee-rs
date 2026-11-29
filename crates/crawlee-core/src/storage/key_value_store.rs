@@ -161,10 +161,17 @@ fn decode(value: &[u8], content_type: Option<&str>) -> Decoded {
     if essence == "application/json" { Decoded::Json(text) } else { Decoded::Text(text) }
 }
 
+/// Parses a JSON record as JS does, with JSON5 (comments, trailing commas, single quotes, ...).
+/// Strict JSON is tried first: it is faster, and it reads valid JSON the same way. Text that is
+/// neither fails with the JSON error.
+fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
+    serde_json::from_str(text).or_else(|err| json5::from_str(text).map_err(|_| err))
+}
+
 /// Deserializes a record by its content type, as [`KeyValueStore::get_value`] does.
 pub(crate) fn read_typed<T: DeserializeOwned>(key: &str, value: &[u8], content_type: Option<&str>) -> StorageResult<T> {
     Ok(match decode(value, content_type) {
-        Decoded::Json(text) => serde_json::from_str(&text)?,
+        Decoded::Json(text) => parse_json(&text)?,
         Decoded::Text(text) => T::deserialize(StringDeserializer::<serde_json::Error>::new(text))?,
         Decoded::Bytes => match serde_json::from_slice(value) {
             Ok(parsed) if content_type.is_none() => parsed,
@@ -244,7 +251,7 @@ impl KeyValueStore {
             return Ok(None);
         };
         Ok(Some(match decode(&record.value, record.content_type.as_deref()) {
-            Decoded::Json(text) => RecordValue::Json(serde_json::from_str(&text)?),
+            Decoded::Json(text) => RecordValue::Json(parse_json(&text)?),
             Decoded::Text(text) => RecordValue::Text(text),
             Decoded::Bytes => RecordValue::Bytes(record.value),
         }))
@@ -555,6 +562,24 @@ mod tests {
         assert_eq!(store.get_value::<String>("text").await.unwrap().as_deref(), Some("hello"));
         assert_eq!(store.get_value::<serde_json::Value>("text").await.unwrap(), Some(json!("hello")));
         assert!(store.get_value::<serde_json::Value>("png").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn json_records_are_parsed_as_json5_as_in_js() {
+        let storage = MemoryStorageBackend::new();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let json5 = Bytes::from_static(b"{\n  // a comment\n  a: 1, b: 'two',\n}");
+        store.set_bytes("json5", json5, Some("application/json")).await.unwrap();
+
+        assert_eq!(
+            store.get_record_value("json5").await.unwrap(),
+            Some(RecordValue::Json(json!({ "a": 1, "b": "two" })))
+        );
+        assert_eq!(store.get_value::<serde_json::Value>("json5").await.unwrap(), Some(json!({ "a": 1, "b": "two" })));
+
+        // What is neither JSON nor JSON5 still fails, with the JSON error.
+        store.set_bytes("broken", Bytes::from_static(b"{ a: "), Some("application/json")).await.unwrap();
+        assert!(matches!(store.get_value::<serde_json::Value>("broken").await, Err(StorageError::Serialization(_))));
     }
 
     /// The writes of the auto-saved values of `services`'s default store, by key.
