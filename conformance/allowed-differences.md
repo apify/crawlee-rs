@@ -142,19 +142,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **An invalid configuration value.** `new Configuration()` throws on a value its schema rejects.
-  crawlee-rs skips the value with a warning and applies the others.
-- **JSON5.** JS parses `crawlee.json` and JSON key-value records with JSON5, which allows comments,
-  trailing commas and single quotes. crawlee-rs parses them as strict JSON: a `crawlee.json` with a
-  comment is ignored (with a warning), and `get_value` fails on such a record.
-- **Sitemaps that fail to decompress.** A sitemap is parsed whole once fetched. When its gzip
-  data is corrupt, it is discarded and fetched again, like a failed fetch. JS streams it and keeps
-  the entries before the error. A malformed XML sitemap keeps the entries before the error and is
-  not fetched again, as in JS.
-- **Loaded sitemaps are compared normalized.** `SitemapRequestLoader` loads each sitemap once, as
-  JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
-  `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
-  compares and saves them as written.
 - **Regular expressions.** Patterns use the `regex` crate syntax, which has no look-around and no
   backreferences; a JS pattern with them fails to compile here. A JS-compatible engine (such as
   `fancy-regex`) would accept them.

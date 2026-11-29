@@ -11,7 +11,7 @@ pub mod storage;
 pub mod system_info;
 pub mod transaction;
 
-pub use crate::configuration::Configuration;
+pub use crate::configuration::{Configuration, ConfigurationError};
 pub use crate::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError, StateValidationError,
     StorageError, StorageResult,
