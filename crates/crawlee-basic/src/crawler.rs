@@ -13,8 +13,8 @@ use tracing::Instrument as _;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
     CriticalError, Dataset, Event, EventKind, KeyValueStore, PacingScope, PacingSignal, RecoverableState, Request,
-    RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, SerdeState, Services, StatusLevel,
-    StatusMessage, StorageIdentifier,
+    RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState, SerdeState, Services,
+    StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -1475,7 +1475,10 @@ where
             )
             .await;
             match marked {
-                Ok(marked) => request = marked,
+                Ok(marked) => {
+                    request = marked;
+                    request.set_state(RequestState::Done);
+                }
                 Err(err) => result = Err(err),
             }
         }
@@ -1497,10 +1500,11 @@ where
 
     /// Runs the context pipeline, then the request handler with its timeout.
     async fn run_pipeline_and_handler(&self, ctx: BasicContext) -> anyhow::Result<()> {
-        let ctx = match AssertUnwindSafe(self.inner.pipeline.run(ctx)).catch_unwind().await {
+        let mut ctx = match AssertUnwindSafe(self.inner.pipeline.run(ctx)).catch_unwind().await {
             Ok(result) => result?,
             Err(panic) => return Err(panic_error(panic)),
         };
+        ctx.basic_mut().request_mut().set_state(RequestState::RequestHandler);
 
         let timeout = self.handler_timeout(ctx.basic().request().label());
         let window = ctx.basic().timeout_window(timeout);
@@ -1552,6 +1556,7 @@ where
             );
             return Err(Box::new((request, anyhow::anyhow!(message))));
         }
+        request.set_state(RequestState::Skipped);
         request.no_retry = true;
         let manager = shared.request_manager.clone();
         let marked = timeout_and_retry(
@@ -1593,6 +1598,8 @@ where
         let kind = ErrorKind::of(&err);
         let retry_count_before = request.retry_count;
         let session = attempt.and_then(|attempt| attempt.session.as_ref());
+        // Set before the request is reclaimed for a retry, so that it is stored with it, as in JS.
+        request.set_state(RequestState::ErrorHandler);
         let handled = tokio::time::timeout(
             internal_timeout,
             self.request_function_error_handler(shared, attempt, &mut request, err, kind, started),
@@ -1626,6 +1633,11 @@ where
                 None
             }
         };
+        if secondary.is_some() || timed_out {
+            request.set_state(RequestState::Error);
+        } else if request.state() != RequestState::Skipped {
+            request.set_state(RequestState::Done);
+        }
         if secondary.is_some() || timed_out {
             // Neither marked as handled nor reclaimed (e.g. after a `CriticalError`): given back to
             // the queue. Reclaiming a request that is no longer in progress does nothing.
