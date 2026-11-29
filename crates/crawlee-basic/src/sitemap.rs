@@ -16,8 +16,8 @@ use crawlee_utils::{EnqueueStrategy, filter_url};
 /// How sitemaps are fetched and filtered, with the defaults of `ParseSitemapOptions` in JS.
 #[derive(Clone, Debug)]
 pub struct SitemapOptions {
-    /// Retries after a failed fetch or a sitemap of an unsupported type. A malformed sitemap is
-    /// not fetched again: the pages before the error are kept.
+    /// Retries after a failed fetch or a sitemap of an unsupported type. A malformed sitemap, or
+    /// one with corrupt gzip data, is not fetched again: the pages before the error are kept.
     pub retries: u32,
     pub timeout: Duration,
     /// Log failed fetches (malformed sitemaps are always logged).
@@ -94,6 +94,11 @@ pub async fn fetch_sitemap(url: &str, client: &dyn HttpClient, options: &Sitemap
             // and the sitemap is not fetched again.
             Err(SitemapError::Xml { message, items_read }) => {
                 tracing::warn!("Malformed sitemap content: {url} (malformed sitemap XML: {message})");
+                items_read
+            }
+            // The same for gzip data that is corrupt or cut off: JS streams it through gunzip.
+            Err(SitemapError::Gzip { message, items_read }) => {
+                tracing::warn!("Malformed sitemap content: {url} (failed to decompress the sitemap: {message})");
                 items_read
             }
             Err(err) => {

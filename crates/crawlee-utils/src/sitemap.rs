@@ -73,8 +73,10 @@ pub enum SitemapError {
     /// yields them before it stops reading the sitemap.
     #[error("malformed sitemap XML: {message}")]
     Xml { message: String, items_read: Vec<SitemapItem> },
-    #[error("failed to decompress the sitemap: {0}")]
-    Gzip(#[from] std::io::Error),
+    /// The gzip data is corrupt or cut off. The entries in what was decompressed before the
+    /// error are kept, as Crawlee for JS streams the body through gunzip into the parser.
+    #[error("failed to decompress the sitemap: {message}")]
+    Gzip { message: String, items_read: Vec<SitemapItem> },
     #[error("unsupported sitemap content type (contentType = {content_type}, url = {url})")]
     UnsupportedContentType { content_type: String, url: String },
 }
@@ -325,18 +327,36 @@ pub fn decode_sitemap(
     };
 
     let decompressed;
+    let mut gzip_error = None;
     let body = if is_gzip {
         if let Some(stripped) = url.path().strip_suffix(".gz").map(str::to_owned) {
             url.set_path(&stripped);
         }
         let mut out = Vec::new();
-        flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out)?;
+        // On an error, `out` holds what was decompressed before it, which is parsed as JS would.
+        if let Err(err) = flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out) {
+            gzip_error = Some(err.to_string());
+        }
         decompressed = out;
         &decompressed[..]
     } else {
         body
     };
+    let parsed = parse_decoded(body, content_type, url);
+    match gzip_error {
+        None => parsed,
+        Some(message) => {
+            let items_read = match parsed {
+                Ok(items) | Err(SitemapError::Xml { items_read: items, .. }) => items,
+                Err(_) => Vec::new(),
+            };
+            Err(SitemapError::Gzip { message, items_read })
+        }
+    }
+}
 
+/// Parses a decoded sitemap with the parser its content type or URL calls for.
+fn parse_decoded(body: &[u8], content_type: Option<String>, url: &Url) -> Result<Vec<SitemapItem>, SitemapError> {
     let essence = content_type.as_deref().map(mime_essence).unwrap_or_default();
     let text = String::from_utf8_lossy(body);
     if is_xml_mime(&essence) || url.path().ends_with(".xml") {
