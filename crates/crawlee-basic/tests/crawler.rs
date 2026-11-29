@@ -326,6 +326,133 @@ async fn error_handlers_see_the_data_of_their_attempt() {
 }
 
 #[tokio::test]
+async fn deferred_cleanups_run_after_the_error_handlers_in_reverse_order() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (in_handler, in_error_handler) = (seen.clone(), seen.clone());
+
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                let attempt = ctx.request().retry_count;
+                for n in [1, 2] {
+                    let seen = seen.clone();
+                    ctx.register_deferred_cleanup(async move {
+                        seen.lock().push(format!("cleanup {attempt}.{n}"));
+                        // A failing cleanup does not stop the others.
+                        anyhow::bail!("cleanup failed")
+                    });
+                }
+                seen.lock().push(format!("handler {attempt} {}", ctx.id().len()));
+                if attempt == 0 {
+                    anyhow::bail!("boom")
+                }
+                Ok(())
+            }
+        })
+        .error_handler(move |ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let seen = in_error_handler.clone();
+            async move {
+                let seen_in_cleanup = seen.clone();
+                ctx.register_deferred_cleanup(async move {
+                    seen_in_cleanup.lock().push("cleanup of the error handler".into());
+                    Ok(())
+                });
+                seen.lock().push("error handler".into());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 1);
+    assert_eq!(
+        *seen.lock(),
+        [
+            "handler 0 10",
+            "error handler",
+            "cleanup of the error handler",
+            "cleanup 0.2",
+            "cleanup 0.1",
+            "handler 1 10",
+            "cleanup 1.2",
+            "cleanup 1.1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn context_id_is_per_attempt_and_shared_with_its_error_handler() {
+    let ids: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (in_handler, in_error_handler, in_failed_request_handler) = (ids.clone(), ids.clone(), ids.clone());
+
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(move |ctx: BasicContext| {
+            let ids = in_handler.clone();
+            async move {
+                ids.lock().push(ctx.id().to_owned());
+                anyhow::bail!("boom")
+            }
+        })
+        .error_handler(move |ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let ids = in_error_handler.clone();
+            async move {
+                ids.lock().push(ctx.id().to_owned());
+                Ok(())
+            }
+        })
+        .failed_request_handler(move |ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let ids = in_failed_request_handler.clone();
+            async move {
+                ids.lock().push(ctx.id().to_owned());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let ids = ids.lock();
+    // Two attempts, each seen by its handler and by its error handler or failed request handler.
+    assert_eq!(ids.len(), 4);
+    assert_eq!(ids[0], ids[1]);
+    assert_eq!(ids[2], ids[3]);
+    assert_ne!(ids[0], ids[2]);
+}
+
+#[tokio::test]
+async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally() {
+    let services = services();
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .max_request_retries(1)
+        .request_handler(|ctx: BasicContext| async move {
+            let store = ctx.get_key_value_store(&StorageIdentifier::name("other")).await?;
+            let attempt = ctx.request().retry_count;
+            ctx.set_value_in(&store, &format!("attempt-{attempt}"), &attempt)?;
+            // The attempt sees its own write before the commit.
+            assert_eq!(ctx.get_value_from::<u32>(&store, &format!("attempt-{attempt}")).await?, Some(attempt));
+            if attempt == 0 {
+                anyhow::bail!("boom")
+            }
+            Ok(())
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let store = services.open_key_value_store(&StorageIdentifier::name("other")).await.unwrap();
+    // The write of the failed attempt was rolled back.
+    assert_eq!(store.get_value::<u32>("attempt-0").await.unwrap(), None);
+    assert_eq!(store.get_value::<u32>("attempt-1").await.unwrap(), Some(1));
+}
+
+#[tokio::test]
 async fn marker_errors_steer_retries() {
     let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let log = attempts.clone();
@@ -2563,6 +2690,50 @@ async fn a_session_pool_without_persistence_is_neither_restored_nor_saved() {
     assert_eq!(used.len(), 2);
     assert!(used.iter().all(|id| id != "saved_session"), "not restored: {used:?}");
     assert_eq!(after, Some(saved), "not written");
+}
+
+/// `persistStateKey` and `persistStateKeyValueStoreId`: the pool is restored from and saved to
+/// the given key of the given store.
+#[tokio::test]
+async fn the_session_pool_is_saved_under_its_key_in_its_store() {
+    use crawlee_basic::{Session, SessionOptions, SessionPool, SessionPoolOptions};
+    use crawlee_core::PersistedState;
+
+    let services = services();
+    let store = services.open_key_value_store(&StorageIdentifier::name("sessions")).await.unwrap();
+    let store_id = store.get_info().await.unwrap().id;
+    let previous = SessionPool::with_id("previous", SessionPoolOptions::default(), None);
+    previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).unwrap();
+    store.set_value("MY_POOL", &previous.to_record()).await.unwrap();
+
+    let used = Arc::new(Mutex::new(Vec::new()));
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .session_pool_options(SessionPoolOptions {
+            max_pool_size: 1,
+            persist_state_key: Some("MY_POOL".into()),
+            persist_state_key_value_store_id: Some(store_id),
+            ..Default::default()
+        })
+        .request_handler({
+            let used = used.clone();
+            move |ctx: BasicContext| {
+                used.lock().push(ctx.session().unwrap().id().to_owned());
+                async { Ok(()) }
+            }
+        })
+        .build()
+        .unwrap();
+    assert_eq!(crawler.session_pool().persist_state_key(), "MY_POOL");
+
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert_eq!(*used.lock(), ["saved_session"]);
+    let after: Value = store.get_value("MY_POOL").await.unwrap().unwrap();
+    assert_eq!(after["sessions"][0]["usageCount"], 1);
+    let default_store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let key = format!("CRAWLEE_SESSION_POOL_STATE_{}", crawler.session_pool().id());
+    assert_eq!(default_store.get_value::<Value>(&key).await.unwrap(), None);
+    assert_eq!(default_store.get_value::<Value>("MY_POOL").await.unwrap(), None);
 }
 
 /// A queue that starts in memory and moves to its target while a crawl runs, with requests in

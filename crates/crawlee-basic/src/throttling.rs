@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
@@ -141,11 +142,17 @@ struct Inner {
 /// Paces requests per domain; see the [module documentation](self).
 pub struct ThrottlingRequestManager(Arc<Shared>);
 
+/// Opens the manager a [`ThrottlingRequestManager`] wraps, on first use (`inner` as a factory).
+pub type InnerFactory = Arc<dyn Fn() -> BoxFuture<'static, StorageResult<Arc<dyn RequestManager>>> + Send + Sync>;
+
 /// The state of a [`ThrottlingRequestManager`], shared with its background batches.
 struct Shared {
     options: ThrottlingOptions,
     services: Services,
-    inner_manager: Arc<dyn RequestManager>,
+    /// The wrapped manager, once opened.
+    inner_manager: OnceCell<Arc<dyn RequestManager>>,
+    /// Opens the wrapped manager on first use.
+    inner_factory: InnerFactory,
     state: Mutex<Inner>,
     ready: OnceCell<Option<KeyValueStore>>,
     expected_processing_time: Mutex<Option<Duration>>,
@@ -156,6 +163,38 @@ struct Shared {
 impl ThrottlingRequestManager {
     /// Wraps `inner`, which keeps the requests of unthrottled domains.
     pub fn new(options: ThrottlingOptions, services: &Services, inner: Arc<dyn RequestManager>) -> Self {
+        let manager = Self::with_inner_factory(options, services, {
+            let inner = inner.clone();
+            Arc::new(move || {
+                let inner = inner.clone();
+                Box::pin(async move { Ok(inner) })
+            })
+        });
+        // Nothing to open: resolved from the start, so `inner` sees it right away.
+        let _ = manager.0.inner_manager.set(inner);
+        manager
+    }
+
+    /// Wraps the default request queue of `services`, opened on first use (`inner` omitted in
+    /// Crawlee for JS): a manager nobody fetches from opens no storage.
+    pub fn with_default_queue(options: ThrottlingOptions, services: &Services) -> Self {
+        let opener = services.clone();
+        Self::with_inner_factory(
+            options,
+            services,
+            Arc::new(move || {
+                let services = opener.clone();
+                Box::pin(async move {
+                    let queue: Arc<dyn RequestManager> =
+                        Arc::new(services.open_request_queue(&StorageIdentifier::Default).await?);
+                    Ok(queue)
+                })
+            }),
+        )
+    }
+
+    /// Wraps the manager `factory` opens on first use (`inner` as a factory in Crawlee for JS).
+    pub fn with_inner_factory(options: ThrottlingOptions, services: &Services, factory: InnerFactory) -> Self {
         let mut state = Inner {
             states: IndexMap::new(),
             listed: HashSet::new(),
@@ -175,7 +214,8 @@ impl ThrottlingRequestManager {
         ThrottlingRequestManager(Arc::new(Shared {
             options,
             services: services.clone(),
-            inner_manager: inner,
+            inner_manager: OnceCell::new(),
+            inner_factory: factory,
             state: Mutex::new(state),
             ready: OnceCell::new(),
             expected_processing_time: Mutex::new(None),
@@ -183,12 +223,30 @@ impl ThrottlingRequestManager {
         }))
     }
 
-    pub fn inner(&self) -> &Arc<dyn RequestManager> {
-        &self.0.inner_manager
+    /// The wrapped manager, `None` until one passed as a factory is opened: reading it never
+    /// opens it.
+    pub fn inner(&self) -> Option<&Arc<dyn RequestManager>> {
+        self.0.inner_manager.get()
     }
 }
 
 impl Shared {
+    /// The wrapped manager, opened on first use, with the expected processing time set since.
+    async fn inner(&self) -> StorageResult<Arc<dyn RequestManager>> {
+        let inner = self
+            .inner_manager
+            .get_or_try_init(|| async {
+                let inner = (self.inner_factory)().await?;
+                let expected = *self.expected_processing_time.lock();
+                if let Some(duration) = expected {
+                    inner.set_expected_request_processing_time(duration).await?;
+                }
+                Ok::<_, StorageError>(inner)
+            })
+            .await?;
+        Ok(inner.clone())
+    }
+
     fn throttles_every_domain(&self) -> bool {
         self.options.domains == ThrottledDomains::All
     }
@@ -247,7 +305,7 @@ impl Shared {
     async fn select(&self, url: &str) -> StorageResult<Option<Arc<dyn RequestManager>>> {
         self.ensure_ready().await?;
         let Some(domain) = self.domain_of(url).filter(|domain| self.is_throttled_domain(domain)) else {
-            return Ok(Some(self.inner_manager.clone()));
+            return Ok(Some(self.inner().await?));
         };
         let newly_discovered = {
             let mut state = self.state.lock();
@@ -279,8 +337,9 @@ impl Shared {
 
     async fn holding(&self, request: &Request) -> StorageResult<Arc<dyn RequestManager>> {
         let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
-        if self.state.lock().in_flight_from_inner.remove(&key) {
-            return Ok(self.inner_manager.clone());
+        let from_inner = self.state.lock().in_flight_from_inner.remove(&key);
+        if from_inner {
+            return self.inner().await;
         }
         self.select(&request.url).await?.ok_or_else(|| self.domain_limit_error(&request.url))
     }
@@ -355,7 +414,7 @@ impl Shared {
 
     async fn fetch_from_inner(&self) -> StorageResult<Option<Request>> {
         for _ in 0..MAX_INNER_MIGRATIONS {
-            let Some(mut request) = self.inner_manager.fetch_next_request().await? else { return Ok(None) };
+            let Some(mut request) = self.inner().await?.fetch_next_request().await? else { return Ok(None) };
             let max_stall = self.options.max_domain_stall.as_millis() as i64;
             let held_back = self.domain_of(&request.url).is_some_and(|domain| {
                 self.state.lock().states.get(&domain).is_some_and(|s| {
@@ -370,17 +429,17 @@ impl Shared {
             let target = match self.select(&request.url).await? {
                 Some(target) => target,
                 None => {
-                    self.inner_manager.reclaim_request(&request, true).await?;
+                    self.inner().await?.reclaim_request(&request, true).await?;
                     return Err(self.domain_limit_error(&request.url));
                 }
             };
             let mut moved = request.clone();
             moved.id = None;
             if let Err(err) = target.add_requests(vec![moved], false).await {
-                self.inner_manager.reclaim_request(&request, true).await?;
+                self.inner().await?.reclaim_request(&request, true).await?;
                 return Err(err);
             }
-            self.inner_manager.mark_request_as_handled(&mut request).await?;
+            self.inner().await?.mark_request_as_handled(&mut request).await?;
             self.state.lock().migrated_from_inner += 1;
         }
         Ok(None)
@@ -542,8 +601,9 @@ impl RequestManager for ThrottlingRequestManager {
     /// `mark_request_as_handled` and `reclaim_request` later.
     async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
         let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
-        let manager = if self.0.state.lock().in_flight_from_inner.contains(&key) {
-            self.0.inner_manager.clone()
+        let from_inner = self.0.state.lock().in_flight_from_inner.contains(&key);
+        let manager = if from_inner {
+            self.0.inner().await?
         } else {
             self.0.select(&request.url).await?.ok_or_else(|| self.0.domain_limit_error(&request.url))?
         };
@@ -585,7 +645,7 @@ impl RequestManager for ThrottlingRequestManager {
             }
         }
 
-        let mut probed = self.0.inner_manager.check_readiness().await?;
+        let mut probed = self.0.inner().await?.check_readiness().await?;
         for queue in dispatchable {
             probed = probed.join(queue.check_readiness().await?);
         }
@@ -641,12 +701,12 @@ impl RequestManager for ThrottlingRequestManager {
                 return Ok(false);
             }
         }
-        self.0.inner_manager.is_finished().await
+        self.0.inner().await?.is_finished().await
     }
 
     async fn handled_count(&self) -> StorageResult<u64> {
         self.0.ensure_ready().await?;
-        let mut total = self.0.inner_manager.handled_count().await?;
+        let mut total = self.0.inner().await?.handled_count().await?;
         for queue in self.0.all_queues() {
             total += queue.handled_count().await?;
         }
@@ -655,7 +715,7 @@ impl RequestManager for ThrottlingRequestManager {
 
     async fn total_count(&self) -> StorageResult<u64> {
         self.0.ensure_ready().await?;
-        let mut total = self.0.inner_manager.total_count().await?;
+        let mut total = self.0.inner().await?.total_count().await?;
         for queue in self.0.all_queues() {
             total += queue.total_count().await?;
         }
@@ -664,7 +724,7 @@ impl RequestManager for ThrottlingRequestManager {
 
     async fn pending_count(&self) -> StorageResult<u64> {
         self.0.ensure_ready().await?;
-        let mut total = self.0.inner_manager.pending_count().await?;
+        let mut total = self.0.inner().await?.pending_count().await?;
         for queue in self.0.all_queues() {
             total += queue.pending_count().await?;
         }
@@ -676,7 +736,11 @@ impl RequestManager for ThrottlingRequestManager {
         for queue in self.0.all_queues() {
             queue.set_expected_request_processing_time(duration).await?;
         }
-        self.0.inner_manager.set_expected_request_processing_time(duration).await
+        // Not worth opening a lazily opened inner manager for: it is set when it opens.
+        match self.0.inner_manager.get() {
+            Some(inner) => inner.set_expected_request_processing_time(duration).await,
+            None => Ok(()),
+        }
     }
 
     /// The earliest moment a held-back domain with a queue may be fetched from again.
@@ -735,6 +799,54 @@ mod tests {
         let services = Services::in_memory();
         let inner = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await.unwrap());
         ThrottlingRequestManager::new(options, &services, inner)
+    }
+
+    #[tokio::test]
+    async fn the_default_queue_is_opened_on_first_use() {
+        let services = Services::in_memory();
+        let options =
+            ThrottlingOptions { domains: ThrottledDomains::List(vec!["a.test".into()]), ..Default::default() };
+        let manager = ThrottlingRequestManager::with_default_queue(options, &services);
+        assert!(manager.inner().is_none(), "not opened by the constructor");
+        // Telling it something does not open it either; it is applied once it opens.
+        manager.set_expected_request_processing_time(Duration::from_secs(7)).await.unwrap();
+        assert!(manager.inner().is_none());
+
+        manager.add_requests(vec!["https://a.test/1".into(), "https://b.test/1".into()], false).await.unwrap();
+        let inner = manager.inner().expect("opened by the first add").clone();
+        let default_queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+        assert_eq!(default_queue.total_count().await.unwrap(), 1, "b.test went to the default queue");
+        assert_eq!(inner.total_count().await.unwrap(), 1);
+        assert_eq!(manager.total_count().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_factory_inner_is_opened_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let services = Services::in_memory();
+        let opened = Arc::new(AtomicUsize::new(0));
+        let factory: InnerFactory = {
+            let (services, opened) = (services.clone(), opened.clone());
+            Arc::new(move || {
+                let (services, opened) = (services.clone(), opened.clone());
+                Box::pin(async move {
+                    opened.fetch_add(1, Ordering::SeqCst);
+                    let queue: Arc<dyn RequestManager> =
+                        Arc::new(services.open_request_queue(&StorageIdentifier::name("inner")).await?);
+                    Ok(queue)
+                })
+            })
+        };
+        let manager = ThrottlingRequestManager::with_inner_factory(ThrottlingOptions::default(), &services, factory);
+        assert_eq!(opened.load(Ordering::SeqCst), 0);
+        // Counts include the wrapped manager, so they open it.
+        assert_eq!(manager.pending_count().await.unwrap(), 0);
+        manager.add_requests(vec!["https://b.test/1".into()], false).await.unwrap();
+        let mut request = manager.fetch_next_request().await.unwrap().unwrap();
+        manager.mark_request_as_handled(&mut request).await.unwrap();
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        assert_eq!(manager.handled_count().await.unwrap(), 1);
     }
 
     #[tokio::test]
@@ -808,7 +920,7 @@ mod tests {
             interval: Duration::from_secs(1),
             scope: None
         }));
-        assert_eq!(manager.inner().handled_count().await.unwrap(), 0);
+        assert_eq!(manager.inner().unwrap().handled_count().await.unwrap(), 0);
 
         let limited = manager_with_limit().await;
         limited.add_requests(vec!["https://a.test/1".into()], false).await.unwrap();

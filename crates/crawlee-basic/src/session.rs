@@ -18,6 +18,7 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crawlee_core::recoverable_state::{BoxError, PersistedState};
+use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_http_client::{
     CookieJar, FingerprintBrowser as Browser, FingerprintDevice as Device, FingerprintPlatform as Platform,
     SessionFingerprint,
@@ -346,6 +347,17 @@ pub struct CreateSessionOptions {
     pub session_options: SessionOptions,
 }
 
+/// Per-call overrides of the session options of [`SessionPool::new_session`].
+#[derive(Clone, Debug, Default)]
+pub struct NewSessionOptions {
+    /// The session's id; `None`: `session_` and 10 random characters.
+    pub id: Option<String>,
+    /// The session's proxy; `None`: the one the pool's proxy source gives for the id.
+    pub proxy_info: Option<ProxyInfo>,
+    /// The session's limits; `None`: the pool's.
+    pub session_options: Option<SessionOptions>,
+}
+
 /// Makes the pool's new sessions instead of [`Session::new`] (`createSessionFunction`). Sessions
 /// restored from the saved state of the pool are recreated from their record instead.
 pub type CreateSessionFunction = Arc<dyn Fn(CreateSessionOptions) -> Session + Send + Sync>;
@@ -362,6 +374,12 @@ pub struct SessionPoolOptions {
     /// the pool lives in memory only: for sessions that only keep HTTP clients and their
     /// connections, saving them is wasted work.
     pub persistence_enabled: bool,
+    /// The key the pool is saved under (`persistStateKey`); `None`:
+    /// `CRAWLEE_SESSION_POOL_STATE_{id}`.
+    pub persist_state_key: Option<String>,
+    /// The id of the key-value store the pool is saved to (`persistStateKeyValueStoreId`);
+    /// `None`: the default store.
+    pub persist_state_key_value_store_id: Option<String>,
 }
 
 impl Default for SessionPoolOptions {
@@ -372,6 +390,8 @@ impl Default for SessionPoolOptions {
             session_reuse_strategy: SessionReuseStrategy::default(),
             create_session_function: None,
             persistence_enabled: true,
+            persist_state_key: None,
+            persist_state_key_value_store_id: None,
         }
     }
 }
@@ -384,6 +404,8 @@ impl std::fmt::Debug for SessionPoolOptions {
             .field("session_reuse_strategy", &self.session_reuse_strategy)
             .field("create_session_function", &self.create_session_function.is_some())
             .field("persistence_enabled", &self.persistence_enabled)
+            .field("persist_state_key", &self.persist_state_key)
+            .field("persist_state_key_value_store_id", &self.persist_state_key_value_store_id)
             .finish()
     }
 }
@@ -442,9 +464,21 @@ impl SessionPool {
         &self.id
     }
 
-    /// The key the pool is saved under.
+    /// The key the pool is saved under ([`SessionPoolOptions::persist_state_key`]).
     pub fn persist_state_key(&self) -> String {
-        format!("CRAWLEE_SESSION_POOL_STATE_{}", self.id)
+        match &self.options.persist_state_key {
+            Some(key) => key.clone(),
+            None => format!("CRAWLEE_SESSION_POOL_STATE_{}", self.id),
+        }
+    }
+
+    /// The key-value store the pool is saved to
+    /// ([`SessionPoolOptions::persist_state_key_value_store_id`]).
+    pub fn persist_state_store(&self) -> StorageIdentifier {
+        match &self.options.persist_state_key_value_store_id {
+            Some(id) => StorageIdentifier::id(id.clone()),
+            None => StorageIdentifier::Default,
+        }
     }
 
     /// Whether the pool is restored and saved ([`SessionPoolOptions::persistence_enabled`]).
@@ -460,9 +494,18 @@ impl SessionPool {
     }
 
     fn create_session(&self) -> Arc<Session> {
-        let id = format!("session_{}", crawlee_core::request::crypto_random_object_id(10));
-        let proxy_info = self.proxies.as_ref().and_then(|proxies| proxies.new_proxy_info(&id));
-        let session_options = self.session_options();
+        self.create_session_with(NewSessionOptions::default())
+    }
+
+    /// A new session made by the pool's [`CreateSessionFunction`], with `overrides` applied.
+    fn create_session_with(&self, overrides: NewSessionOptions) -> Arc<Session> {
+        let id =
+            overrides.id.unwrap_or_else(|| format!("session_{}", crawlee_core::request::crypto_random_object_id(10)));
+        let proxy_info =
+            overrides.proxy_info.or_else(|| self.proxies.as_ref().and_then(|proxies| proxies.new_proxy_info(&id)));
+        let mut session_options = overrides.session_options.unwrap_or_else(|| self.options.session_options.clone());
+        session_options.fingerprint =
+            session_options.fingerprint.or_else(|| Some(create_default_session_fingerprint()));
         let session = match &self.options.create_session_function {
             Some(create) => create(CreateSessionOptions { id, proxy_info, session_options }),
             None => Session::new(id, proxy_info, session_options),
@@ -543,6 +586,15 @@ impl SessionPool {
     /// a request bound to a session that is missing here with `MissingSessionError`.
     pub fn get_session_by_id(&self, id: &str) -> Option<Arc<Session>> {
         self.state.lock().sessions.iter().find(|session| session.id() == id && session.is_usable()).cloned()
+    }
+
+    /// Creates a session with `options` overriding the pool's, and adds it to the pool, also
+    /// beyond the maximum pool size (`newSession`). As in Crawlee for JS, the id is not checked
+    /// against the sessions already in the pool.
+    pub fn new_session(&self, options: NewSessionOptions) -> Arc<Session> {
+        let session = self.create_session_with(options);
+        self.state.lock().sessions.push(session.clone());
+        session
     }
 
     pub fn usable_count(&self) -> usize {
@@ -646,6 +698,61 @@ mod tests {
         assert!(c.id() != a.id() && c.id() != b.id());
         assert_eq!(pool.get_session_by_id(c.id()).unwrap().id(), c.id());
         assert!(pool.get_session_by_id(a.id()).is_none());
+    }
+
+    #[test]
+    fn new_session_overrides_the_options_and_goes_beyond_the_max_pool_size() {
+        let options = SessionPoolOptions { max_pool_size: 1, ..Default::default() };
+        let pool = SessionPool::with_id("p", options, None);
+        pool.get_session();
+
+        let limits = SessionOptions { max_usage_count: 7, ..Default::default() };
+        let session = pool.new_session(NewSessionOptions {
+            id: Some("custom".into()),
+            session_options: Some(limits),
+            ..Default::default()
+        });
+        assert_eq!(session.id(), "custom");
+        assert!(session.fingerprint().is_some(), "a default fingerprint");
+        assert_eq!(pool.usable_count(), 2);
+        assert!(Arc::ptr_eq(&pool.get_session_by_id("custom").unwrap(), &session));
+
+        let random = pool.new_session(NewSessionOptions::default());
+        assert!(random.id().starts_with("session_"));
+        assert_eq!(pool.usable_count(), 3);
+
+        for _ in 0..7 {
+            session.mark_good();
+        }
+        assert!(session.is_max_usage_reached(), "the limits of the overrides");
+    }
+
+    #[test]
+    fn new_session_uses_the_create_session_function() {
+        let options = SessionPoolOptions {
+            create_session_function: Some(Arc::new(|options: CreateSessionOptions| {
+                Session::new(format!("made_{}", options.id), options.proxy_info, options.session_options)
+            })),
+            ..Default::default()
+        };
+        let pool = SessionPool::with_id("p", options, None);
+        let session = pool.new_session(NewSessionOptions { id: Some("x".into()), ..Default::default() });
+        assert_eq!(session.id(), "made_x");
+    }
+
+    #[test]
+    fn the_persist_state_key_and_store_default_to_those_of_crawlee() {
+        let pool = SessionPool::with_id("7", SessionPoolOptions::default(), None);
+        assert_eq!(pool.persist_state_key(), "CRAWLEE_SESSION_POOL_STATE_7");
+        assert_eq!(pool.persist_state_store(), StorageIdentifier::Default);
+        let options = SessionPoolOptions {
+            persist_state_key: Some("KEY".into()),
+            persist_state_key_value_store_id: Some("store".into()),
+            ..Default::default()
+        };
+        let pool = SessionPool::with_id("7", options, None);
+        assert_eq!(pool.persist_state_key(), "KEY");
+        assert_eq!(pool.persist_state_store(), StorageIdentifier::id("store"));
     }
 
     #[test]

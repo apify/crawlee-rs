@@ -560,8 +560,9 @@ where
         let statistics = self.statistics.unwrap_or_else(|| Arc::new(Statistics::with_id(id.clone())));
         let statistics_state =
             RecoverableState::new(&services, statistics.persist_state_key(), statistics.clone(), true);
-        let session_pool_state = RecoverableState::new(
+        let session_pool_state = RecoverableState::in_store(
             &services,
+            session_pool.persist_state_store(),
             session_pool.persist_state_key(),
             session_pool.clone(),
             session_pool.persistence_enabled(),
@@ -1568,14 +1569,18 @@ where
             }
         }
 
-        match result {
+        let outcome = match result {
             Ok(()) => {
                 session.mark_good();
                 shared.statistics.record_success(started.elapsed(), request.retry_count);
                 Ok(())
             }
             Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err, started).await,
-        }
+        };
+        // After the error handlers have seen the context, as the cleanups of the context
+        // pipeline in Crawlee for JS.
+        scope.run_deferred_cleanups().await;
+        outcome
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -1860,8 +1865,8 @@ where
         if let Some(returned) = scope.take_returned() {
             *request = returned;
         }
-        match outcome {
-            Ok(Ok(())) => Ok(scope.transaction.commit().await?),
+        let result = match outcome {
+            Ok(Ok(())) => scope.transaction.commit().await.map_err(Into::into),
             Ok(Err(err)) => {
                 scope.transaction.rollback();
                 Err(err)
@@ -1870,7 +1875,12 @@ where
                 scope.transaction.rollback();
                 Err(panic_error(panic))
             }
+        };
+        // Without an attempt, nothing else runs what the handler registered.
+        if attempt.is_none() {
+            scope.run_deferred_cleanups().await;
         }
+        result
     }
 }
 

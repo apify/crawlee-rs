@@ -2,15 +2,20 @@
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+
+use futures::future::BoxFuture;
 
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 
+use crawlee_core::request::crypto_random_object_id;
+use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
     Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services,
@@ -163,6 +168,28 @@ pub struct RequestScope {
     pub(crate) timeouts: Arc<TimeoutExtensions>,
     /// What the handlers kept on the attempt (`set_unpersisted_state`).
     unpersisted_state: Arc<UnpersistedState>,
+    /// The context's random id (`context.id`), the same in the error handlers of the attempt.
+    id: Arc<str>,
+    /// What runs once the attempt is over (`registerDeferredCleanup`), shared with the error
+    /// handlers of the attempt.
+    cleanups: Arc<DeferredCleanups>,
+}
+
+/// Cleanups registered by the handlers of one attempt.
+#[derive(Default)]
+pub(crate) struct DeferredCleanups(Mutex<Vec<BoxFuture<'static, anyhow::Result<()>>>>);
+
+impl DeferredCleanups {
+    /// Runs the cleanups in reverse registration order, as Crawlee for JS does; a failing one is
+    /// logged at debug level and does not stop the others.
+    pub(crate) async fn run(&self) {
+        let cleanups = std::mem::take(&mut *self.0.lock());
+        for cleanup in cleanups.into_iter().rev() {
+            if let Err(error) = cleanup.await {
+                tracing::debug!(error = %error, "Error in deferred cleanup");
+            }
+        }
+    }
 }
 
 /// Values by their type.
@@ -178,6 +205,8 @@ impl RequestScope {
             returned: Mutex::new(None),
             timeouts: Arc::default(),
             unpersisted_state: Arc::default(),
+            id: crypto_random_object_id(10).into(),
+            cleanups: Arc::default(),
         })
     }
 
@@ -191,7 +220,14 @@ impl RequestScope {
             returned: Mutex::new(None),
             timeouts: Arc::default(),
             unpersisted_state: attempt.map(|attempt| attempt.unpersisted_state.clone()).unwrap_or_default(),
+            id: attempt.map_or_else(|| crypto_random_object_id(10).into(), |attempt| attempt.id.clone()),
+            cleanups: attempt.map(|attempt| attempt.cleanups.clone()).unwrap_or_default(),
         })
+    }
+
+    /// Runs the cleanups registered during the attempt (`registerDeferredCleanup`).
+    pub(crate) async fn run_deferred_cleanups(&self) {
+        self.cleanups.run().await;
     }
 
     pub(crate) fn take_returned(&self) -> Option<Request> {
@@ -285,6 +321,23 @@ impl BasicContext {
         self.scope.session.as_ref()
     }
 
+    /// A random id of this context (`context.id`): one per attempt of the request, shared by
+    /// the attempt's error handler and failed request handler.
+    pub fn id(&self) -> &str {
+        &self.scope.id
+    }
+
+    /// Registers `cleanup` to run once the attempt is over (`registerDeferredCleanup`): after
+    /// the request handler and, if it failed, after the error handler or failed request handler
+    /// has seen the context. Cleanups run in reverse registration order; an error is logged at
+    /// debug level and ignored.
+    pub fn register_deferred_cleanup<F>(&self, cleanup: F)
+    where
+        F: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.scope.cleanups.0.lock().push(Box::pin(cleanup));
+    }
+
     /// Keeps `value` on this attempt of the request, replacing the value of the same type kept
     /// before. Unlike [`Request::user_data`], it lives only in memory: it is not saved to the
     /// request queue, and a retry starts without it. The error handler and the failed request
@@ -352,6 +405,33 @@ impl BasicContext {
     pub fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> anyhow::Result<()> {
         self.scope.transaction.set_value(&self.scope.shared.key_value_store, key, value)?;
         Ok(())
+    }
+
+    /// The key-value store `id`, opened through the crawler's services (`getKeyValueStore`).
+    /// Write to it with [`set_value_in`](Self::set_value_in) to make the writes part of this
+    /// attempt's transaction; its own methods write right away.
+    pub async fn get_key_value_store(&self, id: &StorageIdentifier) -> anyhow::Result<KeyValueStore> {
+        Ok(self.scope.shared.services.open_key_value_store(id).await?)
+    }
+
+    /// Like [`set_value`](Self::set_value), into another key-value store.
+    pub fn set_value_in<T: Serialize + ?Sized>(
+        &self,
+        store: &KeyValueStore,
+        key: &str,
+        value: &T,
+    ) -> anyhow::Result<()> {
+        self.scope.transaction.set_value(store, key, value)?;
+        Ok(())
+    }
+
+    /// Like [`get_value`](Self::get_value), from another key-value store.
+    pub async fn get_value_from<T: DeserializeOwned>(
+        &self,
+        store: &KeyValueStore,
+        key: &str,
+    ) -> anyhow::Result<Option<T>> {
+        Ok(self.scope.transaction.get_value(store, key).await?)
     }
 
     /// Reads a JSON value from the default key-value store, seeing this attempt's own writes.
