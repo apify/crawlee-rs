@@ -29,7 +29,7 @@ pub struct Services {
     pub storage: Arc<dyn StorageBackend>,
     pub events: EventManager,
     /// Set once the run-scoped storages were purged, so that they are purged once per backend
-    /// even when several crawlers run one after another.
+    /// even when several crawlers, or several `Services` over the backend, use it.
     purged: Arc<tokio::sync::OnceCell<()>>,
     /// The storages opened so far, so that every open of one storage returns the same instance.
     storages: Arc<StorageCache>,
@@ -42,6 +42,24 @@ impl std::fmt::Debug for Services {
 }
 
 static GLOBAL: OnceLock<Services> = OnceLock::new();
+
+type PurgeMark = Arc<tokio::sync::OnceCell<()>>;
+
+/// The purge mark of `storage`, shared by every `Services` over it: JS keeps it on the backend
+/// (`__purged`), so that a backend is purged once however it is reached.
+fn purge_mark(storage: &Arc<dyn StorageBackend>) -> PurgeMark {
+    static MARKS: std::sync::Mutex<Vec<(std::sync::Weak<dyn StorageBackend>, PurgeMark)>> =
+        std::sync::Mutex::new(Vec::new());
+    let address = Arc::as_ptr(storage).cast::<()>();
+    let mut marks = MARKS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    marks.retain(|(backend, _)| backend.strong_count() > 0);
+    if let Some((_, mark)) = marks.iter().find(|(backend, _)| backend.as_ptr().cast::<()>() == address) {
+        return mark.clone();
+    }
+    let mark = PurgeMark::default();
+    marks.push((Arc::downgrade(storage), mark.clone()));
+    mark
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("the global services were already initialized; set them before first use")]
@@ -63,9 +81,9 @@ impl Services {
     pub fn from_parts(configuration: Configuration, storage: Arc<dyn StorageBackend>, events: EventManager) -> Self {
         Services {
             configuration: Arc::new(configuration),
+            purged: purge_mark(&storage),
             storage,
             events,
-            purged: Arc::default(),
             storages: Arc::default(),
         }
     }
@@ -315,6 +333,7 @@ mod tests {
     struct CountingBackend {
         inner: MemoryStorageBackend,
         opened: AtomicUsize,
+        purges: AtomicUsize,
     }
 
     #[async_trait]
@@ -337,11 +356,30 @@ mod tests {
             self.opened.fetch_add(1, Ordering::SeqCst);
             self.inner.create_request_queue_backend(id).await
         }
+        async fn purge(&self) -> StorageResult<()> {
+            self.purges.fetch_add(1, Ordering::SeqCst);
+            self.inner.purge().await
+        }
     }
 
     fn counting() -> (Services, Arc<CountingBackend>) {
         let backend = Arc::new(CountingBackend::default());
         (Services::new(backend.clone()), backend)
+    }
+
+    #[tokio::test]
+    async fn a_backend_is_purged_once_however_many_services_use_it() {
+        // JS keeps the purged mark on the backend, so every way to it purges it once.
+        let backend = Arc::new(CountingBackend::default());
+        let first = Services::with_configuration(Configuration::default(), backend.clone());
+        let second = Services::with_configuration(Configuration::default(), backend.clone());
+        first.purge_on_start().await.unwrap();
+        second.purge_on_start().await.unwrap();
+        assert_eq!(backend.purges.load(Ordering::SeqCst), 1);
+
+        let other = Arc::new(CountingBackend::default());
+        Services::with_configuration(Configuration::default(), other.clone()).purge_on_start().await.unwrap();
+        assert_eq!(other.purges.load(Ordering::SeqCst), 1, "another backend is purged too");
     }
 
     #[tokio::test]
