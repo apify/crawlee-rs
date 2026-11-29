@@ -145,20 +145,28 @@ fn decode(value: &[u8], content_type: Option<&str>) -> Decoded {
         name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"').to_ascii_lowercase())
     });
     // The encodings of Node's `Buffer`; any other charset leaves the bytes as they are.
-    let text = match charset.as_deref() {
-        None | Some("utf8" | "utf-8") => String::from_utf8_lossy(value).into_owned(),
-        Some("latin1" | "binary") => value.iter().map(|&b| char::from(b)).collect(),
-        Some("ascii") => value.iter().map(|&b| char::from(b & 0x7f)).collect(),
-        Some("utf16le" | "utf-16le" | "ucs2" | "ucs-2") => {
+    let Some(text) = buffer_to_string(value, charset.as_deref().unwrap_or("utf8")) else {
+        return Decoded::Bytes;
+    };
+    if essence == "application/json" { Decoded::Json(text) } else { Decoded::Text(text) }
+}
+
+/// `buffer.toString(encoding)` of Node, for the encodings of its `Buffer` (any case); `None` for
+/// another encoding.
+pub fn buffer_to_string(value: &[u8], encoding: &str) -> Option<String> {
+    Some(match encoding.to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" => String::from_utf8_lossy(value).into_owned(),
+        "latin1" | "binary" => value.iter().map(|&b| char::from(b)).collect(),
+        "ascii" => value.iter().map(|&b| char::from(b & 0x7f)).collect(),
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => {
             let units: Vec<u16> = value.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
             String::from_utf16_lossy(&units)
         }
-        Some("base64") => base64::engine::general_purpose::STANDARD.encode(value),
-        Some("base64url") => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value),
-        Some("hex") => value.iter().map(|b| format!("{b:02x}")).collect(),
-        Some(_) => return Decoded::Bytes,
-    };
-    if essence == "application/json" { Decoded::Json(text) } else { Decoded::Text(text) }
+        "base64" => base64::engine::general_purpose::STANDARD.encode(value),
+        "base64url" => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value),
+        "hex" => value.iter().map(|b| format!("{b:02x}")).collect(),
+        _ => return None,
+    })
 }
 
 /// Parses a JSON record as JS does, with JSON5 (comments, trailing commas, single quotes, ...).
@@ -471,6 +479,39 @@ impl KeyValueStore {
         }
     }
 
+    /// The values of the keys starting with `prefix` (all keys for `None`), in key order, each
+    /// read as [`get_value`](Self::get_value) reads it (`values()` in JS).
+    pub async fn values<T: DeserializeOwned>(&self, prefix: Option<&str>) -> StorageResult<Vec<T>> {
+        Ok(self.entries(prefix).await?.into_iter().map(|(_, value)| value).collect())
+    }
+
+    /// The keys starting with `prefix` and their values, as [`values`](Self::values) reads them
+    /// (`entries()` in JS).
+    pub async fn entries<T: DeserializeOwned>(&self, prefix: Option<&str>) -> StorageResult<Vec<(String, T)>> {
+        let mut entries = Vec::new();
+        for item in self.keys(prefix).await? {
+            // A record deleted since the keys were listed is left out.
+            if let Some(value) = self.get_value(&item.key).await? {
+                entries.push((item.key, value));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Calls `f` with each key starting with `prefix`, its index and the size of its record
+    /// (`forEachKey()` in JS).
+    pub async fn for_each_key<F, Fut, E>(&self, prefix: Option<&str>, mut f: F) -> Result<(), E>
+    where
+        F: FnMut(String, usize, usize) -> Fut,
+        Fut: std::future::Future<Output = Result<(), E>>,
+        E: From<StorageError>,
+    {
+        for (index, item) in self.keys(prefix).await?.into_iter().enumerate() {
+            f(item.key, index, item.size).await?;
+        }
+        Ok(())
+    }
+
     pub async fn get_info(&self) -> StorageResult<KeyValueStoreInfo> {
         self.backend.get_metadata().await
     }
@@ -492,6 +533,26 @@ impl KeyValueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn values_entries_and_for_each_key_as_in_js() {
+        let storage = MemoryStorageBackend::new();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        store.set_value("a", &json!({ "n": 1 })).await.unwrap();
+        store.set_text("b", "two").await.unwrap();
+
+        assert_eq!(store.values::<Value>(None).await.unwrap(), [json!({ "n": 1 }), json!("two")]);
+        assert_eq!(store.entries::<Value>(Some("b")).await.unwrap(), [("b".to_owned(), json!("two"))], "with a prefix");
+        let mut seen = Vec::new();
+        store
+            .for_each_key(None, |key, index, size| {
+                seen.push((key, index, size > 0));
+                async { Ok::<_, StorageError>(()) }
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, [("a".to_owned(), 0, true), ("b".to_owned(), 1, true)]);
+    }
     use crate::storage::memory::MemoryStorageBackend;
     use serde_json::json;
 

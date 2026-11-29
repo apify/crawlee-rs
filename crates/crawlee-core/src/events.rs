@@ -213,6 +213,11 @@ impl EventManager {
         self.inner.listeners.lock().retain(|registered| registered.id != id);
     }
 
+    /// Removes every listener of `kind` (`off(event)` without a listener in JS).
+    pub fn off_all(&self, kind: EventKind) {
+        self.inner.listeners.lock().retain(|registered| registered.kind != kind);
+    }
+
     pub fn listener_count(&self, kind: EventKind) -> usize {
         self.inner.listeners.lock().iter().filter(|registered| registered.kind == kind).count()
     }
@@ -344,6 +349,17 @@ impl Drop for InFlightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn off_all_removes_every_listener_of_a_kind() {
+        let events = EventManager::new(Duration::from_secs(60));
+        events.on(EventKind::PersistState, |_| async {});
+        events.on(EventKind::PersistState, |_| async {});
+        events.on(EventKind::SystemInfo, |_| async {});
+        events.off_all(EventKind::PersistState);
+        assert_eq!(events.listener_count(EventKind::PersistState), 0);
+        assert_eq!(events.listener_count(EventKind::SystemInfo), 1);
+    }
 
     #[tokio::test(start_paused = true)]
     async fn periodic_events_and_close() {
