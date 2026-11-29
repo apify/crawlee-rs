@@ -1132,6 +1132,40 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
     assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part"]);
 }
 
+#[tokio::test]
+async fn enqueued_links_take_a_session_id_and_skip_navigation() {
+    // `sessionId` and `skipNavigation` of `EnqueueLinksOptions` in JS.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let out = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let out = out.clone();
+            async move {
+                if ctx.request().crawl_depth() == 0 {
+                    let session_id = ctx.session().expect("a session").id().to_owned();
+                    out.lock().push((Some(session_id.clone()), false));
+                    let options = crawlee_basic::EnqueueLinksOptions::new()
+                        .strategy(crawlee_core::EnqueueStrategy::All)
+                        .session_id(session_id)
+                        .skip_navigation(true);
+                    ctx.enqueue_urls([url::Url::parse("https://a.dev/next").unwrap()], &options).await?;
+                } else {
+                    let request = ctx.request();
+                    out.lock().push((request.session_id().map(str::to_owned), request.skip_navigation()));
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1], (seen[0].0.clone(), true), "the session of the enqueuing request, and no navigation");
+}
+
 /// A request queue that answers fetches after a delay, like a remote one.
 struct SlowFetches(crawlee_core::RequestQueue);
 
