@@ -78,7 +78,7 @@ duplicates). Concurrency is pinned (min = max) in both, and storage is in memory
 | `crawlee-core` | `@crawlee/core`, `@crawlee/types`, `@crawlee/fs-storage` | `Request` (with the JS wire format), `Dataset`, `KeyValueStore`, `RequestQueue`, `RequestList`, the 4-trait `StorageBackend` contract, the file-system and in-memory backends, request-scoped `StorageTransaction`, `Configuration` (`CRAWLEE_*` variables, `crawlee.json`), `RequestLoader` / `RequestManagerTandem`, `EventManager`, `RecoverableState`, system info (cgroup-aware), `Services` |
 | `crawlee-http-client` | `@crawlee/http-client` | The `HttpClient` / `Transport` traits, the shared redirect and cookie logic, a reqwest transport |
 | `crawlee-basic` | `@crawlee/basic` | `BasicCrawler`: task loop, retries and error classification, sessions and proxies, router, statistics, `enqueue_urls` filtering, the typed context pipeline, autoscaling (`ConcurrencySystem`, `SystemStatus`, load signals), robots.txt, `Sitemap` / `SitemapRequestLoader`, `ThrottlingRequestManager` |
-| `crawlee-http` | `@crawlee/http`, `@crawlee/cheerio` | `HttpCrawler` (typed JSON via serde), `HtmlCrawler` (lazy DOM, streaming `enqueue_links`), body decoding, `html_to_text`, `parse_open_graph`, `extract_microdata` and `parse_handles_from_html` (`extract`) |
+| `crawlee-http` | `@crawlee/http`, `@crawlee/cheerio` | `HttpCrawler` (typed JSON via serde), `HtmlCrawler` (lazy DOM, streaming `enqueue_links`), `FileDownload` (the response body streamed to the handler), body decoding, `html_to_text`, `parse_open_graph`, `extract_microdata` and `parse_handles_from_html` (`extract`) |
 | `crawlee-impit` ([integrations/](integrations/crawlee-impit)) | `@crawlee/impit-client` | A transport with browser TLS and HTTP/2 fingerprints. It is kept outside the workspace because impit needs patched dependencies; see its [README](integrations/crawlee-impit/README.md) |
 
 ## Storage
@@ -264,11 +264,9 @@ These are planned in this order, following `docs/plan.md`:
 Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 
 - **HTTP crawling:**
-  - `FileDownload`, and streaming a response body inside a handler;
   - a pluggable `DOMParser` (`DOMCrawler`);
   - cheerio's positional pseudo-classes (`:first`, `:last`, `:eq()`, `:nth()`, `:gt()`, `:lt()`,
-    `:even`, `:odd`), which select by position in the result rather than in the document;
-  - the impit options `http3`, `ignoreTlsErrors`, default headers and `localAddress`.
+    `:even`, `:odd`), which select by position in the result rather than in the document.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

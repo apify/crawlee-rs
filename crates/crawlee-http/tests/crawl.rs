@@ -570,3 +570,71 @@ async fn error_snapshots_save_the_failed_page() {
     assert_eq!(record.content_type.as_deref(), Some("text/html"));
     assert!(String::from_utf8_lossy(&record.value).contains("<title>A</title>"));
 }
+
+/// `FileDownload`: the handler reads the body as it streams; no status fails the request; a
+/// redirect gives the request the URL the file came from.
+#[tokio::test]
+async fn file_download_streams_files() {
+    use crawlee_http::{FileDownload, FileDownloadContext};
+
+    let file: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    let served = file.clone();
+    let app = AxumRouter::new()
+        .route(
+            "/file.bin",
+            get(move || {
+                let served = served.clone();
+                async move { ([(header::CONTENT_TYPE, "application/octet-stream")], served).into_response() }
+            }),
+        )
+        .route("/moved", get(|| async { Redirect::temporary("/file.bin") }))
+        .route("/missing", get(|| async { (StatusCode::NOT_FOUND, "no such file").into_response() }))
+        .route("/unread", get(|| async { "never read".into_response() }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let crawler = FileDownload::builder()
+        .services(Services::in_memory())
+        .request_handler(|mut ctx: FileDownloadContext| async move {
+            if ctx.url().path() == "/unread" {
+                return Ok(());
+            }
+            let mut size = 0;
+            let mut chunks = 0;
+            let mut digest = 0u64;
+            while let Some(chunk) = ctx.chunk().await? {
+                size += chunk.len();
+                chunks += 1;
+                digest = chunk.iter().fold(digest, |acc, byte| acc.wrapping_mul(31).wrapping_add(u64::from(*byte)));
+            }
+            ctx.push_data(&json!({
+                "url": ctx.request().url,
+                "status": ctx.status().as_u16(),
+                "type": ctx.content_type().mime,
+                "size": size,
+                "streamed": chunks > 0,
+                "digest": digest,
+            }))?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let base = format!("http://{addr}");
+    let stats = crawler
+        .run([format!("{base}/file.bin"), format!("{base}/moved"), format!("{base}/missing"), format!("{base}/unread")])
+        .await
+        .unwrap();
+    assert_eq!(stats.requests_succeeded, 4);
+
+    let expected = file.iter().fold(0u64, |acc, byte| acc.wrapping_mul(31).wrapping_add(u64::from(*byte)));
+    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    items.sort_by_key(|item| item["status"].as_u64());
+    assert_eq!(items.len(), 3);
+    for item in &items[..2] {
+        assert_eq!(item["url"], format!("{base}/file.bin"), "a redirect leaves the URL of the file");
+        assert_eq!((item["size"].as_u64(), item["digest"].as_u64()), (Some(100_000), Some(expected)));
+        assert_eq!(item["type"], "application/octet-stream");
+    }
+    assert_eq!((items[2]["status"].as_u64(), items[2]["size"].as_u64()), (Some(404), Some(12)));
+}

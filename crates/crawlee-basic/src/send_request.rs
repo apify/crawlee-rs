@@ -133,7 +133,7 @@ impl SendRequestOptions {
     }
 
     /// The HTTP request for `origin` with these overrides (`processHttpRequestOptions`).
-    pub(crate) fn build_request(&self, origin: &Request) -> anyhow::Result<HttpRequest> {
+    pub fn build_request(&self, origin: &Request) -> anyhow::Result<HttpRequest> {
         let mut url = match &self.url {
             Some(url) => url.clone(),
             None => Url::parse(&origin.url)?,

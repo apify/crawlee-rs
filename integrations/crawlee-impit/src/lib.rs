@@ -201,6 +201,12 @@ impl VersionsByFingerprint {
 pub struct ImpitTransport {
     browser: Option<Browser>,
     cache_clients: bool,
+    /// The options of impit's client (`ImpitOptions`).
+    http3: bool,
+    ignore_tls_errors: bool,
+    headers: Vec<(String, String)>,
+    local_address: Option<String>,
+    vanilla_fallback: Option<bool>,
     /// Set by [`without_post_quantum_key_exchange`](Self::without_post_quantum_key_exchange).
     classic_key_exchange: bool,
     clients: Mutex<ClientCache>,
@@ -226,6 +232,11 @@ impl ImpitTransport {
         ImpitTransport {
             browser: None,
             cache_clients: true,
+            http3: false,
+            ignore_tls_errors: false,
+            headers: Vec::new(),
+            local_address: None,
+            vanilla_fallback: None,
             classic_key_exchange: false,
             clients: Mutex::default(),
             versions: Mutex::default(),
@@ -266,6 +277,47 @@ impl ImpitTransport {
         self
     }
 
+    /// Tries HTTP/3 where a server offers it (`http3`).
+    pub fn with_http3(mut self) -> Self {
+        self.http3 = true;
+        self
+    }
+
+    /// Does not verify TLS certificates, for every request (`ignoreTlsErrors`). A request can turn
+    /// verification off too (a man-in-the-middle proxy does), never back on.
+    pub fn with_ignore_tls_errors(mut self, ignore: bool) -> Self {
+        self.ignore_tls_errors = ignore;
+        self
+    }
+
+    /// Headers sent with every request (`headers`), over the browser's impersonation headers. A
+    /// request's own headers win over them.
+    pub fn with_headers<K: Into<String>, V: Into<String>>(mut self, headers: impl IntoIterator<Item = (K, V)>) -> Self {
+        self.headers = headers.into_iter().map(|(name, value)| (name.into(), value.into())).collect();
+        self
+    }
+
+    /// Connects from this local IP address (`localAddress`).
+    ///
+    /// # Errors
+    ///
+    /// When `address` is not an IP address.
+    pub fn with_local_address(mut self, address: impl Into<String>) -> Result<Self, HttpClientError> {
+        let address = address.into();
+        address
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| HttpClientError::Other(format!("Invalid local address: {address}")))?;
+        self.local_address = Some(address);
+        Ok(self)
+    }
+
+    /// Whether impit may fall back to a plain client when it cannot impersonate the browser
+    /// (`vanillaFallback`); impit's default unless set.
+    pub fn with_vanilla_fallback(mut self, fallback: bool) -> Self {
+        self.vanilla_fallback = Some(fallback);
+        self
+    }
+
     /// The browser set with [`with_browser`](Self::with_browser).
     pub fn browser(&self) -> Option<Browser> {
         self.browser
@@ -279,7 +331,9 @@ impl ImpitTransport {
 
     fn client(&self, options: &TransportOptions) -> Result<Client, HttpClientError> {
         let browser = self.browser_for(options.fingerprint.as_ref());
-        let key = (options.proxy_url.as_ref().map(|u| u.to_string()), options.ignore_tls_errors, browser);
+        // The request's flag can only turn verification off, never override the transport's.
+        let ignore_tls_errors = self.ignore_tls_errors || options.ignore_tls_errors;
+        let key = (options.proxy_url.as_ref().map(|u| u.to_string()), ignore_tls_errors, browser);
         if self.cache_clients
             && let Some(client) = self.clients.lock().get(&key)
         {
@@ -289,7 +343,19 @@ impl ImpitTransport {
         // Redirects and cookies are handled by `RedirectingClient`; impit does a single hop.
         let mut builder = Impit::<reqwest::cookie::Jar>::builder()
             .with_redirect(RedirectBehavior::ManualRedirect)
-            .with_ignore_tls_errors(options.ignore_tls_errors);
+            .with_ignore_tls_errors(ignore_tls_errors);
+        if self.http3 {
+            builder = builder.with_http3();
+        }
+        if !self.headers.is_empty() {
+            builder = builder.with_headers(self.headers.clone());
+        }
+        if let Some(address) = &self.local_address {
+            builder = builder.with_local_address(address.clone()).map_err(|err| map_error(err, false))?;
+        }
+        if let Some(fallback) = self.vanilla_fallback {
+            builder = builder.with_fallback_to_vanilla(fallback);
+        }
         if let Some(browser) = browser {
             let mut fingerprint = browser.fingerprint();
             if self.classic_key_exchange {

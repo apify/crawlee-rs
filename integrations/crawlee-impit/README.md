@@ -23,6 +23,10 @@ once per session; Edge and Safari fingerprints get Chrome), as `ImpitHttpClient`
 for JS. `ImpitTransport::with_browser(Browser::Firefox)` impersonates one browser for every
 request instead.
 
+The options of impit's client in `ImpitHttpClient` are builder methods: `with_http3()`,
+`with_ignore_tls_errors(true)`, `with_headers([...])` (sent with every request, under the
+request's own headers), `with_local_address("…")` and `with_vanilla_fallback(…)`.
+
 `ImpitTransport` only does single request/response exchanges. `RedirectingClient` handles
 redirects, cookies, sessions and timeouts, as it does for the default reqwest transport. The
 impit clients of the 10 most recently used combinations of proxy, TLS mode and browser are kept,
