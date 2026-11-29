@@ -129,6 +129,25 @@ async fn serve() -> (SocketAddr, Hits) {
                 Redirect::temporary(&format!("http://localhost:{port}/page/elsewhere"))
             }),
         )
+        .route(
+            "/leave-to-captcha",
+            get(|headers: HeaderMap| async move {
+                let port = headers
+                    .get(header::HOST)
+                    .and_then(|h| h.to_str().ok())
+                    .and_then(|h| h.rsplit(':').next())
+                    .unwrap_or("80")
+                    .to_owned();
+                Redirect::temporary(&format!("http://localhost:{port}/captcha"))
+            }),
+        )
+        .route(
+            "/captcha",
+            get(|State(hits): State<Hits>| async move {
+                hits.hit("/captcha");
+                Html(r#"<html><body><iframe src="/_Incapsula_Resource?x=1"></iframe></body></html>"#)
+            }),
+        )
         .with_state(hits.clone());
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -173,6 +192,105 @@ async fn html_crawl_follows_same_hostname_links() {
     assert_eq!(summary, [("A".to_owned(), 1), ("b".to_owned(), 1), ("c".to_owned(), 2), ("Start".to_owned(), 0)]);
     let b = items.iter().find(|i| i["path"] == "/page/b").unwrap();
     assert_eq!(b["query"], "x=1&y=2", "attribute entities are decoded");
+}
+
+#[tokio::test]
+async fn links_resolve_against_the_given_base_url() {
+    // As in JS: relative links resolve against `baseUrl ?? loadedUrl ?? url`.
+    let (addr, _) = serve().await;
+    let base = url::Url::parse(&format!("http://{addr}/page/sub/")).unwrap();
+    let expected = base.join("b?x=1&y=2").unwrap();
+    let found = Arc::new(parking_lot::Mutex::new(None));
+    let out = found.clone();
+    let crawler = HtmlCrawler::builder()
+        .services(Services::in_memory())
+        .request_handler(move |ctx: HtmlContext| {
+            let (base, out) = (base.clone(), out.clone());
+            async move {
+                let extracted = ctx.extract_links_with_base_url(None, &base).await?;
+                // Dropped by the transform, so nothing is crawled.
+                let enqueued = ctx
+                    .enqueue_links(EnqueueLinksOptions::new().base_url(base).transform(|_| None))
+                    .await?
+                    .skipped
+                    .into_iter()
+                    .map(|(url, _)| url)
+                    .collect::<Vec<_>>();
+                *out.lock() = Some((extracted, enqueued));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    let (extracted, enqueued) = found.lock().take().unwrap();
+    assert!(extracted.contains(&expected), "{extracted:?}");
+    assert!(enqueued.contains(&expected), "{enqueued:?}");
+}
+
+#[tokio::test]
+async fn request_state_follows_the_request_as_in_js() {
+    use crawlee_core::RequestState;
+    let (addr, _) = serve().await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (pre, post, handler, errors, failed) = (seen.clone(), seen.clone(), seen.clone(), seen.clone(), seen.clone());
+    let options = crawlee_http::HttpCrawlerOptions::default()
+        .pre_navigation_hook(move |ctx| {
+            let pre = pre.clone();
+            async move {
+                pre.lock().push(("pre", ctx.request().state()));
+                Ok(ctx)
+            }
+        })
+        .post_navigation_hook(move |ctx| {
+            let post = post.clone();
+            async move {
+                post.lock().push(("post", ctx.request().state()));
+                Ok(ctx)
+            }
+        });
+    let crawler = HtmlCrawler::builder_with_options(options)
+        .services(Services::in_memory())
+        .max_request_retries(1)
+        .request_handler(move |ctx: HtmlContext| {
+            let handler = handler.clone();
+            async move {
+                handler.lock().push(("handler", ctx.request().state()));
+                anyhow::bail!("always fails")
+            }
+        })
+        .failed_request_handler(move |ctx: crawlee_basic::BasicContext, _| {
+            let failed = failed.clone();
+            async move {
+                failed.lock().push(("failed handler", ctx.request().state()));
+                Ok(())
+            }
+        })
+        .error_handler(move |ctx: crawlee_basic::BasicContext, _| {
+            let errors = errors.clone();
+            async move {
+                errors.lock().push(("error handler", ctx.request().state()));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    assert_eq!(
+        *seen.lock(),
+        [
+            ("pre", RequestState::BeforeNav),
+            ("post", RequestState::AfterNav),
+            ("handler", RequestState::RequestHandler),
+            ("error handler", RequestState::ErrorHandler),
+            ("pre", RequestState::BeforeNav),
+            ("post", RequestState::AfterNav),
+            ("handler", RequestState::RequestHandler),
+            ("failed handler", RequestState::ErrorHandler),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -306,6 +424,30 @@ async fn typed_json_legacy_charsets_and_cookies() {
     assert!(items.contains(&json!({ "id": 2, "name": "two" })));
     assert!(items.contains(&json!({ "title": "Žluťoučký kůň", "encoding": "windows-1250" })));
     assert!(items.contains(&json!({ "title": "Private", "encoding": "UTF-8" })));
+}
+
+#[tokio::test]
+async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strategy() {
+    // As in JS, the enqueue strategy is checked last, after the blocked-page check: a block is
+    // retried with another session, which may not be redirected out of scope.
+    let (addr, hits) = serve().await;
+    let options = crawlee_http::HttpCrawlerOptions { retry_on_blocked: true, ..Default::default() };
+    let crawler = HtmlCrawler::builder_with_options(options)
+        .services(Services::in_memory())
+        .max_request_retries(1)
+        .request_handler(|_ctx: HtmlContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    let request = crawlee_core::Request::builder(format!("http://{addr}/leave-to-captcha"))
+        .enqueue_strategy(crawlee_core::EnqueueStrategy::SameHostname)
+        .build()
+        .unwrap();
+    let stats = crawler.run([request]).await.unwrap();
+
+    assert_eq!(stats.requests_skipped, 0);
+    assert_eq!(stats.requests_failed, 1);
+    assert_eq!(hits.get("/captcha"), 2, "retried once");
 }
 
 #[tokio::test]

@@ -21,6 +21,7 @@ use crawlee_basic::{
     BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware, NavigationSkippedError,
     RequestSkipped,
 };
+use crawlee_core::RequestState;
 use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionError};
 use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
@@ -741,6 +742,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         if ctx.request().skip_navigation() {
             return Ok(HttpContext { basic: ctx, response: None, document: Arc::default() });
         }
+        ctx.request_mut().set_state(RequestState::BeforeNav);
 
         // One navigation window covers the pre-navigation hooks, the request, the post-navigation
         // hooks and reading the body; `extend_timeout` pushes it back.
@@ -773,6 +775,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             .send_request_streaming(http_request, &send_options)
             .await
             .map_err(|err| self.map_client_error(err))?;
+        ctx.request_mut().set_state(RequestState::AfterNav);
         let request_url = ctx.request().url.clone();
 
         // `abortDownloadOfBody`, then the user's hooks: all before the body is read.
@@ -816,17 +819,11 @@ impl Middleware<BasicContext> for HttpPipeline {
             return Err(SessionError::new(format!("Request blocked - received {status} status code.")).into());
         }
 
-        // A redirect may leave the scope the request was enqueued under.
-        if let Some(strategy) = ctx.request().crawlee.enqueue_strategy
-            && !redirects.is_empty()
-            && let Ok(original) = Url::parse(&request_url)
-            && !matches_enqueue_strategy(strategy, &url, &original)
-        {
-            return Err(RequestSkipped {
-                reason: format!("redirected to {url} outside of the '{strategy}' enqueue strategy"),
-            }
-            .into());
-        }
+        // A redirect may leave the scope the request was enqueued under. Checked last, after the
+        // blocked-page check, as in JS: a blocked page is retried with another session first.
+        let out_of_scope = ctx.request().crawlee.enqueue_strategy.filter(|&strategy| {
+            Url::parse(&request_url).is_ok_and(|original| !matches_enqueue_strategy(strategy, &url, &original))
+        });
 
         ctx.request_mut().loaded_url = Some(url.to_string());
         let response = Response {
@@ -842,6 +839,13 @@ impl Middleware<BasicContext> for HttpPipeline {
             && let Some(reason) = self.blocked_reason(&http_ctx).await?
         {
             return Err(SessionError::new(reason).into());
+        }
+        if let Some(strategy) = out_of_scope {
+            let url = http_ctx.url();
+            return Err(RequestSkipped {
+                reason: format!("redirected to {url} outside of the '{strategy}' enqueue strategy"),
+            }
+            .into());
         }
         Ok(http_ctx)
     }

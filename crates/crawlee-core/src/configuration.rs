@@ -57,19 +57,44 @@ impl Default for Configuration {
     }
 }
 
+/// A configuration value that Crawlee for JS rejects (its `new Configuration()` throws).
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("Invalid value of {name}: {value} (expected {expected})")]
+pub struct ConfigurationError {
+    /// The environment variable, or the `crawlee.json` key, that holds the value.
+    pub name: String,
+    pub value: String,
+    pub expected: &'static str,
+}
+
+/// The `crawlee.json` keys crawlee-rs reads, with the environment variable that overrides each.
+const FILE_KEYS: [(&str, Option<&str>); 10] = [
+    ("storageDir", Some("CRAWLEE_STORAGE_DIR")),
+    ("persistStorage", Some("CRAWLEE_PERSIST_STORAGE")),
+    ("purgeOnStart", Some("CRAWLEE_PURGE_ON_START")),
+    ("persistStateIntervalMillis", Some("CRAWLEE_PERSIST_STATE_INTERVAL_MILLIS")),
+    ("systemInfoIntervalMillis", None),
+    ("availableMemoryRatio", Some("CRAWLEE_AVAILABLE_MEMORY_RATIO")),
+    ("memoryMbytes", Some("CRAWLEE_MEMORY_MBYTES")),
+    ("maxUsedCpuRatio", None),
+    ("containerized", Some("CRAWLEE_CONTAINERIZED")),
+    ("internalTimeoutMillis", Some("CRAWLEE_INTERNAL_TIMEOUT")),
+];
+
 /// `'0'` and `'false'` (any case) are false; any other non-empty value is true, as in JS.
 fn parse_bool(value: &str) -> bool {
     !matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "false")
 }
 
-/// A finite number, as `Number()` reads it in JS (`"6e4"`, `" 512 "`).
+/// A finite number, as `Number()` reads it in JS (`"6e4"`, `" 512 "`); JS rejects `NaN`.
 fn parse_number(text: &str) -> Option<f64> {
     text.trim().parse::<f64>().ok().filter(|n| n.is_finite())
 }
 
-/// A whole, non-negative count (of milliseconds or MiB), rounded.
-fn whole(n: f64) -> Option<u64> {
-    (n >= 0.0).then(|| n.round() as u64)
+/// A count of milliseconds or MiB, rounded. JS takes any number; a negative one is 0 here, as
+/// the count cannot be negative.
+fn whole(n: f64) -> u64 {
+    n.max(0.0).round() as u64
 }
 
 /// A boolean, or a string coerced as JS's `coerceBoolean` does.
@@ -90,43 +115,64 @@ fn number_value(value: &Value) -> Option<f64> {
     }
 }
 
-fn millis_value(value: &Value) -> Option<Duration> {
-    number_value(value).and_then(whole).map(Duration::from_millis)
-}
-
 impl Configuration {
     /// Defaults overridden by `./crawlee.json` and then by the environment.
+    ///
+    /// # Panics
+    ///
+    /// On a value Crawlee for JS rejects, as its `new Configuration()` throws. See
+    /// [`try_from_env`](Self::try_from_env).
     pub fn from_env() -> Self {
-        Self::from_sources(|name| std::env::var(name).ok(), std::fs::read_to_string("crawlee.json").ok())
+        Self::try_from_env().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`from_env`](Self::from_env), returning an invalid value as an error.
+    pub fn try_from_env() -> Result<Self, ConfigurationError> {
+        Self::try_from_sources(|name| std::env::var(name).ok(), std::fs::read_to_string("crawlee.json").ok())
     }
 
     /// Defaults overridden by `file` (the text of a `crawlee.json`) and then by the variables
     /// `env` returns. An SDK that adds its own aliases of the `CRAWLEE_*` variables resolves
     /// them in `env`.
     ///
-    /// Values are coerced as in JS: `"false"` and `"0"` are false, and numbers may be written as
-    /// strings or with a fraction or an exponent. Where JS throws on an invalid value, it is
-    /// skipped with a warning here, and the other values still apply.
+    /// # Panics
+    ///
+    /// On a value Crawlee for JS rejects. See [`try_from_sources`](Self::try_from_sources).
     pub fn from_sources(env: impl Fn(&str) -> Option<String>, file: Option<String>) -> Self {
+        Self::try_from_sources(env, file).unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// [`from_sources`](Self::from_sources), returning an invalid value as an error.
+    ///
+    /// As in JS: `file` is JSON5, and one that does not parse is ignored. Values are coerced as
+    /// JS's schemas do (`"false"` and `"0"` are false; numbers may be strings, and have a fraction
+    /// or an exponent). A value of another type, `null` included, is an error, unless the
+    /// environment sets that setting, which then wins without the file's value being read.
+    pub fn try_from_sources(
+        env: impl Fn(&str) -> Option<String>,
+        file: Option<String>,
+    ) -> Result<Self, ConfigurationError> {
         let mut config = Configuration::default();
+        // Empty environment variables count as unset.
+        let var = |name: &str| env(name).filter(|value| !value.trim().is_empty());
 
         if let Some(text) = file {
-            // Some Windows tools write a leading UTF-8 byte order mark, which JSON does not allow.
-            match serde_json::from_str::<Map<String, Value>>(text.strip_prefix('\u{feff}').unwrap_or(&text)) {
-                Ok(file) => config.apply_file(&file),
-                Err(err) => tracing::warn!("Ignoring crawlee.json, which is not a JSON object: {err}"),
+            // JSON5, as in JS. A leading UTF-8 byte order mark, which some Windows tools write, is
+            // allowed there too.
+            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            match serde_json::from_str::<Map<String, Value>>(text).or_else(|_| json5::from_str(text)) {
+                Ok(file) => config.apply_file(&file, |name| var(name).is_some())?,
+                Err(err) => tracing::warn!("Ignoring crawlee.json, which is not a JSON5 object: {err}"),
             }
         }
 
-        // Empty environment variables count as unset.
-        let var = |name: &str| env(name).filter(|value| !value.trim().is_empty());
-        let number = |name: &str, whole_only: bool| {
-            let value = var(name)?;
-            let number = parse_number(&value).filter(|n| !whole_only || *n >= 0.0);
-            if number.is_none() {
-                tracing::warn!("Ignoring the invalid value of {name}: {value:?}");
-            }
-            number
+        let number = |name: &str| -> Result<Option<f64>, ConfigurationError> {
+            let Some(value) = var(name) else { return Ok(None) };
+            parse_number(&value).map(Some).ok_or(ConfigurationError {
+                name: name.to_owned(),
+                value: format!("{value:?}"),
+                expected: "a number",
+            })
         };
         if let Some(v) = var("CRAWLEE_STORAGE_DIR") {
             config.storage_dir = PathBuf::from(v);
@@ -137,53 +183,62 @@ impl Configuration {
         if let Some(v) = var("CRAWLEE_PURGE_ON_START") {
             config.purge_on_start = parse_bool(&v);
         }
-        if let Some(v) = number("CRAWLEE_PERSIST_STATE_INTERVAL_MILLIS", true).and_then(whole) {
-            config.persist_state_interval = Duration::from_millis(v);
+        if let Some(v) = number("CRAWLEE_PERSIST_STATE_INTERVAL_MILLIS")? {
+            config.persist_state_interval = Duration::from_millis(whole(v));
         }
-        if let Some(v) = number("CRAWLEE_AVAILABLE_MEMORY_RATIO", false) {
+        if let Some(v) = number("CRAWLEE_AVAILABLE_MEMORY_RATIO")? {
             config.available_memory_ratio = v;
         }
         // 0 means "not set", as in JS.
-        if let Some(v) = number("CRAWLEE_MEMORY_MBYTES", true).and_then(whole) {
-            config.memory_mbytes = (v > 0).then_some(v);
+        if let Some(v) = number("CRAWLEE_MEMORY_MBYTES")? {
+            config.memory_mbytes = Some(whole(v)).filter(|&mb| mb > 0);
         }
         if let Some(v) = var("CRAWLEE_CONTAINERIZED") {
             config.containerized = Some(parse_bool(&v));
         }
-        if let Some(v) = number("CRAWLEE_INTERNAL_TIMEOUT", true).and_then(whole) {
-            config.internal_timeout = Some(Duration::from_millis(v));
+        if let Some(v) = number("CRAWLEE_INTERNAL_TIMEOUT")? {
+            config.internal_timeout = Some(Duration::from_millis(whole(v)));
         }
-        config
+        Ok(config)
     }
 
-    /// Applies the settings of a `crawlee.json` (camelCase keys, as in JS) one by one, so that an
-    /// invalid value does not drop the others.
-    fn apply_file(&mut self, file: &Map<String, Value>) {
-        for (key, value) in file {
-            if value.is_null() {
+    /// Applies the settings of a `crawlee.json` (camelCase keys, as in JS), except the ones an
+    /// environment variable sets (`in_env`).
+    fn apply_file(
+        &mut self,
+        file: &Map<String, Value>,
+        in_env: impl Fn(&str) -> bool,
+    ) -> Result<(), ConfigurationError> {
+        for (key, env_var) in FILE_KEYS {
+            let Some(value) = file.get(key) else { continue };
+            if env_var.is_some_and(&in_env) {
                 continue;
             }
-            let applied = match key.as_str() {
-                "storageDir" => value.as_str().map(|v| self.storage_dir = PathBuf::from(v)),
-                "persistStorage" => bool_value(value).map(|v| self.persist_storage = v),
-                "purgeOnStart" => bool_value(value).map(|v| self.purge_on_start = v),
-                "persistStateIntervalMillis" => millis_value(value).map(|v| self.persist_state_interval = v),
-                "systemInfoIntervalMillis" => millis_value(value).map(|v| self.system_info_interval = v),
-                "availableMemoryRatio" => number_value(value).map(|v| self.available_memory_ratio = v),
-                // 0 means "not set", as in JS.
-                "memoryMbytes" => {
-                    number_value(value).and_then(whole).map(|v| self.memory_mbytes = (v > 0).then_some(v))
-                }
-                "maxUsedCpuRatio" => number_value(value).map(|v| self.max_used_cpu_ratio = v),
-                "containerized" => bool_value(value).map(|v| self.containerized = Some(v)),
-                "internalTimeoutMillis" => millis_value(value).map(|v| self.internal_timeout = Some(v)),
-                // Settings crawlee-rs does not read, such as the browser options of JS.
-                _ => Some(()),
+            let invalid = |expected| ConfigurationError {
+                name: format!("{key} in crawlee.json"),
+                value: value.to_string(),
+                expected,
             };
-            if applied.is_none() {
-                tracing::warn!("Ignoring the invalid value of {key} in crawlee.json: {value}");
+            let number = || number_value(value).ok_or_else(|| invalid("a number"));
+            let boolean = || bool_value(value).ok_or_else(|| invalid("a boolean"));
+            match key {
+                "storageDir" => {
+                    self.storage_dir = PathBuf::from(value.as_str().ok_or_else(|| invalid("a string"))?);
+                }
+                "persistStorage" => self.persist_storage = boolean()?,
+                "purgeOnStart" => self.purge_on_start = boolean()?,
+                "persistStateIntervalMillis" => self.persist_state_interval = Duration::from_millis(whole(number()?)),
+                "systemInfoIntervalMillis" => self.system_info_interval = Duration::from_millis(whole(number()?)),
+                "availableMemoryRatio" => self.available_memory_ratio = number()?,
+                // 0 means "not set", as in JS.
+                "memoryMbytes" => self.memory_mbytes = Some(whole(number()?)).filter(|&mb| mb > 0),
+                "maxUsedCpuRatio" => self.max_used_cpu_ratio = number()?,
+                "containerized" => self.containerized = Some(boolean()?),
+                "internalTimeoutMillis" => self.internal_timeout = Some(Duration::from_millis(whole(number()?))),
+                _ => unreachable!("every key of FILE_KEYS is handled"),
             }
         }
+        Ok(())
     }
 }
 
@@ -237,12 +292,22 @@ mod tests {
     }
 
     #[test]
-    fn an_invalid_crawlee_json_value_does_not_drop_the_others() {
-        let file = r#"{ "storageDir": "/from/file", "maxUsedCpuRatio": "high", "containerized": [] }"#;
-        let config = Configuration::from_sources(|_| None, Some(file.to_owned()));
-        assert_eq!(config.storage_dir, PathBuf::from("/from/file"));
-        assert_eq!(config.max_used_cpu_ratio, 0.95, "the invalid value is skipped");
-        assert_eq!(config.containerized, None);
+    fn an_invalid_value_is_an_error_as_in_js() {
+        // `new Configuration()` throws on a value its schema rejects, `null` included.
+        for file in [r#"{ "maxUsedCpuRatio": "high" }"#, r#"{ "containerized": [] }"#, r#"{ "storageDir": null }"#] {
+            let err = Configuration::try_from_sources(|_| None, Some(file.to_owned())).unwrap_err();
+            assert!(err.to_string().contains("crawlee.json"), "{err}");
+        }
+        let env = |name: &str| (name == "CRAWLEE_AVAILABLE_MEMORY_RATIO").then(|| "lots".to_owned());
+        let err = Configuration::try_from_sources(env, None).unwrap_err();
+        assert!(err.to_string().contains("CRAWLEE_AVAILABLE_MEMORY_RATIO"), "{err}");
+    }
+
+    #[test]
+    #[should_panic(expected = "CRAWLEE_MEMORY_MBYTES")]
+    fn from_sources_panics_on_an_invalid_value() {
+        let env = |name: &str| (name == "CRAWLEE_MEMORY_MBYTES").then(|| "much".to_owned());
+        Configuration::from_sources(env, None);
     }
 
     #[test]
@@ -250,13 +315,25 @@ mod tests {
         let env = |name: &str| match name {
             "CRAWLEE_PERSIST_STATE_INTERVAL_MILLIS" => Some("9e4".to_owned()),
             "CRAWLEE_MEMORY_MBYTES" => Some(" 2048 ".to_owned()),
-            "CRAWLEE_AVAILABLE_MEMORY_RATIO" => Some("lots".to_owned()),
             _ => None,
         };
         let config = Configuration::from_sources(env, None);
         assert_eq!(config.persist_state_interval, Duration::from_millis(90_000));
         assert_eq!(config.memory_mbytes, Some(2048));
-        assert_eq!(config.available_memory_ratio, 0.25, "an invalid value is skipped");
+    }
+
+    #[test]
+    fn crawlee_json_is_json5_as_in_js() {
+        let file = "{\n  // where to store\n  storageDir: '/from/file',\n  purgeOnStart: false,\n}";
+        let config = Configuration::from_sources(|_| None, Some(file.to_owned()));
+        assert_eq!(config.storage_dir, PathBuf::from("/from/file"));
+        assert!(!config.purge_on_start);
+    }
+
+    #[test]
+    fn a_crawlee_json_that_does_not_parse_is_ignored_as_in_js() {
+        let config = Configuration::from_sources(|_| None, Some("{ storageDir: ".to_owned()));
+        assert_eq!(config, Configuration::default());
     }
 
     #[test]

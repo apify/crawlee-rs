@@ -118,6 +118,13 @@ async fn serve(robots: Option<&'static str>) -> Site {
                 let how = if together { "together" } else { "alone" };
                 format!("<urlset><url><loc>{base}/page/{how}-{me}</loc></url></urlset>").into_response()
             }
+            // A gzipped sitemap of 200 pages, cut off halfway through the compressed data.
+            "truncated.xml.gz" => {
+                let pages: String = (0..200).map(|i| format!("<url><loc>{base}/page/t{i}</loc></url>")).collect();
+                let compressed = gzip(format!("<?xml version=\"1.0\"?><urlset>{pages}</urlset>").as_bytes());
+                let half = compressed[..compressed.len() / 2].to_vec();
+                ([(header::CONTENT_TYPE, "application/octet-stream")], half).into_response()
+            }
             // Malformed after its first page: the second `loc` is never closed.
             "broken.xml" => format!(
                 "<urlset><url><loc>{base}/page/b1</loc></url><url><loc>{base}/page/b2</url>\
@@ -263,6 +270,22 @@ async fn a_malformed_sitemap_keeps_the_pages_before_the_error() {
     let urls: Vec<&str> = sitemap.urls.iter().map(|url| url.trim_start_matches(&base)).collect();
     assert_eq!(urls, ["/page/b1", "/page/s3", "/page/excluded"]);
     assert_eq!(site.hits("/sitemaps/broken.xml"), 1, "a malformed sitemap is not retried");
+}
+
+/// As in JS, which streams the body through gunzip into the parser: a sitemap whose gzip data
+/// breaks off keeps the pages before the break, and is not fetched again.
+#[tokio::test]
+async fn a_truncated_gzip_sitemap_keeps_the_pages_before_the_break() {
+    let site = serve(None).await;
+    let base = site.base();
+    let client = crawlee_http_client::default_client();
+    let sitemap =
+        Sitemap::load(&[format!("{base}/sitemaps/truncated.xml.gz")], client.as_ref(), &SitemapOptions::default())
+            .await;
+    let urls: Vec<&str> = sitemap.urls.iter().map(|url| url.trim_start_matches(&base)).collect();
+    assert!(urls.len() > 10 && urls.len() < 200, "{} pages", urls.len());
+    assert_eq!(urls[0], "/page/t0");
+    assert_eq!(site.hits("/sitemaps/truncated.xml.gz"), 1, "not fetched again");
 }
 
 /// The pages a `SitemapRequestLoader` with `concurrency` loads from the sitemap `name`.

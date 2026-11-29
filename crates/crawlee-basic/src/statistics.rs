@@ -197,13 +197,17 @@ impl Statistics {
     }
     pub fn record_success(&self, duration: Duration, retry_count: u32) {
         self.succeeded.fetch_add(1, Ordering::Relaxed);
-        self.record_duration(duration, &self.succeeded_millis);
+        let ms = millis(duration);
+        self.succeeded_millis.fetch_add(ms, Ordering::Relaxed);
+        // Only successes count toward the shortest and longest durations, as in JS.
+        self.min_millis.fetch_min(ms, Ordering::Relaxed);
+        self.max_millis.fetch_max(ms, Ordering::Relaxed);
         self.record_retries(retry_count);
     }
 
     pub fn record_failure(&self, duration: Duration, retry_count: u32) {
         self.failed.fetch_add(1, Ordering::Relaxed);
-        self.record_duration(duration, &self.failed_millis);
+        self.failed_millis.fetch_add(millis(duration), Ordering::Relaxed);
         self.record_retries(retry_count);
     }
 
@@ -223,13 +227,6 @@ impl Statistics {
 
     pub fn record_status_code(&self, status: u16) {
         *self.detail.lock().status_codes.entry(status).or_default() += 1;
-    }
-
-    fn record_duration(&self, duration: Duration, total: &AtomicU64) {
-        let ms = millis(duration);
-        total.fetch_add(ms, Ordering::Relaxed);
-        self.min_millis.fetch_min(ms, Ordering::Relaxed);
-        self.max_millis.fetch_max(ms, Ordering::Relaxed);
     }
 
     /// Registers a retry as it happens (`registerRetry`): the request moves from the bucket of its
@@ -340,7 +337,11 @@ impl Statistics {
             requests_retries: stats.requests_retries,
             requests_failed_per_minute: Some(stats.requests_failed_per_minute),
             requests_succeeded_per_minute: Some(stats.requests_succeeded_per_minute),
-            request_min_duration_millis: (stats.requests_total > 0).then_some(stats.request_min_duration_millis),
+            // `null` until a request succeeded, as JS saves its `Infinity`.
+            request_min_duration_millis: match self.min_millis.load(Ordering::Relaxed) {
+                u64::MAX => None,
+                min => Some(min),
+            },
             request_max_duration_millis: stats.request_max_duration_millis,
             request_total_failed_duration_millis: self.failed_millis.load(Ordering::Relaxed),
             request_total_succeeded_duration_millis: self.succeeded_millis.load(Ordering::Relaxed),
@@ -468,7 +469,7 @@ mod tests {
         stats.start();
         stats.record_success(Duration::from_millis(100), 0);
         stats.record_success(Duration::from_millis(300), 2);
-        stats.record_failure(Duration::from_millis(50), 3);
+        stats.record_failure(Duration::from_millis(500), 3);
         stats.record_error("timed out after 1234 ms");
         stats.record_error("timed out after 99 ms");
         stats.record_status_code(404);
@@ -478,7 +479,9 @@ mod tests {
         assert_eq!(snapshot.requests_succeeded, 2);
         assert_eq!(snapshot.requests_total, 3);
         assert_eq!(snapshot.request_avg_succeeded_duration_millis, 200);
-        assert_eq!(snapshot.request_min_duration_millis, 50);
+        // As in JS, only successes count toward the shortest and longest durations.
+        assert_eq!(snapshot.request_min_duration_millis, 100);
+        assert_eq!(snapshot.request_max_duration_millis, 300);
         assert_eq!(snapshot.retry_histogram, vec![1, 0, 1, 1]);
         assert_eq!(snapshot.errors.get("timed out after _ ms"), Some(&2));
         assert_eq!(snapshot.status_codes.get(&404), Some(&1));
@@ -549,8 +552,15 @@ mod tests {
         let snapshot = restored.snapshot();
         // The retried request was not registered as it retried, so its 2 retries are added at the end.
         assert_eq!((snapshot.requests_succeeded, snapshot.requests_failed, snapshot.requests_retries), (1, 1, 2));
-        assert_eq!(snapshot.request_min_duration_millis, 50);
+        assert_eq!(snapshot.request_min_duration_millis, 100, "from the success only");
         assert_eq!(snapshot.retry_errors.get("boom _"), Some(&1));
+
+        // Failures alone set no shortest duration: JS saves its `Infinity` as `null`.
+        let failed_only = Statistics::new();
+        failed_only.record_failure(Duration::from_millis(50), 0);
+        let record = failed_only.to_record();
+        assert!(record["requestMinDurationMillis"].is_null());
+        assert_eq!(record["requestMaxDurationMillis"], 0);
         assert_eq!(snapshot.status_codes.get(&200), Some(&1));
 
         // A record missing a field is not ours: discarded whole, starting from scratch rather than

@@ -11,14 +11,14 @@ pub mod storage;
 pub mod system_info;
 pub mod transaction;
 
-pub use crate::configuration::Configuration;
+pub use crate::configuration::{Configuration, ConfigurationError};
 pub use crate::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError, StateValidationError,
     StorageError, StorageResult,
 };
 pub use crate::events::{Event, EventKind, EventManager, ExitOptions, StatusLevel, StatusMessage};
 pub use crate::recoverable_state::{PersistedState, RecoverableState, SerdeState};
-pub use crate::request::{Request, RequestBuilder};
+pub use crate::request::{Request, RequestBuilder, RequestState};
 pub use crate::services::Services;
 pub use crate::storage::backend::{StorageBackend, StorageIdentifier};
 pub use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetStats};

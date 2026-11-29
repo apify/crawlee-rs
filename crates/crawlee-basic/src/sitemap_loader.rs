@@ -136,8 +136,8 @@ struct LoaderState {
     /// Pages each sitemap being loaded already buffered, so a resumed load does not buffer them
     /// twice.
     in_progress_entries: HashMap<String, HashSet<String>>,
-    /// Sitemaps loaded (normalized), so that a nested sitemap listed again, as in a cycle, is not
-    /// loaded again.
+    /// Sitemaps loaded, as written, so that a nested sitemap listed again, as in a cycle, is not
+    /// loaded again (`processedSitemapUrls`).
     processed_sitemaps: HashSet<String>,
     abort_loading: bool,
     closed: bool,
@@ -150,11 +150,11 @@ impl LoaderState {
     }
 
     /// Whether a nested sitemap is loaded, being loaded or waiting to be.
+    /// URLs are compared as written, as in JS.
     fn knows_sitemap(&self, url: &str) -> bool {
-        let normalized = normalize_url(url);
-        self.processed_sitemaps.contains(&normalized)
+        self.processed_sitemaps.contains(url)
             || self.pending_sitemaps.contains(url)
-            || self.in_progress_sitemaps.iter().any(|sitemap| normalize_url(sitemap) == normalized)
+            || self.in_progress_sitemaps.contains(url)
     }
 
     /// Whether a sitemap being loaded has buffered the page already.
@@ -323,13 +323,8 @@ impl Shared {
         state.in_progress_sitemaps.shift_remove(&sitemap);
         state.pending_sitemaps.shift_remove(&sitemap);
         state.in_progress_entries.remove(&sitemap);
-        state.processed_sitemaps.insert(normalize_url(&sitemap));
+        state.processed_sitemaps.insert(sitemap);
     }
-}
-
-/// The URL as a loaded sitemap is remembered by, as `Sitemap::load_entries` does.
-fn normalize_url(url: &str) -> String {
-    url::Url::parse(url).map_or_else(|_| url.to_owned(), |url| url.to_string())
 }
 
 /// Crawls the pages of sitemaps; see the [module documentation](self).
@@ -474,6 +469,19 @@ impl RequestLoader for SitemapRequestLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loaded_sitemaps_are_compared_as_written_as_in_js() {
+        // JS keeps `processedSitemapUrls` as written and compares nested sitemaps with them as
+        // written, so another spelling of a loaded sitemap is loaded again.
+        let mut state = LoaderState::default();
+        state.processed_sitemaps.insert("https://a.test/a.xml".to_owned());
+        assert!(state.knows_sitemap("https://a.test/a.xml"));
+        assert!(!state.knows_sitemap("https://a.test:443/a.xml"));
+        state.in_progress_sitemaps.insert("https://a.test/b.xml".to_owned());
+        assert!(state.knows_sitemap("https://a.test/b.xml"));
+        assert!(!state.knows_sitemap("HTTPS://a.test/b.xml"));
+    }
 
     fn shared() -> Shared {
         let shared = Shared {

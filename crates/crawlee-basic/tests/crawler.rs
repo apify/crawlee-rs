@@ -1096,6 +1096,42 @@ async fn robots_txt_is_checked_after_the_filters() {
     assert!(skipped.contains(&("https://a.dev/private/kept".to_owned(), RobotsTxt)), "{skipped:?}");
 }
 
+#[tokio::test]
+async fn a_transform_that_changes_the_url_changes_the_unique_key() {
+    // In JS the transform edits request options and the request (and its unique key) is built
+    // after it, so the unique key follows the URL the transform set.
+    let keys = Arc::new(Mutex::new(Vec::new()));
+    let out = keys.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let out = out.clone();
+            async move {
+                if ctx.request().crawl_depth() > 0 {
+                    return Ok(());
+                }
+                let options = crawlee_basic::CrawlerAddRequestsOptions::new().transform(|mut request| {
+                    if request.url.ends_with("/old") {
+                        request.url = "https://a.dev/new".to_owned();
+                    } else {
+                        // `keepUrlFragment: true` in a JS transform.
+                        request.recompute_unique_key(true, false);
+                    }
+                    Some(request)
+                });
+                let result =
+                    ctx.add_requests_with_options(["https://a.dev/old", "https://a.dev/page#part"], options).await?;
+                out.lock().extend(result.added_requests.into_iter().map(|added| added.unique_key));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part"]);
+}
+
 /// A request queue that answers fetches after a delay, like a remote one.
 struct SlowFetches(crawlee_core::RequestQueue);
 
