@@ -142,10 +142,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **`Request.state` is not tracked.** Crawlee for JS sets `request.state` (`RequestState`) as a
-  request goes through navigation, its handler and its error handling. crawlee-rs never sets it:
-  the field only keeps a state another implementation wrote, so it survives a round trip through
-  the queue.
 - **Regular expressions.** Patterns use the `regex` crate syntax, which has no look-around and no
   backreferences; a JS pattern with them fails to compile here. A JS-compatible engine (such as
   `fancy-regex`) would accept them.
