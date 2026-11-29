@@ -41,6 +41,8 @@ flate2.workspace = true
 ego-tree.workspace = true
 encoding_rs.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
 fancy-regex.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 

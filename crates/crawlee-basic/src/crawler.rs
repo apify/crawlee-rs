@@ -1,14 +1,16 @@
 //! [`BasicCrawler`]: the task loop, retries and session handling every crawler builds on.
 
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
 use tokio::sync::{Notify, OnceCell};
 use tokio::task::JoinSet;
 use tracing::Instrument as _;
+
+use crate::telemetry::{self, RequestSpan};
 
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
@@ -1158,6 +1160,21 @@ where
         I: IntoIterator<Item = R>,
         R: Into<Request>,
     {
+        let span = telemetry::run_span(&crawler_name::<P::Out>());
+        let result = self.run_in_span(requests, options.into()).instrument(span.clone()).await;
+        telemetry::record_result(&span, &result);
+        result
+    }
+
+    async fn run_in_span<I, R>(
+        &self,
+        requests: I,
+        options: CrawlerAddRequestsOptions,
+    ) -> anyhow::Result<FinalStatistics>
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<Request>,
+    {
         let inner = &self.inner;
         let run = {
             let mut live = inner.run.lock();
@@ -1407,11 +1424,14 @@ where
                     let shared = shared.clone();
                     let slot = ConcurrencySlot(concurrency.clone());
                     let in_flight = InFlight::new(shared.clone());
-                    tasks.spawn(async move {
-                        let _slot = slot;
-                        let _in_flight = in_flight;
-                        crawler.run_task(shared).await
-                    });
+                    tasks.spawn(
+                        async move {
+                            let _slot = slot;
+                            let _in_flight = in_flight;
+                            crawler.run_task(shared).await
+                        }
+                        .in_current_span(),
+                    );
                     // Try the next one right away, to build up concurrency.
                     continue;
                 }
@@ -1543,8 +1563,7 @@ where
         let Some(mut request) = fetched else { return Ok(()) };
         // An old one must not be carried over to a retry.
         request.loaded_url = None;
-        let span = tracing::info_span!("request", url = %request.url);
-        self.process_request(shared, request).instrument(span).await
+        self.process_request(shared, request).await
     }
 
     /// The timeout of the crawler's own operations: storage calls, error handling, and the
@@ -1645,7 +1664,10 @@ where
         let phases = self.inner.pipeline.navigation_timeout() + self.handler_timeout(request.label());
         let request_timeout = internal_timeout.max(phases);
         let request_id = request.id.clone().unwrap_or_default();
-        let attempt = self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()));
+        // `crawlee.crawler.handleRequest`, from the end of the navigation to marking the request
+        // handled, as `handleRequest` is the consumer of the context pipeline in JS.
+        let mut handle_span = OnceLock::new();
+        let attempt = self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()), &handle_span);
         let mut result = match scope.timeouts.window(request_timeout).run(attempt).await {
             Some(result) => result,
             None => Err(anyhow::anyhow!(
@@ -1656,8 +1678,9 @@ where
         // Committed before the request is marked as handled, so that a failed commit fails it.
         // The request timeout does not cut the commit of a handler that succeeded short: it has
         // the commit timeout of its own, as in JS.
+        let in_handle_span = handle_span.get().cloned().unwrap_or_else(tracing::Span::none);
         if result.is_ok() {
-            result = scope.transaction.commit().await;
+            result = scope.transaction.commit().instrument(in_handle_span.clone()).await;
         } else {
             self.end_failed_transaction(&scope).await;
         }
@@ -1675,10 +1698,12 @@ where
                 ),
                 || {
                     let (manager, mut request) = (manager.clone(), request.clone());
+                    let span = in_handle_span.clone();
                     async move {
                         manager.mark_request_as_handled(&mut request).await?;
                         Ok(request)
                     }
+                    .instrument(span)
                 },
             )
             .await;
@@ -1691,6 +1716,11 @@ where
             }
         }
 
+        // The span of `handleRequest` ends with it, before the failure is handled.
+        if let Some(span) = handle_span.take() {
+            telemetry::record_result(&span, &result);
+        }
+        drop(in_handle_span);
         let outcome = match result {
             Ok(()) => {
                 session.mark_good();
@@ -1720,21 +1750,32 @@ where
         self.inner.handler.timeout_for(label).unwrap_or(self.inner.options.request_handler_timeout)
     }
 
-    /// Runs the context pipeline, then the request handler with its timeout.
-    async fn run_pipeline_and_handler(&self, ctx: BasicContext) -> anyhow::Result<()> {
+    /// Runs the context pipeline, then the request handler with its timeout. Opens the span of
+    /// `handleRequest` in `handle_span` once the pipeline succeeded.
+    async fn run_pipeline_and_handler(
+        &self,
+        ctx: BasicContext,
+        handle_span: &OnceLock<tracing::Span>,
+    ) -> anyhow::Result<()> {
         let mut ctx = match AssertUnwindSafe(self.inner.pipeline.run(ctx)).catch_unwind().await {
             Ok(result) => result?,
             Err(panic) => return Err(panic_error(panic)),
         };
         ctx.basic_mut().request_mut().set_state(RequestState::RequestHandler);
 
+        let handle =
+            handle_span.get_or_init(|| telemetry::request_span(RequestSpan::HandleRequest, ctx.basic().request()));
+        let span = handle.in_scope(|| telemetry::request_span(RequestSpan::RunRequestHandler, ctx.basic().request()));
         let timeout = self.handler_timeout(ctx.basic().request().label());
         let window = ctx.basic().timeout_window(timeout);
-        match window.run(AssertUnwindSafe(self.inner.handler.handle(ctx)).catch_unwind()).await {
+        let handled = AssertUnwindSafe(self.inner.handler.handle(ctx)).catch_unwind().instrument(span.clone());
+        let result = match window.run(handled).await {
             Some(Ok(result)) => result,
             Some(Err(panic)) => Err(panic_error(panic)),
             None => Err(RequestHandlerTimeout { secs: timeout.as_secs_f64() }.into()),
-        }
+        };
+        telemetry::record_result(&span, &result);
+        result
     }
 
     /// A request failed anywhere: in the pipeline, the handler, or while being marked as handled
@@ -1913,8 +1954,16 @@ where
                 capture_error_snapshot(shared, attempt, &error, &message, true).await;
             }
             if let Some(handler) = &self.inner.error_handler
-                && let Err(handler_error) =
-                    self.call_error_handler(handler, shared, attempt, request, error.clone()).await
+                && let Err(handler_error) = self
+                    .call_error_handler(
+                        handler,
+                        RequestSpan::RequestFunctionErrorHandler,
+                        shared,
+                        attempt,
+                        request,
+                        error.clone(),
+                    )
+                    .await
             {
                 let Some((reason, skip_message)) = skip_of(&handler_error) else {
                     return Err(handler_error);
@@ -1959,7 +2008,9 @@ where
         tracing::error!("Request failed and reached maximum retries. {message}");
 
         if let Some(handler) = &self.inner.failed_request_handler
-            && let Err(handler_error) = self.call_error_handler(handler, shared, attempt, request, error).await
+            && let Err(handler_error) = self
+                .call_error_handler(handler, RequestSpan::HandleFailedRequestHandler, shared, attempt, request, error)
+                .await
         {
             if skip_of(&handler_error).is_none() {
                 return Err(handler_error);
@@ -1987,6 +2038,22 @@ where
     /// failed attempt; its storage writes are committed if it succeeds. Changes it makes to the
     /// request are kept, whatever the outcome.
     async fn call_error_handler(
+        &self,
+        handler: &Arc<dyn ErrorHandler>,
+        kind: RequestSpan,
+        shared: &Arc<CrawlerShared>,
+        attempt: Option<&RequestScope>,
+        request: &mut Request,
+        error: Arc<anyhow::Error>,
+    ) -> anyhow::Result<()> {
+        let span = telemetry::request_span(kind, request);
+        let result =
+            self.call_error_handler_in_span(handler, shared, attempt, request, error).instrument(span.clone()).await;
+        telemetry::record_result(&span, &result);
+        result
+    }
+
+    async fn call_error_handler_in_span(
         &self,
         handler: &Arc<dyn ErrorHandler>,
         shared: &Arc<CrawlerShared>,

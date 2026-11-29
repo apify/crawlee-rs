@@ -14,8 +14,10 @@ use bytes::Bytes;
 use encoding_rs::{Encoding, UTF_8};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde::de::DeserializeOwned;
+use tracing::Instrument as _;
 use url::Url;
 
+use crawlee_basic::telemetry::{self, RequestSpan};
 use crawlee_basic::timeout::TimeoutWindow;
 use crawlee_basic::{
     BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware, NavigationSkippedError,
@@ -820,11 +822,14 @@ impl Middleware<BasicContext> for HttpPipeline {
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
         };
 
-        let response = ctx
-            .http_client()
-            .send_request_streaming(http_request, &send_options)
-            .await
-            .map_err(|err| self.map_client_error(err))?;
+        // `crawlee.http.makeHttpRequest`, the outbound request.
+        let span = telemetry::request_span(RequestSpan::MakeHttpRequest, ctx.request());
+        let sent = ctx.http_client().send_request_streaming(http_request, &send_options).instrument(span.clone()).await;
+        if let Err(error) = &sent {
+            telemetry::record_error(&span, error);
+        }
+        drop(span);
+        let response = sent.map_err(|err| self.map_client_error(err))?;
         ctx.request_mut().set_state(RequestState::AfterNav);
         let request_url = ctx.request().url.clone();
 

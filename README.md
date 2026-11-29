@@ -177,6 +177,27 @@ JS, it does not write a record equal to the one it last saved or restored, and
     (one by default). Put it in front of a request queue with `RequestManagerTandem`.
   - Its progress is saved, so a resumed crawl continues where it stopped.
 
+## Tracing and OpenTelemetry
+
+crawlee-rs logs and traces through `tracing`. A crawl has the spans of `@crawlee/otel`, with the
+same names and attributes: `crawlee.crawler.run`, `crawlee.crawler.handleRequest`,
+`crawlee.crawler.runRequestHandler`, `crawlee.crawler.requestFunctionErrorHandler`,
+`crawlee.crawler.handleFailedRequestHandler` and `crawlee.http.makeHttpRequest` (see
+`crawlee::basic::telemetry`). To send them to an OpenTelemetry collector, add the
+`tracing-opentelemetry` layer to your subscriber, and `opentelemetry-appender-tracing` for the
+logs:
+
+```rust
+use tracing_subscriber::layer::SubscriberExt as _;
+use tracing_subscriber::util::SubscriberInitExt as _;
+
+let tracer = provider.tracer("my-crawler"); // an `opentelemetry_sdk` tracer provider
+tracing_subscriber::registry()
+    .with(tracing_subscriber::fmt::layer())
+    .with(tracing_opentelemetry::layer().with_tracer(tracer))
+    .init();
+```
+
 ## Design notes
 
 The goal was to keep Crawlee v4's architecture and change it only where Rust needs a different design.
@@ -261,9 +282,8 @@ These are planned in this order, following `docs/plan.md`:
    compared function by function (golden files) and by benchmark.
 2. **Later:** browser and adaptive crawlers.
 
-Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
-
-- **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
+Every part of Crawlee for JS v4 in the HTTP scope is ported; the deliberate differences are in
+[conformance/allowed-differences.md](conformance/allowed-differences.md).
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs
 crawlers as Actors on the Apify platform.
