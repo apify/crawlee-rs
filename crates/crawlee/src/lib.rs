@@ -44,7 +44,9 @@ pub use crawlee_core::{
     Configuration, Dataset, EnqueueStrategy, KeyValueStore, LogLevel, Request, RequestManager, RequestQueue, Services,
     StorageIdentifier,
 };
-pub use crawlee_http::{Document, HtmlContext, HtmlCrawler, HttpContext, HttpCrawler, HttpCrawlerOptions};
+pub use crawlee_http::{
+    Document, FileDownload, FileDownloadContext, HtmlContext, HtmlCrawler, HttpContext, HttpCrawler, HttpCrawlerOptions,
+};
 
 /// The URL type used throughout the API (re-exported from the `url` crate).
 pub use url::Url;
