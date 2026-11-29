@@ -374,6 +374,9 @@ impl EnqueueLinksResult {
 pub enum EnqueueError {
     #[error(transparent)]
     Pattern(#[from] PatternError),
+    /// A request whose `user_data` its route rejects; nothing was added.
+    #[error("{0}")]
+    Validation(#[source] crawlee_core::errors::RequestValidationError),
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
 }
@@ -482,6 +485,10 @@ impl CrawlerShared {
                 },
                 None => request,
             };
+            // After the transform, as in JS: what is checked is what is added.
+            if let Some(validate) = &self.user_data_validator {
+                validate(&request).map_err(EnqueueError::Validation)?;
+            }
             accepted.push(request);
         }
 

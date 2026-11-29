@@ -45,6 +45,8 @@ pub struct CrawlerShared {
     pub max_requests_per_crawl: Option<u64>,
     /// `onSkippedRequest`.
     pub(crate) on_skipped_request: Option<SkippedRequestCallback>,
+    /// Checks the `user_data` of the requests being added (typed routes).
+    pub(crate) user_data_validator: Option<crate::handler::UserDataValidator>,
     /// Timeout for `send_request` from handlers.
     pub send_request_timeout: Duration,
     /// Woken when requests are added, so an idle crawler picks them up immediately.

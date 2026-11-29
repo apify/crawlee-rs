@@ -677,6 +677,7 @@ where
                     max_crawl_depth: inner.options.max_crawl_depth,
                     max_requests_per_crawl: inner.options.max_requests_per_crawl,
                     on_skipped_request: inner.on_skipped_request.clone(),
+                    user_data_validator: inner.handler.user_data_validator(),
                     send_request_timeout: inner.options.send_request_timeout,
                     requests_added: Notify::new(),
                     state_key: if inner.has_explicit_id {

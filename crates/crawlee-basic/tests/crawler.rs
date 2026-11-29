@@ -683,6 +683,49 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
 }
 
 #[tokio::test]
+async fn typed_routes_check_user_data_when_requests_are_added() {
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        #[allow(dead_code)]
+        sku: u32,
+    }
+
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counter = handled.clone();
+    let mut router = Router::<BasicContext>::new();
+    router.add_typed_handler("DETAIL", move |ctx: BasicContext, _detail: Detail| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // A bad request from a handler fails it, without a retry.
+            if ctx.request().url.ends_with("/1") {
+                let bad = Request::builder("https://a.dev/bad").label("DETAIL").build()?;
+                ctx.add_requests([bad]).await?;
+            }
+            Ok(())
+        }
+    });
+    router.add_default_handler(|_ctx: BasicContext| async move { Ok(()) });
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
+
+    let good = || Request::builder("https://a.dev/1").label("DETAIL").user_data(&json!({ "sku": 1 })).unwrap().build();
+    let err = crawler
+        .add_requests([good().unwrap(), Request::builder("https://a.dev/2").label("DETAIL").build().unwrap()])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().starts_with("Request userData for label 'DETAIL' failed schema validation:\nmissing field `sku`"),
+        "{err}"
+    );
+    // Labels without a typed route are not checked.
+    crawler.add_requests([Request::builder("https://a.dev/other").label("OTHER").build().unwrap()]).await.unwrap();
+
+    let stats = crawler.run([good().unwrap()]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
 async fn marker_errors_steer_retries() {
     let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let log = attempts.clone();
