@@ -8,7 +8,9 @@ Crawlee for JS, unless one of these holds:
    [Behavior differences](#behavior-differences-not-yet-covered-by-golden-cases).
 2. **It is an extra.** An option or API that JS does not have, with JS's behavior as the default.
    These are marked "(extra)".
-3. **It is an optimization** that does the same work for less CPU, memory, API calls or traffic.
+3. **It is an optimization.** A deliberate choice that makes crawls cheaper or faster, even where
+   it changes what a run does, such as the defaults of the CPU signal or not writing unchanged
+   state. These are under [Optimizations](#optimizations), each with its reason.
 4. **The JS behavior is probably a bug.** These are under [Probable JS bugs](#probable-js-bugs),
    with what is wrong in JS, so that they can be reported and fixed there.
 
