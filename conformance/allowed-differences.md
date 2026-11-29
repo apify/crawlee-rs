@@ -145,10 +145,6 @@ These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS 
 - **JSON5 key-value records.** JS parses JSON key-value records with JSON5, which allows comments,
   trailing commas and single quotes. crawlee-rs parses them as strict JSON, so `get_value` fails on
   such a record.
-- **Sitemaps that fail to decompress.** A sitemap is parsed whole once fetched. When its gzip
-  data is corrupt, it is discarded and fetched again, like a failed fetch. JS streams it and keeps
-  the entries before the error. A malformed XML sitemap keeps the entries before the error and is
-  not fetched again, as in JS.
 - **Loaded sitemaps are compared normalized.** `SitemapRequestLoader` loads each sitemap once, as
   JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
   `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
