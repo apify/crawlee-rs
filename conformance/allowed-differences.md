@@ -1,6 +1,21 @@
 # Allowed differences from Crawlee for JS
 
-This file lists every deliberate difference between crawlee-rs and Crawlee for JS.
+This file lists every difference between crawlee-rs and Crawlee for JS. crawlee-rs behaves like
+Crawlee for JS, unless one of these holds:
+
+1. **Rust forces it.** The language, or a library crawlee-rs has to use, cannot do what JS does.
+   These are under [API and design differences](#api-and-design-differences) and
+   [Behavior differences](#behavior-differences-not-yet-covered-by-golden-cases).
+2. **It is an extra.** An option or API that JS does not have, with JS's behavior as the default.
+   These are marked "(extra)".
+3. **It is an optimization.** A deliberate choice that makes crawls cheaper or faster, even where
+   it changes what a run does, such as the defaults of the CPU signal or not writing unchanged
+   state. These are under [Optimizations](#optimizations), each with its reason.
+4. **The JS behavior is probably a bug.** These are under [Probable JS bugs](#probable-js-bugs),
+   with what is wrong in JS, so that they can be reported and fixed there.
+
+Any other difference is a parity bug. It is listed under [Differences to fix](#differences-to-fix)
+until it is fixed.
 
 - **Golden-file cases.** A golden case that behaves differently must be listed in
   `ALLOWED_DIFFERENCES` in `crates/crawlee/tests/golden.rs`, under the id of the case, and
@@ -23,7 +38,7 @@ Differences that use less CPU or memory for the same work.
 
 | Area | Crawlee for JS | crawlee-rs | Why |
 |---|---|---|---|
-| Request queue caches | An LRU of up to 2M request records (id, unique key, handled state, forefront), filled by single adds, the first batch of `addRequestsBatched`, marking and reclaiming; plus a 1M-slot direct-mapped cache of full keys and ids, filled by every add, without the handled state. A batch add served from the latter reports `wasAlreadyHandled: false`; a single add that misses the LRU asks the backend | One hash table of 64-bit key fingerprints with a handled bit, 8 bytes a key, filled by every add, marking and reclaiming; every cached add reports the cached handled state. It starts at 8 KiB on the first add and doubles at 3/4 full, keeping every key up to about 3.1M (32 MiB); past that, a new key replaces the one in its slot. A fingerprint match could report an unseen request as present (about n × 2^-63 a lookup with n keys cached, so about 2^-41 at 3M keys), where JS's full keys never do | Memory: 2 MiB for 100k keys and 32 MiB for 3M, instead of a record, a key string and an id string a request |
+| Request queue caches | An LRU of up to 2M request records (id, unique key, handled state, forefront), filled by single adds, the first batch of `addRequestsBatched`, marking and reclaiming; plus a 1M-slot direct-mapped cache of full keys and ids, filled by every add, without the handled state. A single add that misses the LRU asks the backend | One hash table of 64-bit key fingerprints with a handled bit, 8 bytes a key, filled by every add, marking and reclaiming. It starts at 8 KiB on the first add and doubles at 3/4 full, keeping every key up to about 3.1M (32 MiB); past that, a new key replaces the one in its slot. A fingerprint match could report an unseen request as present (about n × 2^-63 a lookup with n keys cached, so about 2^-41 at 3M keys), where JS's full keys never do | Memory: 2 MiB for 100k keys and 32 MiB for 3M, instead of a record, a key string and an id string a request |
 
 ### Fewer API calls
 
@@ -52,6 +67,21 @@ Differences that make runs faster or waits shorter without doing less work.
 | Scaling-only load signals (extra) | Every load signal both holds back request starts (5 s window) and drives scaling (30 s window) | Same by default; a `LoadSignal` whose `gates_task_start()` returns `false` only drives scaling. The current status still lists it, with `LoadSignalInfo::gates_task_start` set to `false`, and the state log marks it `(scaling only)` | Some signals, such as throughput per added concurrency, are only meaningful over the longer window; gating request starts on them makes the crawl stop and go |
 | Final saves of a run | The statistics, then the session pool, then the other `persistState` listeners, one after the other; then the final status message (`Finished! Total ...`) | All at once, with the final status message (from the same final statistics) | They write different records; one after the other, a run's end waited for each write's round trip in turn |
 
+## Probable JS bugs
+
+Here crawlee-rs differs on purpose because the JS behavior looks wrong. Each one should be reported
+to Crawlee for JS; once it is fixed there, the two behave the same and the entry goes.
+
+| Area | Crawlee for JS | Why it is probably a bug | crawlee-rs |
+|---|---|---|---|
+| `maxRequestsPerCrawl` | Can overshoot by the requests in flight (5042 of 5000 in the benchmark) | The option is a maximum. JS checks the count of handled requests before a request starts, without the ones still running | Never exceeded: running tasks are counted before another one starts. What is enqueued is capped as in JS |
+| State saves on a migration or abort | The state is saved as the migration or abort starts (the Apify SDK's `persistState`), while the crawler waits for its running requests; only the statistics are saved again after them | A request that finished during the wait stays in progress in a saved request list, so a resurrected or migrated run crawls it again, with its item already stored. The other states are out of step with what was stored | The crawler waits for its running requests (at most 20 s), then emits `PersistState`, so every state (statistics, sessions, a request list, `use_state`, ...) is saved after them, all at once; the Apify SDK's exit and reboot wait for these saves |
+| `previousState` of `statusMessageCallback` | `getOperationMode` copies the current state into `previousState` just before the callback gets it | `previousState` always equals `state`, so a callback cannot compare two status messages | `previous_state` is the state of the previous status message |
+| Proxy credentials with a bad escape | `newProxyInfo` decodes the username and password with `decodeURIComponent`, which throws on a `%` not followed by two hex digits, or on escapes that are not UTF-8 | `new URL` accepted the proxy URL, but every request through it fails with a `URIError` | Decodes as `decodeURIComponent` does where that succeeds. Otherwise nothing fails: text whose escapes do not decode to UTF-8 (such as `%FF`) is kept as it is, and a `%` not followed by two hex digits stays a `%` |
+| The `latin1` and `iso-8859-1` labels | iconv-lite decodes them as ISO-8859-1, so the bytes 0x80–0x9F become control characters | The WHATWG Encoding Standard, which browsers follow, maps these labels to windows-1252. A page labeled `latin1` with a `€` or `“` shows them in a browser, and a crawler should read what the browser shows | Labels are resolved with the WHATWG Encoding Standard (`encoding_rs`), as browsers do |
+| Handled state of a cached batch add | A batch add served from the 1M-slot cache of keys and ids reports `wasAlreadyHandled: false`, also for a handled request | The cache does not keep the handled state, so it reports a guess as a fact | Every cached add reports the handled state it cached |
+| `requestsFromUrl` given to `crawler.addRequests()` | Accepted, then dropped without a message: the source has no `url` | The requests of the list are silently not crawled | The crawler's `add_requests` takes requests only, so such a source cannot be passed; see `requestsFromUrl` above |
+
 ## API and design differences
 
 | Area | Crawlee for JS | crawlee-rs | Why |
@@ -63,16 +93,14 @@ Differences that make runs faster or waits shorter without doing less work.
 | Error grouping in statistics | By error code, name, stack path and message placeholders | By first message line with digits masked | Same reason |
 | Event loop load signal | Lateness of a Node timer | Lateness of a tokio timer task | There is no single event loop; a starved tokio runtime is the equivalent |
 | Statistics key (extra) | `CRAWLEE_CRAWLER_STATISTICS_{id}` (`SDK_CRAWLER_STATISTICS_{id}` in Crawlee for JS 3) | The same by default; `Statistics::with_persist_state_key` saves them under another key and resumes from it; a record saved by Crawlee for JS 3 (`requestsFinished`, a numeric `statsId`) is restored too, where Crawlee for JS 4 discards it | A scraper ported from Crawlee for JS 3 can keep its key, and its statistics, with a single write |
-| State saves on a migration or abort | The state is saved as the migration or abort starts (the Apify SDK's `persistState`), while the crawler waits for its running requests; only the statistics are saved again after them | The crawler waits for its running requests (at most 20 s), then emits `PersistState`, so every state (statistics, sessions, a request list, `use_state`, ...) is saved after them, all at once; the Apify SDK's exit and reboot wait for these saves | A request that finished during the wait stayed in progress in a saved request list, and a resurrected or migrated run crawled it again, with its item already stored. Saving all state the same way also keeps the other states in step with what was stored |
 | State save interval (extra) | State is saved on `persistState` events only (every 60 s by default) | The same by default; `RecoverableState::persist_every` and `RequestListOptions::persist_state_interval` also save every interval, when the state changed | A request list saved every few seconds crawls fewer requests again after a crash, and costs nothing while nothing changes |
-| `maxRequestsPerCrawl` | Can overshoot by in-flight requests (5042 of 5000 in the benchmark) | Never exceeded; what is enqueued is capped as in JS | Running tasks are counted before another one starts |
 | SIGINT | `process.once('SIGINT')` during a run; outside one, Node's default | The first Ctrl+C during a run pauses and ends it; a second one, or one when no crawler runs, exits the process with status 130 | tokio's handler replaces the default one for the rest of the process, so the default is emulated |
-| `statusMessageCallback` | Gets the crawler and the statistics state; `previousState` is the state just read | Gets the message and statistics snapshots; `previous_state` is the one of the previous status message | No typed crawler handle in a callback shared by every pipeline; the JS value is always the current state |
+| `statusMessageCallback` | Gets the crawler and the statistics state | Gets the message and statistics snapshots (for `previous_state`, see Probable JS bugs) | No typed crawler handle in a callback shared by every pipeline |
 | Transaction capture | Ambient (`AsyncLocalStorage`) | Only writes made through the context | No ambient context in Rust; explicit is clearer |
 | Request queue order numbers | `±Date.now()` | A process-wide counter | Same order, deterministic |
-| `KeyValueStore.getValue` | One method returning an object, a string or a `Buffer` by content type; JSON parsed with JSON5 | `get_record_value` returns that as a `RecordValue` enum; `get_value::<T>` deserializes `T` by the content type (JSON parsed, text as a string, other records from their bytes; a record without a content type as JSON if it parses); JSON parsed strictly | Rust has no union return type; serde_json is strict JSON |
+| `KeyValueStore.getValue` | One method returning an object, a string or a `Buffer` by content type | `get_record_value` returns that as a `RecordValue` enum; `get_value::<T>` deserializes `T` by the content type (JSON parsed, text as a string, other records from their bytes; a record without a content type as JSON if it parses). For JSON5, see Differences to fix | Rust has no union return type |
 | `Dataset.exportTo` | Opens the target store from the `toKVS` option | Takes the target `KeyValueStore` as an argument | Storages are opened through explicit `Services`, not an ambient locator |
-| `requestsFromUrl` | Downloaded with the `httpClient` option of the queue or `RequestList`, `fetch` by default; `crawler.addRequests()` takes such sources but drops them (no `url`) | Downloaded with a `UrlListFetcher`: the queue's (crawlers set one on their default queue) or the `url_list_fetcher` of a `RequestList` (such as `HttpUrlListFetcher`); without one, they fail. The crawler's `add_requests` takes requests only | crawlee-core has no HTTP client |
+| `requestsFromUrl` | Downloaded with the `httpClient` option of the queue or `RequestList`, `fetch` by default; `crawler.addRequests()` takes such sources (see Probable JS bugs) | Downloaded with a `UrlListFetcher`: the queue's (crawlers set one on their default queue) or the `url_list_fetcher` of a `RequestList` (such as `HttpUrlListFetcher`); without one, they fail. The crawler's `add_requests` takes requests only | crawlee-core has no HTTP client |
 | `RequestList` | `RequestList.open(nameOrOptions, sources, options)`; `proxyConfiguration`; `keepDuplicateUrls` leaves sources with a `uniqueKey` property alone; `requestList` with the deprecated `requestQueue` makes a tandem of them | `open(services, name, sources)` and `open_with_options(services, options)`; a `proxy_url` closure; a request counts as having a unique key set when it differs from the one its URL gives; a list and a `request_manager` are combined by the caller, with `to_tandem` | Storages are opened through explicit `Services`; proxies live in crawlee-basic; a `Request` always has a unique key; there is no `request_queue` option |
 | Pausing for a migration | Every request queue stops fetching on `MIGRATING` of the global event manager | Queues opened through `Services` (or given `with_events`) stop on `Event::Migrating` of its event manager | No ambient event manager |
 | `Dataset.forEach` / `values` | Async iterables (and promises of arrays) | Methods taking async closures, and `Vec`s | No async iterators in stable Rust without extra dependencies |
@@ -83,7 +111,6 @@ Differences that make runs faster or waits shorter without doing less work.
 | `maxNewRequests` of `addRequestsBatched` | Without `waitForAllRequestsToBeAdded`, the batches after the first are added in the background and the requests over the budget are left in the source, unread; `requestsOverLimit` is reported only when it waits | `max_new_requests` always waits for every batch and reports `requests_over_limit` | The requests come in a `Vec`, not an async iterable, so finding the leftovers cannot block; JS stopped draining because a producer might never end |
 | Error groups in saved statistics | `errors` / `retryErrors` hold the nested `ErrorTracker` tree | A flat `{ group: count }` map | Follows from the error grouping above; JS rebuilds its trackers from scratch on restore anyway |
 | Where the configuration comes from | `new Configuration()` always reads the `CRAWLEE_*` variables and `crawlee.json` | `Configuration::from_env()` does, and so do `Services::new` and `Services::global`; `Configuration::default()` and `Services::in_memory()` hold the built-in defaults only | `Default` is the plain defaults in Rust, which code and tests extend with `..Configuration::default()`; tests on in-memory storage stay independent of the environment |
-| An invalid configuration value | `new Configuration()` throws on a value its schema rejects; a `crawlee.json` that is not JSON5 is ignored | The value is skipped with a warning and the others apply; `crawlee.json` is parsed as strict JSON, and one that does not parse is ignored with a warning | `from_env` cannot fail; JSON is parsed strictly elsewhere too (see `KeyValueStore.getValue`) |
 
 ## Behavior differences not yet covered by golden cases
 
@@ -96,18 +123,28 @@ Differences that make runs faster or waits shorter without doing less work.
 - **XML responses.** A content type that contains `xml` (XHTML included) is parsed as XML, as
   `CheerioCrawler` does with `xmlMode`, by xml5ever. It resolves namespace prefixes, so
   `<dc:creator>` matches the selector `creator`, where cheerio matches it as `dc\:creator`.
-- **Globs.**
-  - Matched by `globset`, not `minimatch`, in both cases case-insensitively.
-  - A `*` also matches segments that start with a dot, which `minimatch` does not do by default.
-- **Regular expressions** use the `regex` crate syntax: no look-around and no backreferences.
-- **Encoding labels.**
-  - Labels are resolved with the WHATWG Encoding Standard, as browsers do. Crawlee for JS uses
-    iconv-lite.
-  - The difference that matters: `latin1` and `iso-8859-1` mean windows-1252 here.
 - **JSON.**
   - Integers beyond 2^53 are kept exact; JS rounds them.
   - Lone UTF-16 surrogates in `\u` escapes are rejected by serde_json.
   - Object keys keep insertion order (`preserve_order`). JS moves integer-like keys first.
+- **Stored requests with values of other types.** As in JS, a stored request may hold `null`s or
+  numbers in `errorMessages` and non-string header values. crawlee-rs keeps the strings, prints
+  numbers and booleans as text and drops the rest, so a request it writes back has no `null`s
+  there; JS keeps them. A `userData.__crawlee` field of another type is kept as it was and
+  otherwise ignored.
+- **Public Suffix List version.** Domains are computed with the `psl` crate's built-in list and
+  `tldts`'s default ICANN-only mode is emulated. The two list snapshots can differ for newly added
+  suffixes.
+
+## Differences to fix
+
+These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
+
+- **An invalid configuration value.** `new Configuration()` throws on a value its schema rejects.
+  crawlee-rs skips the value with a warning and applies the others.
+- **JSON5.** JS parses `crawlee.json` and JSON key-value records with JSON5, which allows comments,
+  trailing commas and single quotes. crawlee-rs parses them as strict JSON: a `crawlee.json` with a
+  comment is ignored (with a warning), and `get_value` fails on such a record.
 - **Sitemaps that fail to decompress.** A sitemap is parsed whole once fetched. When its gzip
   data is corrupt, it is discarded and fetched again, like a failed fetch. JS streams it and keeps
   the entries before the error. A malformed XML sitemap keeps the entries before the error and is
@@ -116,23 +153,13 @@ Differences that make runs faster or waits shorter without doing less work.
   JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
   `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
   compares and saves them as written.
-- **A failed background batch of `run`.** The requests passed to `run` after the first batch are
-  added in the background. When adding a batch fails, the requests of that batch and the later ones
-  are not crawled, as in JS, but an error is logged; JS ignores the failure. The run goes on either
-  way.
-- **Proxy credentials with a bad escape.** `ProxyInfo` percent-decodes the username and password
-  of the proxy URL, as `decodeURIComponent` does. Where that throws, nothing fails: a text whose
-  escapes do not decode to UTF-8 (such as `%FF`) is kept as it is, and a `%` not followed by two
-  hex digits stays a `%`.
-- **Stored requests with values of other types.** As in JS, a stored request may hold `null`s or
-  numbers in `errorMessages` and non-string header values. crawlee-rs keeps the strings, prints
-  numbers and booleans as text and drops the rest, so a request it writes back has no `null`s
-  there; JS keeps them. A `userData.__crawlee` field of another type is kept as it was and
-  otherwise ignored.
 - **`Request.state` is not tracked.** Crawlee for JS sets `request.state` (`RequestState`) as a
   request goes through navigation, its handler and its error handling. crawlee-rs never sets it:
   the field only keeps a state another implementation wrote, so it survives a round trip through
   the queue.
-- **Public Suffix List version.** Domains are computed with the `psl` crate's built-in list and
-  `tldts`'s default ICANN-only mode is emulated. The two list snapshots can differ for newly added
-  suffixes.
+- **Regular expressions.** Patterns use the `regex` crate syntax, which has no look-around and no
+  backreferences; a JS pattern with them fails to compile here. A JS-compatible engine (such as
+  `fancy-regex`) would accept them.
+- **Globs.** They are matched by `globset`, not `minimatch`, in both cases case-insensitively.
+  - A `*` also matches segments that start with a dot, which `minimatch` does not do by default.
+  - minimatch supports negation (`!`), extglobs and `{1..3}` ranges; `globset` does not.
