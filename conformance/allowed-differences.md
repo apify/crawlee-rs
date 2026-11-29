@@ -103,6 +103,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | `Dataset.exportTo` | Opens the target store from the `toKVS` option | Takes the target `KeyValueStore` as an argument | Storages are opened through explicit `Services`, not an ambient locator |
 | `requestsFromUrl` | Downloaded with the `httpClient` option of the queue or `RequestList`, `fetch` by default; `crawler.addRequests()` takes such sources (see Probable JS bugs) | Downloaded with a `UrlListFetcher`: the queue's (crawlers set one on their default queue) or the `url_list_fetcher` of a `RequestList` (such as `HttpUrlListFetcher`); without one, they fail. The crawler's `add_requests` takes requests only | crawlee-core has no HTTP client |
 | `RequestList` | `RequestList.open(nameOrOptions, sources, options)`; `proxyConfiguration`; `keepDuplicateUrls` leaves sources with a `uniqueKey` property alone; `requestList` with the deprecated `requestQueue` makes a tandem of them | `open(services, name, sources)` and `open_with_options(services, options)`; a `proxy_url` closure; a request counts as having a unique key set when it differs from the one its URL gives; a list and a `request_manager` are combined by the caller, with `to_tandem` | Storages are opened through explicit `Services`; proxies live in crawlee-basic; a `Request` always has a unique key; there is no `request_queue` option |
+| `transformRequestFunction` | Gets request options and returns them, `'unchanged'`, or a falsy value or `'skip'`; the `Request`, and its unique key, are built after it | `transform` gets the built `Request` and returns `Option<Request>`. A unique key the transform leaves as it was, and that was computed from the URL, is computed again from the request it returns; `Request::recompute_unique_key` stands in for setting `keepUrlFragment` or `useExtendedUniqueKey` | A `Request` always has a unique key (see `RequestList`), so there is no options object without one |
 | Pausing for a migration | Every request queue stops fetching on `MIGRATING` of the global event manager | Queues opened through `Services` (or given `with_events`) stop on `Event::Migrating` of its event manager | No ambient event manager |
 | `Dataset.forEach` / `values` | Async iterables (and promises of arrays) | Methods taking async closures, and `Vec`s | No async iterators in stable Rust without extra dependencies |
 | Default HTTP client | `impit` (browser impersonation) | reqwest (rustls, h2); impit through `integrations/crawlee-impit` | impit needs patched dependencies, which cannot be forced on every user |
@@ -141,11 +142,9 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **An invalid configuration value.** `new Configuration()` throws on a value its schema rejects.
-  crawlee-rs skips the value with a warning and applies the others.
-- **JSON5.** JS parses `crawlee.json` and JSON key-value records with JSON5, which allows comments,
-  trailing commas and single quotes. crawlee-rs parses them as strict JSON: a `crawlee.json` with a
-  comment is ignored (with a warning), and `get_value` fails on such a record.
+- **JSON5 key-value records.** JS parses JSON key-value records with JSON5, which allows comments,
+  trailing commas and single quotes. crawlee-rs parses them as strict JSON, so `get_value` fails on
+  such a record.
 - **Loaded sitemaps are compared normalized.** `SitemapRequestLoader` loads each sitemap once, as
   JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
   `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
