@@ -11,7 +11,6 @@ repository.workspace = true
 chrono.workspace = true
 fancy-regex.workspace = true
 flate2.workspace = true
-globset.workspace = true
 lol_html.workspace = true
 psl.workspace = true
 quick-xml.workspace = true

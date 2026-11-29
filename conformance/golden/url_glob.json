@@ -1,0 +1,8152 @@
+[
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "http://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "http{s,}://example.com/**",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/*.pdf",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "**/*.pdf",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*.{jpg,png}",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{1..3}",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/page-{01..03}",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a..c}/x",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/{a,b{1,2}}/x",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "http://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://shop.example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "ftp://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/./a",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/../a",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/a/..",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/.",
+    "expected": true
+  },
+  {
+    "glob": "!https://example.com/private/**",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/@(cats|dogs)/*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/+(a)",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*(a|b)x",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(x)y",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(admin)/**",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[a-c]*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[!a-c]*",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/[[:digit:]]*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/file?.html",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "#https://example.com/**",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://EXAMPLE.com/**",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a\\*b",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/.hidden",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*/x",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/**/b",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?q=*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/b",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "http://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/b/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/d/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/private/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/user/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "ftp://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "*://example.com/**",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://shop.example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://*.example.com/**",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/**/",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/.h*",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/*hidden",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/!(x)",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/.hidden",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/?(.)hidden",
+    "url": "https://example.com/éclair",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/file.pdf",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/x.jpg",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/x.gif",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/page-1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/page-4",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/page-01",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/aa",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/x",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/abx",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/y",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/xy",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/1abc",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/dz",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/file1.html",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a*b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a-b",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/?q=1",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/a/../*",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/b/c/b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/.hidden",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/.hidden/c",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/docs/file.pdf",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/x.jpg",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/x.gif",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "http://example.com/a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://EXAMPLE.COM/A",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/page-1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/page-4",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/page-01",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/b/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/b1/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/d/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/private/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/cats/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/birds/1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/aa",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/abx",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/y",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/xy",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/admin/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/user/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/1abc",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/dz",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/file1.html",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a*b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a-b",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/?q=1",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://shop.example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "ftp://example.com/x",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/./a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/../a",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/a/..",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/.",
+    "expected": false
+  },
+  {
+    "glob": "https://example.com/É*",
+    "url": "https://example.com/éclair",
+    "expected": true
+  },
+  {
+    "glob": "",
+    "url": null,
+    "expected": null
+  },
+  {
+    "glob": "   ",
+    "url": null,
+    "expected": null
+  }
+]

@@ -1,16 +1,20 @@
 //! `include` / `exclude` URL patterns for `enqueue_links`.
 
-use fancy_regex::Regex;
-use globset::{GlobBuilder, GlobMatcher};
+use std::sync::Arc;
 
-/// A URL pattern: a glob (matched case-insensitively, `*` stays within one path segment, `**` spans
-/// segments, `{a,b}` alternatives) or a regular expression.
+use fancy_regex::Regex;
+
+use crate::minimatch::Minimatch;
+
+/// A URL pattern: a glob or a regular expression.
+///
+/// Globs are matched as Crawlee for JS matches them, with minimatch and `nocase` (see
+/// [`crate::minimatch`]): `*` stays within one path segment, `**` spans segments, `{a,b}` and
+/// `{1..3}` expand, extglobs and classes work, a leading `!` negates, and wildcards do not match a
+/// leading `.` of a segment.
 ///
 /// Regular expressions take the syntax of a JS `RegExp`, look-around and backreferences included
 /// (`fancy-regex`, which leaves patterns without them to the `regex` crate).
-///
-/// Known differences from Crawlee for JS (listed in `allowed-differences.md`): globs are matched
-/// by `globset`, not `minimatch`.
 #[derive(Clone, Debug)]
 pub enum UrlPattern {
     Glob(String),
@@ -57,18 +61,12 @@ impl From<regex::Regex> for UrlPattern {
 pub enum PatternError {
     #[error("Cannot parse Glob pattern '{0}': it must be a non-empty string")]
     EmptyGlob(String),
-    #[error("Cannot parse Glob pattern '{pattern}': {source}")]
-    InvalidGlob {
-        pattern: String,
-        #[source]
-        source: globset::Error,
-    },
 }
 
 /// A compiled [`UrlPattern`].
 #[derive(Clone, Debug)]
 pub enum UrlMatcher {
-    Glob(GlobMatcher),
+    Glob(Arc<Minimatch>),
     Regex(Regex),
     RegexCrate(regex::Regex),
 }
@@ -81,14 +79,7 @@ impl UrlMatcher {
                 if trimmed.is_empty() {
                     return Err(PatternError::EmptyGlob(glob.clone()));
                 }
-                let matcher = GlobBuilder::new(trimmed)
-                    .case_insensitive(true)
-                    .literal_separator(true)
-                    .empty_alternates(true)
-                    .build()
-                    .map_err(|source| PatternError::InvalidGlob { pattern: trimmed.to_owned(), source })?
-                    .compile_matcher();
-                Ok(UrlMatcher::Glob(matcher))
+                Ok(UrlMatcher::Glob(Arc::new(Minimatch::new(trimmed, true))))
             }
             UrlPattern::Regex(regex) => Ok(UrlMatcher::Regex(regex.clone())),
             UrlPattern::RegexCrate(regex) => Ok(UrlMatcher::RegexCrate(regex.clone())),
@@ -114,11 +105,16 @@ pub struct UrlFilter {
 }
 
 impl UrlFilter {
+    /// Empty globs are left out, as in JS.
     pub fn new(include: &[UrlPattern], exclude: &[UrlPattern]) -> Result<Self, PatternError> {
-        Ok(UrlFilter {
-            include: include.iter().map(UrlMatcher::compile).collect::<Result<_, _>>()?,
-            exclude: exclude.iter().map(UrlMatcher::compile).collect::<Result<_, _>>()?,
-        })
+        let compile = |patterns: &[UrlPattern]| {
+            patterns
+                .iter()
+                .filter(|pattern| !matches!(pattern, UrlPattern::Glob(glob) if glob.trim().is_empty()))
+                .map(UrlMatcher::compile)
+                .collect::<Result<Vec<_>, _>>()
+        };
+        Ok(UrlFilter { include: compile(include)?, exclude: compile(exclude)? })
     }
 
     pub fn is_allowed(&self, url: &str) -> bool {
@@ -171,7 +167,9 @@ mod tests {
     }
 
     #[test]
-    fn empty_glob_is_rejected() {
-        assert!(UrlFilter::new(&["  ".into()], &[]).is_err());
+    fn empty_globs_are_left_out_as_in_js() {
+        let filter = UrlFilter::new(&["  ".into()], &[]).unwrap();
+        assert!(filter.is_allowed("https://any.dev/"), "no include filter is left");
+        assert!(UrlMatcher::compile(&"  ".into()).is_err());
     }
 }

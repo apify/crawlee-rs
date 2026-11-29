@@ -7,6 +7,7 @@ pub mod entities;
 pub mod http;
 mod js;
 pub mod links;
+pub mod minimatch;
 pub mod patterns;
 pub mod robots;
 pub mod sitemap;

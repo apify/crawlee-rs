@@ -43,6 +43,10 @@ const { extractCharsetFromHtmlBytes } = await import(
     pathToFileURL(join(root, 'packages', 'http-crawler', 'src', 'internals', 'utils.ts')).href
 );
 
+const { constructGlobObjectsFromGlobs } = await import(
+    pathToFileURL(join(root, 'packages', 'basic-crawler', 'src', 'internals', 'enqueue-links', 'shared.ts')).href
+);
+
 const goldenDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'golden');
 const write = (name: string, cases: unknown[]) => {
     writeFileSync(join(goldenDir, `${name}.json`), `${JSON.stringify(cases, null, 2)}\n`);
@@ -375,4 +379,103 @@ const retryAfterValues = ['', '0', '5', ' 120 ', '-1', '1.5', 'abc', 'Wed, 21 Oc
 write(
     'retry_after',
     retryAfterValues.map((value) => ({ value, millis: parseRetryAfterHeader(value) })),
+);
+
+// --- include / exclude globs (minimatch with nocase, as enqueueLinks builds them) --------------
+
+const globPatterns = [
+    'https://example.com/*',
+    'https://example.com/**',
+    'http{s,}://example.com/**',
+    'https://example.com/**/*.pdf',
+    '**/*.pdf',
+    'https://example.com/*.{jpg,png}',
+    'https://example.com/page-{1..3}',
+    'https://example.com/page-{01..03}',
+    'https://example.com/{a..c}/x',
+    'https://example.com/{a,b{1,2}}/x',
+    '!https://example.com/private/**',
+    'https://example.com/@(cats|dogs)/*',
+    'https://example.com/+(a)',
+    'https://example.com/*(a|b)x',
+    'https://example.com/?(x)y',
+    'https://example.com/!(admin)/**',
+    'https://example.com/[a-c]*',
+    'https://example.com/[!a-c]*',
+    'https://example.com/[[:digit:]]*',
+    'https://example.com/file?.html',
+    '#https://example.com/**',
+    'https://EXAMPLE.com/**',
+    'https://example.com/a\\*b',
+    'https://example.com/**/.hidden',
+    'https://example.com/*/x',
+    'https://example.com/a/**/b',
+    'https://example.com/?q=*',
+    '*://example.com/**',
+    'https://*.example.com/**',
+    'https://example.com/**/',
+    'https://example.com/.*',
+    'https://example.com/.h*',
+    'https://example.com/*hidden',
+    'https://example.com/!(x)',
+    'https://example.com/?(.)hidden',
+    'https://example.com/a/../*',
+    'https://example.com/É*',
+    '',
+    '   ',
+];
+const globUrls = [
+    'https://example.com',
+    'https://example.com/',
+    'https://example.com/a',
+    'https://example.com/a/',
+    'https://example.com/a/b',
+    'https://example.com/a/b/c/b',
+    'https://example.com/.hidden',
+    'https://example.com/a/.hidden',
+    'https://example.com/a/.hidden/c',
+    'https://example.com/file.pdf',
+    'https://example.com/docs/file.pdf',
+    'https://example.com/x.jpg',
+    'https://example.com/x.gif',
+    'http://example.com/a',
+    'https://EXAMPLE.COM/A',
+    'https://example.com/page-1',
+    'https://example.com/page-4',
+    'https://example.com/page-01',
+    'https://example.com/b/x',
+    'https://example.com/b1/x',
+    'https://example.com/d/x',
+    'https://example.com/private/x',
+    'https://example.com/cats/1',
+    'https://example.com/birds/1',
+    'https://example.com/aa',
+    'https://example.com/x',
+    'https://example.com/abx',
+    'https://example.com/y',
+    'https://example.com/xy',
+    'https://example.com/admin/x',
+    'https://example.com/user/x',
+    'https://example.com/1abc',
+    'https://example.com/dz',
+    'https://example.com/file1.html',
+    'https://example.com/a*b',
+    'https://example.com/a-b',
+    'https://example.com/?q=1',
+    'https://shop.example.com/x',
+    'ftp://example.com/x',
+    'https://example.com/./a',
+    'https://example.com/../a',
+    'https://example.com/a/..',
+    'https://example.com/.',
+    'https://example.com/éclair',
+];
+write(
+    'url_glob',
+    globPatterns.flatMap((glob) => {
+        const [object] = constructGlobObjectsFromGlobs([glob]);
+        // An empty glob is dropped, not matched.
+        if (!object) return [{ glob, url: null, expected: null }];
+        return globUrls.map((url) => ({ glob, url, expected: object.match(url) }));
+    }),
 );
