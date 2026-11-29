@@ -120,11 +120,54 @@ pub static URL_NO_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid regex")
 });
 
+/// What the URLs of a remote list look like: a pattern in the syntax of a JS `RegExp`,
+/// look-around and backreferences included (`fancy-regex`, which leaves patterns without them to
+/// the `regex` crate), or a pattern of the `regex` crate.
+#[derive(Clone, Debug)]
+pub enum UrlRegex {
+    Js(fancy_regex::Regex),
+    RegexCrate(Regex),
+}
+
+impl UrlRegex {
+    /// A pattern in JS `RegExp` syntax.
+    pub fn new(pattern: &str) -> Result<Self, fancy_regex::Error> {
+        Ok(UrlRegex::Js(fancy_regex::Regex::new(pattern)?))
+    }
+
+    /// Every match in `line`. A JS pattern that hits the backtracking limit stops matching there.
+    fn find_all(&self, line: &str) -> Vec<String> {
+        match self {
+            UrlRegex::Js(regex) => {
+                regex.find_iter(line).map_while(Result::ok).map(|found| found.as_str().to_owned()).collect()
+            }
+            UrlRegex::RegexCrate(regex) => regex.find_iter(line).map(|found| found.as_str().to_owned()).collect(),
+        }
+    }
+}
+
+impl From<fancy_regex::Regex> for UrlRegex {
+    fn from(regex: fancy_regex::Regex) -> Self {
+        UrlRegex::Js(regex)
+    }
+}
+
+impl From<Regex> for UrlRegex {
+    fn from(regex: Regex) -> Self {
+        UrlRegex::RegexCrate(regex)
+    }
+}
+
 /// Every match of `regex` (default [`URL_NO_COMMAS_REGEX`]) in `text`, line by line
 /// (`extractUrls` in JS).
-pub fn extract_urls(text: &str, regex: Option<&Regex>) -> Vec<String> {
-    let regex = regex.unwrap_or(&URL_NO_COMMAS_REGEX);
-    text.split('\n').flat_map(|line| regex.find_iter(line).map(|found| found.as_str().to_owned())).collect()
+pub fn extract_urls(text: &str, regex: Option<&UrlRegex>) -> Vec<String> {
+    match regex {
+        Some(regex) => text.split('\n').flat_map(|line| regex.find_all(line)).collect(),
+        None => text
+            .split('\n')
+            .flat_map(|line| URL_NO_COMMAS_REGEX.find_iter(line).map(|found| found.as_str().to_owned()))
+            .collect(),
+    }
 }
 
 type RequestTemplate = Arc<dyn Fn(&str) -> Result<Request, RequestError> + Send + Sync>;
@@ -135,7 +178,7 @@ type RequestTemplate = Arc<dyn Fn(&str) -> Result<Request, RequestError> + Send 
 pub struct RequestsFromUrl {
     pub requests_from_url: String,
     /// What a URL looks like in the list; [`URL_NO_COMMAS_REGEX`] by default.
-    pub regex: Option<Regex>,
+    pub regex: Option<UrlRegex>,
     request: RequestTemplate,
 }
 
@@ -157,8 +200,10 @@ impl RequestsFromUrl {
         }
     }
 
-    pub fn regex(mut self, regex: Regex) -> Self {
-        self.regex = Some(regex);
+    /// What a URL looks like in the list: a [`UrlRegex`], such as `UrlRegex::new(pattern)?` for a
+    /// pattern in JS syntax, or a `regex::Regex`.
+    pub fn regex(mut self, regex: impl Into<UrlRegex>) -> Self {
+        self.regex = Some(regex.into());
         self
     }
 
@@ -1003,8 +1048,18 @@ mod tests {
             extract_urls(text, None),
             ["https://a.com/x", "https://b.com/y", "http://www.příklad.cz:8080/z?q=1"]
         );
-        let only_b = regex::Regex::new("https://b[^,]+").unwrap();
+        let only_b: UrlRegex = regex::Regex::new("https://b[^,]+").unwrap().into();
         assert_eq!(extract_urls(text, Some(&only_b)), ["https://b.com/y"]);
+    }
+
+    #[test]
+    fn a_list_regex_takes_js_syntax() {
+        // Look-ahead and backreferences, as in the `RegExp` of a JS `requestsFromUrl` source.
+        let text = "https://a.com/draft-1 https://a.com/page-2\nhttps://b.com/b/b/x https://b.com/a/b/x";
+        let not_draft = UrlRegex::new(r"https://a\.com/(?!draft-)\S+").unwrap();
+        assert_eq!(extract_urls(text, Some(&not_draft)), ["https://a.com/page-2"]);
+        let repeated = UrlRegex::new(r"https://b\.com/(\w)/\1/\S*").unwrap();
+        assert_eq!(extract_urls(text, Some(&repeated)), ["https://b.com/b/b/x"]);
     }
 
     /// crawlee#4380: internationalized and punycode top-level domains, and combining marks.

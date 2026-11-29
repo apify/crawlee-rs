@@ -142,6 +142,4 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **The regular expression of `requestsFromUrl`.** `RequestsFromUrl::regex` takes a pattern of
-  the `regex` crate, which has no look-around and no backreferences, where JS takes a `RegExp`.
-  (The `include` and `exclude` patterns of `enqueue_links` take JS syntax.)
+_None._
