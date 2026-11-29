@@ -10,17 +10,27 @@ use serde::Deserialize;
 use serde_json::Value;
 use url::Url;
 
+use crawlee::Document;
 use crawlee::core::request::unique_key_to_request_id;
+use crawlee::http::extract::{extract_microdata, html_to_text, parse_handles_from_html_with_data, parse_open_graph};
 use crawlee::utils::http::parse_retry_after;
 use crawlee::utils::links::{extract_charset_from_html_bytes, extract_links};
 use crawlee::utils::patterns::{UrlFilter, UrlPattern};
 use crawlee::utils::robots::RobotsTxt;
 use crawlee::utils::sitemap::{SitemapItem, parse_sitemap_xml};
+use crawlee::utils::social;
 use crawlee::utils::url::{matches_enqueue_strategy, normalize_url, registrable_domain};
 use crawlee::{EnqueueStrategy, Request};
 
 /// `(case id, reason)`; see `conformance/allowed-differences.md`.
-const ALLOWED_DIFFERENCES: &[(&str, &str)] = &[];
+const ALLOWED_DIFFERENCES: &[(&str, &str)] = &[
+    ("social/text-1/emails", "probable JS bug: the quoted local part of EMAIL_REGEX is cut short"),
+    ("social/handles-1", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+    ("social/handles-1/text", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+    ("social/handles-2", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+    ("social/handles-2/text", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+    ("social/handles-4", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+];
 
 fn golden<T: for<'de> Deserialize<'de>>(name: &str) -> Vec<T> {
     let path = format!("{}/../../conformance/golden/{name}.json", env!("CARGO_MANIFEST_DIR"));
@@ -408,6 +418,93 @@ fn url_globs_match_js() {
                 report.check(format!("{i}"), actual, Ok(expected), &format!("{:?} on {url}", case.glob));
             }
             (Some(_), None) => panic!("case {i} has a URL and no expected result"),
+        }
+    }
+    report.finish();
+}
+
+#[derive(Deserialize)]
+struct HtmlCase {
+    id: String,
+    html: String,
+    expected: Value,
+}
+
+#[test]
+fn html_to_text_matches_js() {
+    let mut report = Report::new("html_to_text");
+    for case in golden::<HtmlCase>("html_to_text") {
+        report.check(&case.id, Value::from(html_to_text(&case.html)), case.expected, &case.html);
+    }
+    report.finish();
+}
+
+#[test]
+fn open_graph_matches_js() {
+    let mut report = Report::new("open_graph");
+    for case in golden::<HtmlCase>("open_graph") {
+        let actual = Value::Object(parse_open_graph(&Document::parse(&case.html)));
+        report.check(&case.id, actual, case.expected, &case.html);
+    }
+    report.finish();
+}
+
+#[test]
+fn microdata_matches_js() {
+    let mut report = Report::new("microdata");
+    for case in golden::<HtmlCase>("microdata") {
+        let actual = serde_json::to_value(extract_microdata(&Document::parse(&case.html))).unwrap();
+        report.check(&case.id, actual, case.expected, &case.html);
+    }
+    report.finish();
+}
+
+#[test]
+fn social_matches_js() {
+    let mut report = Report::new("social");
+    for case in golden::<Value>("social") {
+        let id = case["id"].as_str().unwrap();
+        let input = &case["input"];
+        let strings = |value: &Value| -> Vec<String> {
+            value.as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect()
+        };
+        match case["kind"].as_str().unwrap() {
+            "text" => {
+                let text = input.as_str().unwrap();
+                report.check(format!("{id}/emails"), social::emails_from_text(text), strings(&case["emails"]), text);
+                report.check(format!("{id}/phones"), social::phones_from_text(text), strings(&case["phones"]), text);
+            }
+            "emailUrls" => {
+                let urls = strings(input);
+                report.check(id, social::emails_from_urls(&urls), strings(&case["expected"]), &input.to_string());
+            }
+            "phoneUrls" => {
+                let urls = strings(input);
+                report.check(id, social::phones_from_urls(&urls), strings(&case["expected"]), &input.to_string());
+            }
+            "profiles" => {
+                let text = input.as_str().unwrap();
+                for (name, regex) in [
+                    ("LINKEDIN", &*social::LINKEDIN_REGEX_GLOBAL),
+                    ("TWITTER", &*social::TWITTER_REGEX_GLOBAL),
+                    ("INSTAGRAM", &*social::INSTAGRAM_REGEX_GLOBAL),
+                    ("FACEBOOK", &*social::FACEBOOK_REGEX_GLOBAL),
+                    ("YOUTUBE", &*social::YOUTUBE_REGEX_GLOBAL),
+                    ("TIKTOK", &*social::TIKTOK_REGEX_GLOBAL),
+                    ("PINTEREST", &*social::PINTEREST_REGEX_GLOBAL),
+                    ("DISCORD", &*social::DISCORD_REGEX_GLOBAL),
+                ] {
+                    let expected = strings(&case["expected"][name]);
+                    report.check(format!("{id}/{name}"), social::find_all(regex, text), expected, text);
+                }
+            }
+            "handles" => {
+                let html = input.as_str().unwrap();
+                let parsed = parse_handles_from_html_with_data(html);
+                report.check(id, serde_json::to_value(&parsed.handles).unwrap(), case["expected"].clone(), html);
+                report.check(format!("{id}/text"), Value::from(parsed.text), case["text"].clone(), html);
+            }
+            kind => panic!("unknown kind {kind}"),
         }
     }
     report.finish();

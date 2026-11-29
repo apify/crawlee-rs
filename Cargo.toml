@@ -48,6 +48,7 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls", "h
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 # The range of reqwest, so that both use one version.
 rustls-platform-verifier = ">=0.6, <0.8"
+ego-tree = "0.11"
 scraper = { version = "0.27", features = ["atomic"] }
 selectors = "0.26"
 serde = { version = "1", features = ["derive"] }
