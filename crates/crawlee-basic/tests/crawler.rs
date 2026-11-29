@@ -1219,6 +1219,44 @@ async fn the_crawler_reads_and_writes_datasets_as_in_js() {
     assert!(text.ends_with("]\n"));
 }
 
+#[tokio::test]
+async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
+    // `teardown()` does not wait for the requests in flight, as `stop()` does; once it resolves,
+    // the run is over and its state saved.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let notify = started.clone();
+    let crawler = BasicCrawler::builder()
+        .id("teardown")
+        .services(services())
+        .request_handler(move |_ctx: BasicContext| {
+            let notify = notify.clone();
+            async move {
+                notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let run = tokio::spawn({
+        let crawler = crawler.clone();
+        async move { crawler.run(["https://a.dev/"]).await }
+    });
+    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), crawler.teardown())
+        .await
+        .expect("teardown does not wait for the request");
+    assert!(!crawler.running());
+    let saved: Option<Value> =
+        crawler.key_value_store().await.unwrap().get_value("CRAWLEE_CRAWLER_STATISTICS_teardown").await.unwrap();
+    assert!(saved.is_some(), "the final statistics are saved before teardown returns");
+    run.await.unwrap().unwrap();
+
+    // Without a run, there is nothing to tear down.
+    crawler.teardown().await;
+}
+
 /// A request queue that answers fetches after a delay, like a remote one.
 struct SlowFetches(crawlee_core::RequestQueue);
 

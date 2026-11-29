@@ -812,12 +812,23 @@ where
     /// Ends the run now (`autoscaledPool.abort()`): no new request starts, and the running ones
     /// are cancelled at their next `.await`, so [`run`](Self::run) returns without waiting for
     /// them, as in JS (where they are left to the process exit). Their requests are not given back
-    /// to the queue, and requests still in the queue are left there.
+    /// to the queue, and requests still in the queue are left there. Returns right away;
+    /// [`teardown`](Self::teardown) does the same and waits until the run's state is saved.
     pub fn abort(&self) {
         match self.live_run() {
             Some(run) => run.abort(),
             None => tracing::warn!("Cannot abort a crawler that is not running."),
         }
+    }
+
+    /// Ends the run in progress now, without waiting for the requests in flight (as
+    /// [`abort`](Self::abort)), and returns once the run is over: the session pool torn down, the
+    /// state saved and an owned event manager closed (`crawler.teardown()` in JS). To wait for the
+    /// running requests instead, use [`stop`](Self::stop). Without a run, there is nothing to do.
+    pub async fn teardown(&self) {
+        let Some(run) = self.live_run() else { return };
+        run.abort();
+        run.wait_finished().await;
     }
 
     /// Whether [`run`](Self::run) is in progress.
@@ -1923,6 +1934,9 @@ struct RunState {
     /// Wakes the task loop.
     nudge: Notify,
     logged: parking_lot::Mutex<std::collections::HashSet<&'static str>>,
+    /// Set once [`run`](BasicCrawler::run) is over, its state saved, and [`finished`] notified.
+    done: std::sync::atomic::AtomicBool,
+    finished: Notify,
 }
 
 impl RunState {
@@ -1933,6 +1947,19 @@ impl RunState {
             aborted: Default::default(),
             nudge: Notify::new(),
             logged: Default::default(),
+            done: Default::default(),
+            finished: Notify::new(),
+        }
+    }
+
+    /// Waits until the run is over (see [`done`](Self::done)).
+    async fn wait_finished(&self) {
+        loop {
+            let finished = self.finished.notified();
+            if self.done.load(Ordering::Acquire) {
+                return;
+            }
+            finished.await;
         }
     }
 
@@ -1962,7 +1989,10 @@ struct LiveRun<'a>(&'a parking_lot::Mutex<Option<Arc<RunState>>>);
 
 impl Drop for LiveRun<'_> {
     fn drop(&mut self) {
-        self.0.lock().take();
+        if let Some(run) = self.0.lock().take() {
+            run.done.store(true, Ordering::Release);
+            run.finished.notify_waiters();
+        }
     }
 }
 
