@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 chrono.workspace = true
+fancy-regex.workspace = true
 flate2.workspace = true
 globset.workspace = true
 lol_html.workspace = true

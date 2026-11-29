@@ -142,9 +142,9 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **Regular expressions.** Patterns use the `regex` crate syntax, which has no look-around and no
-  backreferences; a JS pattern with them fails to compile here. A JS-compatible engine (such as
-  `fancy-regex`) would accept them.
+- **The regular expression of `requestsFromUrl`.** `RequestsFromUrl::regex` takes a pattern of
+  the `regex` crate, which has no look-around and no backreferences, where JS takes a `RegExp`.
+  (The `include` and `exclude` patterns of `enqueue_links` take JS syntax.)
 - **Globs.** They are matched by `globset`, not `minimatch`, in both cases case-insensitively.
   - A `*` also matches segments that start with a dot, which `minimatch` does not do by default.
   - minimatch supports negation (`!`), extglobs and `{1..3}` ranges; `globset` does not.
