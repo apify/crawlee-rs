@@ -15,6 +15,7 @@ pub mod session;
 pub mod sitemap;
 pub mod sitemap_loader;
 pub mod statistics;
+pub mod telemetry;
 pub mod throttling;
 pub mod timeout;
 
