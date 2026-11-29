@@ -412,6 +412,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.22.1",
  "chrono",
  "crawlee-core",
  "crawlee-http-client",
@@ -422,8 +423,10 @@ dependencies = [
  "parking_lot",
  "percent-encoding",
  "rand 0.9.5",
+ "regex",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
  "tokio",
