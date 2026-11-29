@@ -5,12 +5,13 @@
 
 pub mod entities;
 pub mod http;
-mod js;
+pub mod js;
 pub mod links;
 pub mod minimatch;
 pub mod patterns;
 pub mod robots;
 pub mod sitemap;
+pub mod social;
 pub mod url;
 
 pub use crate::links::{DEFAULT_LINK_SELECTOR, extract_charset_from_html_bytes, extract_links};

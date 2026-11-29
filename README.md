@@ -74,11 +74,11 @@ duplicates). Concurrency is pinned (min = max) in both, and storage is in memory
 | Crate | Crawlee for JS counterpart | Contents |
 |---|---|---|
 | `crawlee` | `crawlee` | Re-exports the crates below as modules (`crawlee::basic`, `crawlee::http`, …) and their main types at the top level. `crawlee-impit` is not included; add it as a dependency of its own |
-| `crawlee-utils` | Part of `@crawlee/utils`, `@apify/utilities` | `normalize_url`, enqueue strategies, public-suffix domains, glob/regex URL filters, streaming link extraction (`lol_html`), HTML attribute entity decoding, charset prescan, robots.txt and sitemap parsing, `Retry-After`. The social-handle, `htmlToText`, Open Graph and microdata helpers are not ported yet |
+| `crawlee-utils` | Part of `@crawlee/utils`, `@apify/utilities` | `normalize_url`, enqueue strategies, public-suffix domains, glob/regex URL filters, streaming link extraction (`lol_html`), HTML attribute entity decoding, charset prescan, robots.txt and sitemap parsing, `Retry-After`, emails, phone numbers and social profiles in text (`social`) |
 | `crawlee-core` | `@crawlee/core`, `@crawlee/types`, `@crawlee/fs-storage` | `Request` (with the JS wire format), `Dataset`, `KeyValueStore`, `RequestQueue`, `RequestList`, the 4-trait `StorageBackend` contract, the file-system and in-memory backends, request-scoped `StorageTransaction`, `Configuration` (`CRAWLEE_*` variables, `crawlee.json`), `RequestLoader` / `RequestManagerTandem`, `EventManager`, `RecoverableState`, system info (cgroup-aware), `Services` |
 | `crawlee-http-client` | `@crawlee/http-client` | The `HttpClient` / `Transport` traits, the shared redirect and cookie logic, a reqwest transport |
 | `crawlee-basic` | `@crawlee/basic` | `BasicCrawler`: task loop, retries and error classification, sessions and proxies, router, statistics, `enqueue_urls` filtering, the typed context pipeline, autoscaling (`ConcurrencySystem`, `SystemStatus`, load signals), robots.txt, `Sitemap` / `SitemapRequestLoader`, `ThrottlingRequestManager` |
-| `crawlee-http` | `@crawlee/http`, `@crawlee/cheerio` | `HttpCrawler` (typed JSON via serde), `HtmlCrawler` (lazy DOM, streaming `enqueue_links`), body decoding |
+| `crawlee-http` | `@crawlee/http`, `@crawlee/cheerio` | `HttpCrawler` (typed JSON via serde), `HtmlCrawler` (lazy DOM, streaming `enqueue_links`), body decoding, `html_to_text`, `parse_open_graph`, `extract_microdata` and `parse_handles_from_html` (`extract`) |
 | `crawlee-impit` ([integrations/](integrations/crawlee-impit)) | `@crawlee/impit-client` | A transport with browser TLS and HTTP/2 fingerprints. It is kept outside the workspace because impit needs patched dependencies; see its [README](integrations/crawlee-impit/README.md) |
 
 ## Storage
@@ -278,8 +278,6 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 - **Storage and configuration:**
   - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
     `persistenceTimeoutMillis`.
-- **Utilities:**
-  - the social-handle helpers, `htmlToText`, `parseOpenGraph` and `extractMicrodata`.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

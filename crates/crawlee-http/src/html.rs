@@ -65,15 +65,38 @@ fn compiled_selector(css: &str) -> Result<Arc<scraper::Selector>, SelectorError>
 /// markup. [`Document::inner`] gives access to the full `scraper` API.
 pub struct Document {
     html: scraper::Html,
+    pub(crate) origin: Origin,
+}
+
+/// How a [`Document`] was parsed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Origin {
+    /// A whole HTML document; `body_tag`: whether the source has a `<body>` tag (html5ever adds
+    /// the element either way, htmlparser2 only for the tag).
+    Html {
+        body_tag: bool,
+    },
+    Fragment,
+    Xml,
+}
+
+/// Whether `html` has a `<body` start tag, in any case.
+fn has_body_tag(html: &str) -> bool {
+    let bytes = html.as_bytes();
+    bytes.windows(6).any(|window| {
+        window[0] == b'<'
+            && window[1..5].eq_ignore_ascii_case(b"body")
+            && matches!(window[5], b'>' | b'/' | b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')
+    }) || bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"<body")
 }
 
 impl Document {
     pub fn parse(html: &str) -> Self {
-        Document { html: scraper::Html::parse_document(html) }
+        Document { html: scraper::Html::parse_document(html), origin: Origin::Html { body_tag: has_body_tag(html) } }
     }
 
     pub fn parse_fragment(html: &str) -> Self {
-        Document { html: scraper::Html::parse_fragment(html) }
+        Document { html: scraper::Html::parse_fragment(html), origin: Origin::Fragment }
     }
 
     /// Parses `xml` as XML, as cheerio's `xmlMode` does: tag names keep their case, CDATA is
@@ -81,7 +104,7 @@ impl Document {
     pub fn parse_xml(xml: &str) -> Self {
         use xml5ever::tendril::TendrilSink;
         let sink = scraper::HtmlTreeSink::new(scraper::Html::new_document());
-        Document { html: xml5ever::driver::parse_document(sink, Default::default()).one(xml) }
+        Document { html: xml5ever::driver::parse_document(sink, Default::default()).one(xml), origin: Origin::Xml }
     }
 
     /// Parses `text` as [XML](Self::parse_xml) when `xml` is set, as HTML otherwise.

@@ -1,0 +1,87 @@
+[
+  {
+    "id": "empty",
+    "html": "",
+    "expected": ""
+  },
+  {
+    "id": "plain",
+    "html": "Just text",
+    "expected": "Just text"
+  },
+  {
+    "id": "blocks",
+    "html": "<html><body><h1>Title</h1><p>First   paragraph\nwith  spaces.</p><div>Div<span> inline </span>text</div></body></html>",
+    "expected": "Title\nFirst paragraph with spaces.\nDiv inline text"
+  },
+  {
+    "id": "no-body",
+    "html": "<title>The title</title><p>Paragraph</p>",
+    "expected": "The title\nParagraph"
+  },
+  {
+    "id": "head-and-body",
+    "html": "<html><head><title>Hidden</title></head><body>Shown</body></html>",
+    "expected": "Shown"
+  },
+  {
+    "id": "line-breaks",
+    "html": "<body>a<br>b<br/>c</body>",
+    "expected": "a\nb\nc"
+  },
+  {
+    "id": "table",
+    "html": "<body><table><tr><th>H1</th><th>H2</th></tr><tr><td>A</td><td>B</td></tr></table></body>",
+    "expected": "H1\tH2\t\nA\tB"
+  },
+  {
+    "id": "pre",
+    "html": "<body><pre>\n  keep   this\n    indent</pre><p>after</p></body>",
+    "expected": "keep   this\n    indent\nafter"
+  },
+  {
+    "id": "pre-nested",
+    "html": "<body><pre><code>  x  =  1\n  y</code></pre></body>",
+    "expected": "x  =  1\n  y"
+  },
+  {
+    "id": "skipped",
+    "html": "<body><script>var a = 1;</script><style>p{}</style><noscript>ns</noscript><template>t</template><svg><text>s</text></svg><iframe>i</iframe>visible</body>",
+    "expected": "visible"
+  },
+  {
+    "id": "comments",
+    "html": "<body>a<!-- comment -->b</body>",
+    "expected": "ab"
+  },
+  {
+    "id": "entities",
+    "html": "<body>Tom&nbsp;&amp;&nbsp;Jerry &lt;3 &copy;</body>",
+    "expected": "Tom & Jerry <3 ©"
+  },
+  {
+    "id": "lists",
+    "html": "<body><ul><li>One</li><li>Two <b>bold</b></li></ul><ol><li>x</li></ol></body>",
+    "expected": "One\nTwo bold\nx"
+  },
+  {
+    "id": "inline-whitespace",
+    "html": "<body> <span>a</span> <span>b</span>  <em> c </em></body>",
+    "expected": "a b c"
+  },
+  {
+    "id": "nested-blocks",
+    "html": "<body><div><div><p>deep</p></div></div><section><article>x</article></section></body>",
+    "expected": "deep\nx"
+  },
+  {
+    "id": "uppercase",
+    "html": "<BODY><P>Upper</P><BR>case<TABLE><TR><TD>c</TD></TR></TABLE></BODY>",
+    "expected": "Upper\n\ncase\nc"
+  },
+  {
+    "id": "unicode-spaces",
+    "html": "<body>a  b　c</body>",
+    "expected": "a b c"
+  }
+]
