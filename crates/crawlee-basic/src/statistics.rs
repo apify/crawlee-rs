@@ -157,6 +157,44 @@ fn error_group(message: &str) -> String {
     out
 }
 
+/// The error groups of the saved record: one per group, with the leaf of JS's `ErrorTracker` tree,
+/// `{ count, firstErrorHtmlUrl }` (the URL only when a snapshot was saved).
+fn error_groups_record(counts: &BTreeMap<String, u64>, snapshots: &BTreeMap<String, String>) -> Value {
+    let groups = counts
+        .iter()
+        .map(|(group, count)| {
+            let mut leaf = serde_json::Map::new();
+            leaf.insert("count".to_owned(), Value::from(*count));
+            if let Some(url) = snapshots.get(group) {
+                leaf.insert("firstErrorHtmlUrl".to_owned(), Value::from(url.clone()));
+            }
+            (group.clone(), Value::Object(leaf))
+        })
+        .collect();
+    Value::Object(groups)
+}
+
+/// The counts and snapshot URLs of saved error groups, written as JS leaves or, by earlier
+/// versions, as plain counts. Anything else (the nested tree of JS) is dropped whole.
+fn parse_error_groups(value: Value) -> (BTreeMap<String, u64>, BTreeMap<String, String>) {
+    let mut counts = BTreeMap::new();
+    let mut snapshots = BTreeMap::new();
+    let Value::Object(groups) = value else { return Default::default() };
+    for (group, leaf) in groups {
+        let count = match &leaf {
+            Value::Number(count) => count.as_u64(),
+            Value::Object(leaf) => leaf.get("count").and_then(Value::as_u64),
+            _ => None,
+        };
+        let Some(count) = count else { return Default::default() };
+        if let Some(url) = leaf.get("firstErrorHtmlUrl").and_then(Value::as_str) {
+            snapshots.insert(group.clone(), url.to_owned());
+        }
+        counts.insert(group, count);
+    }
+    (counts, snapshots)
+}
+
 /// The saved record, with the fields in the order Crawlee for JS writes them. Values that are
 /// `Infinity` in JS until something finished are `null`. The record of Crawlee for JS 3 is read
 /// too: it says "finished" for "succeeded", and its `statsId` is a number.
@@ -562,8 +600,8 @@ impl Statistics {
             request_total_duration_millis: stats.request_total_duration_millis,
             requests_total: stats.requests_total,
             requests_with_status_code: stats.status_codes.iter().map(|(code, n)| (code.to_string(), *n)).collect(),
-            errors: serde_json::to_value(&stats.errors).unwrap_or_default(),
-            retry_errors: serde_json::to_value(&stats.retry_errors).unwrap_or_default(),
+            errors: error_groups_record(&stats.errors, &stats.error_snapshots),
+            retry_errors: error_groups_record(&stats.retry_errors, &stats.retry_error_snapshots),
         }
     }
 }
@@ -584,13 +622,15 @@ impl Statistics {
         self.failed_millis.store(record.request_total_failed_duration_millis, Ordering::Relaxed);
         self.min_millis.store(record.request_min_duration_millis.unwrap_or(u64::MAX), Ordering::Relaxed);
         self.max_millis.store(record.request_max_duration_millis, Ordering::Relaxed);
+        let (errors, error_snapshots) = parse_error_groups(record.errors);
+        let (retry_errors, retry_error_snapshots) = parse_error_groups(record.retry_errors);
         *self.detail.lock() = Detail {
             retry_histogram: record.request_retry_histogram.iter().map(|count| count.unwrap_or(0)).collect(),
             status_codes,
-            errors: serde_json::from_value(record.errors).unwrap_or_default(),
-            retry_errors: serde_json::from_value(record.retry_errors).unwrap_or_default(),
-            error_snapshots: BTreeMap::new(),
-            retry_error_snapshots: BTreeMap::new(),
+            errors,
+            retry_errors,
+            error_snapshots,
+            retry_error_snapshots,
         };
         let mut times = self.times.lock();
         // Rebased so the runtime continues from where the saved run was.
@@ -615,7 +655,8 @@ impl PersistedState for Statistics {
     /// Restores a record written by crawlee-rs or Crawlee for JS (3 or later). A record missing any field is
     /// discarded whole with a warning, starting from scratch, as statistics are bookkeeping and not
     /// worth failing a crawl over (JS `#deserializeState`). Error groups are kept only if they have
-    /// the flat shape crawlee-rs writes (JS groups errors differently).
+    /// the flat shape crawlee-rs writes, with the leaves of JS (`{ count, firstErrorHtmlUrl }`) or
+    /// the plain counts of earlier versions (JS groups errors differently).
     fn restore(&self, record: Value) -> Result<(), BoxError> {
         if let Err(err) = self.restore_record(record.clone()) {
             tracing::warn!(
@@ -691,6 +732,7 @@ pub struct FinalStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
     #[serde(default, rename_all = "camelCase")]
@@ -745,6 +787,44 @@ mod tests {
             requests_failed: u64,
         }
         let _ = Statistics::new().with_state_extension(|| Clash { requests_failed: 0 });
+    }
+
+    #[test]
+    fn error_groups_are_saved_with_the_leaves_of_js() {
+        let stats = Statistics::with_id("x").with_save_error_snapshots(true);
+        assert!(stats.record_error("Price not found"));
+        assert!(!stats.record_error("Price not found"));
+        stats.set_error_snapshot(false, "Price not found", "file:///snap.html".into());
+        stats.record_retry("timeout 5");
+        let record = stats.to_record();
+        assert_eq!(
+            record["errors"],
+            json!({ "Price not found": { "count": 2, "firstErrorHtmlUrl": "file:///snap.html" } })
+        );
+        assert_eq!(record["retryErrors"], json!({ "timeout _": { "count": 1 } }));
+
+        let restored = Statistics::with_id("x");
+        restored.restore(record).unwrap();
+        let snapshot = restored.snapshot();
+        assert_eq!(snapshot.errors["Price not found"], 2);
+        assert_eq!(snapshot.error_snapshots["Price not found"], "file:///snap.html");
+        assert_eq!(snapshot.retry_errors["timeout _"], 1);
+    }
+
+    #[test]
+    fn error_groups_of_earlier_records_are_read() {
+        let stats = Statistics::with_id("x");
+        stats.record_error("boom");
+        let mut record = stats.to_record();
+        // Earlier versions saved plain counts.
+        record["errors"] = json!({ "boom": 3 });
+        // Crawlee for JS saves a tree, which is dropped.
+        record["retryErrors"] = json!({ "undefined": { "Error": { "at x": { "boom": { "count": 1 } } } } });
+        let restored = Statistics::with_id("x");
+        restored.restore(record).unwrap();
+        let snapshot = restored.snapshot();
+        assert_eq!(snapshot.errors["boom"], 3);
+        assert!(snapshot.retry_errors.is_empty());
     }
 
     #[test]
