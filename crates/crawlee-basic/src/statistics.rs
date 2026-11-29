@@ -4,22 +4,37 @@
 //! `CRAWLEE_CRAWLER_STATISTICS_{id}` in the default key-value store, in the record format of
 //! Crawlee for JS, and picks it up again when a crawl resumes.
 
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use crawlee_core::recoverable_state::{BoxError, PersistedState};
-use parking_lot::Mutex;
+use crawlee_core::storage::backend::StorageIdentifier;
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
+
+/// How often the statistics are logged by default (`logIntervalSecs`).
+const DEFAULT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Live counters, updated concurrently by request tasks.
-#[derive(Debug)]
+///
+/// The options of `StatisticsOptions` in Crawlee for JS are set with the `with_*` methods; give the
+/// instance to a crawler with
+/// [`BasicCrawlerBuilder::statistics`](crate::BasicCrawlerBuilder::statistics).
 pub struct Statistics {
     id: String,
     /// Set by [`with_persist_state_key`](Self::with_persist_state_key).
     persist_state_key: Option<String>,
+    log_interval: Duration,
+    log_message: String,
+    persistence_enabled: bool,
+    key_value_store: StorageIdentifier,
+    /// Custom fields (`stateExtension`).
+    extension: Option<Box<dyn ExtensionState>>,
     times: Mutex<Times>,
     /// The instance start was taken from a saved record, so `start()` keeps it.
     restored: AtomicBool,
@@ -55,6 +70,57 @@ struct Detail {
 impl Default for Statistics {
     fn default() -> Self {
         Statistics::with_id("0")
+    }
+}
+
+impl std::fmt::Debug for Statistics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Statistics")
+            .field("id", &self.id)
+            .field("persist_state_key", &self.persist_state_key())
+            .field("log_interval", &self.log_interval)
+            .field("log_message", &self.log_message)
+            .field("persistence_enabled", &self.persistence_enabled)
+            .field("key_value_store", &self.key_value_store)
+            .field("state_extension", &self.extension.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The custom fields of [`Statistics::with_state_extension`], whatever their type.
+trait ExtensionState: Send + Sync {
+    /// The fields, as they go into the record.
+    fn fields(&self) -> Map<String, Value>;
+    /// Restores the fields from the whole record.
+    fn restore(&self, record: &Value) -> Result<(), BoxError>;
+    fn reset(&self);
+    fn as_any(&self) -> &dyn Any;
+}
+
+struct Extension<T> {
+    value: Mutex<T>,
+    default: Box<dyn Fn() -> T + Send + Sync>,
+}
+
+impl<T: Serialize + DeserializeOwned + Send + 'static> ExtensionState for Extension<T> {
+    fn fields(&self) -> Map<String, Value> {
+        match serde_json::to_value(&*self.value.lock()) {
+            Ok(Value::Object(fields)) => fields,
+            _ => Map::new(),
+        }
+    }
+
+    fn restore(&self, record: &Value) -> Result<(), BoxError> {
+        *self.value.lock() = T::deserialize(record)?;
+        Ok(())
+    }
+
+    fn reset(&self) {
+        *self.value.lock() = (self.default)();
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
     }
 }
 
@@ -151,6 +217,11 @@ impl Statistics {
         Statistics {
             id: id.into(),
             persist_state_key: None,
+            log_interval: DEFAULT_LOG_INTERVAL,
+            log_message: "Statistics".to_owned(),
+            persistence_enabled: true,
+            key_value_store: StorageIdentifier::Default,
+            extension: None,
             times: Mutex::new(Times::default()),
             restored: AtomicBool::new(false),
             succeeded: AtomicU64::new(0),
@@ -179,6 +250,101 @@ impl Statistics {
     /// The key the statistics are saved under.
     pub fn persist_state_key(&self) -> String {
         self.persist_state_key.clone().unwrap_or_else(|| format!("CRAWLEE_CRAWLER_STATISTICS_{}", self.id))
+    }
+
+    /// How often a crawler using these statistics logs them (`logIntervalSecs`, 60 s).
+    pub fn with_log_interval(mut self, interval: Duration) -> Self {
+        self.log_interval = interval;
+        self
+    }
+
+    pub fn log_interval(&self) -> Duration {
+        self.log_interval
+    }
+
+    /// The message the statistics are logged with (`logMessage`): `"Statistics"`, and
+    /// `"<crawler> request statistics:"` for the crawler's own.
+    pub fn with_log_message(mut self, message: impl Into<String>) -> Self {
+        self.log_message = message.into();
+        self
+    }
+
+    pub fn log_message(&self) -> &str {
+        &self.log_message
+    }
+
+    /// Off, the statistics are neither restored nor saved (`persistenceOptions.enable`).
+    pub fn with_persistence_enabled(mut self, enabled: bool) -> Self {
+        self.persistence_enabled = enabled;
+        self
+    }
+
+    pub fn persistence_enabled(&self) -> bool {
+        self.persistence_enabled
+    }
+
+    /// The key-value store the statistics are saved to (`keyValueStore`), the default one unless
+    /// set.
+    pub fn with_key_value_store(mut self, store: StorageIdentifier) -> Self {
+        self.key_value_store = store;
+        self
+    }
+
+    pub fn key_value_store(&self) -> &StorageIdentifier {
+        &self.key_value_store
+    }
+
+    /// Tracks custom fields alongside the built-in ones (`stateExtension`): the fields of `T`,
+    /// starting from `default()`. They are saved in the same record, restored with the rest
+    /// (from the whole record, so add `#[serde(default)]` for fields a record may lack) and reset
+    /// with the rest. Read and change them with [`state_extension`](Self::state_extension).
+    ///
+    /// A record whose fields do not deserialize into `T` costs only the custom fields their
+    /// saved values: they start from `default()`, with a warning.
+    ///
+    /// ```
+    /// use crawlee_basic::statistics::Statistics;
+    /// use serde::{Deserialize, Serialize};
+    ///
+    /// #[derive(Default, Serialize, Deserialize)]
+    /// #[serde(default, rename_all = "camelCase")]
+    /// struct Products {
+    ///     products_found: u64,
+    /// }
+    ///
+    /// let statistics = Statistics::with_id("shop").with_state_extension(Products::default);
+    /// statistics.state_extension::<Products>().unwrap().products_found += 1;
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// If `T` does not serialize to an object, or one of its fields has the name of a built-in
+    /// one, as Crawlee for JS throws.
+    pub fn with_state_extension<T>(mut self, default: impl Fn() -> T + Send + Sync + 'static) -> Self
+    where
+        T: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let value = default();
+        let Ok(Value::Object(fields)) = serde_json::to_value(&value) else {
+            panic!("The custom statistics fields must serialize to an object");
+        };
+        let built_in = self.to_record();
+        for key in fields.keys() {
+            assert!(
+                built_in.get(key).is_none(),
+                "The custom statistics field `{key}` collides with a built-in one - it would shadow the value the \
+                 crawler tracks. Rename it in `stateExtension`."
+            );
+        }
+        self.extension = Some(Box::new(Extension { value: Mutex::new(value), default: Box::new(default) }));
+        self
+    }
+
+    /// The custom fields of [`with_state_extension`](Self::with_state_extension), locked; `None`
+    /// without them, or when they are not a `T`.
+    pub fn state_extension<T: 'static>(&self) -> Option<MappedMutexGuard<'_, T>> {
+        let extension = self.extension.as_ref()?.as_any().downcast_ref::<Extension<T>>()?;
+        Some(MutexGuard::map(extension.value.lock(), |value| value))
     }
 
     pub fn start(&self) {
@@ -399,7 +565,11 @@ impl Statistics {
 
 impl PersistedState for Statistics {
     fn to_record(&self) -> Value {
-        serde_json::to_value(self.record()).unwrap_or_default()
+        let mut record = serde_json::to_value(self.record()).unwrap_or_default();
+        if let (Some(extension), Value::Object(record)) = (&self.extension, &mut record) {
+            record.extend(extension.fields());
+        }
+        record
     }
 
     /// Restores a record written by crawlee-rs or Crawlee for JS (3 or later). A record missing any field is
@@ -407,12 +577,23 @@ impl PersistedState for Statistics {
     /// worth failing a crawl over (JS `#deserializeState`). Error groups are kept only if they have
     /// the flat shape crawlee-rs writes (JS groups errors differently).
     fn restore(&self, record: Value) -> Result<(), BoxError> {
-        if let Err(err) = self.restore_record(record) {
+        if let Err(err) = self.restore_record(record.clone()) {
             tracing::warn!(
                 persist_state_key = %self.persist_state_key(),
                 "Received invalid state from Key-value store, starting the statistics from scratch: {err}"
             );
             self.reset();
+            return Ok(());
+        }
+        if let Some(extension) = &self.extension
+            && let Err(err) = extension.restore(&record)
+        {
+            // A corrupt custom field is no reason to throw away the crawler's.
+            tracing::warn!(
+                persist_state_key = %self.persist_state_key(),
+                "Received invalid custom statistics fields from Key-value store, starting those from scratch: {err}"
+            );
+            extension.reset();
         }
         Ok(())
     }
@@ -433,6 +614,9 @@ impl PersistedState for Statistics {
         *self.detail.lock() = Detail::default();
         *self.times.lock() = Times::default();
         self.restored.store(false, Ordering::Release);
+        if let Some(extension) = &self.extension {
+            extension.reset();
+        }
     }
 }
 
@@ -462,6 +646,70 @@ pub struct FinalStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+    #[serde(default, rename_all = "camelCase")]
+    struct Products {
+        products_found: u64,
+        last_category: Option<String>,
+    }
+
+    #[test]
+    fn custom_fields_are_saved_restored_and_reset_with_the_rest() {
+        let stats = Statistics::with_id("x").with_state_extension(Products::default);
+        stats.record_success(Duration::from_millis(5), 0);
+        {
+            let mut products = stats.state_extension::<Products>().unwrap();
+            products.products_found = 3;
+            products.last_category = Some("tea".into());
+        }
+        assert!(stats.state_extension::<u32>().is_none(), "another type");
+        let record = stats.to_record();
+        assert_eq!(record["productsFound"], 3);
+        assert_eq!(record["lastCategory"], "tea");
+        assert_eq!(record["requestsSucceeded"], 1);
+
+        let restored = Statistics::with_id("x").with_state_extension(Products::default);
+        restored.restore(record.clone()).unwrap();
+        assert_eq!(restored.requests_succeeded(), 1);
+        assert_eq!(
+            *restored.state_extension::<Products>().unwrap(),
+            Products { products_found: 3, last_category: Some("tea".into()) }
+        );
+
+        // Invalid custom fields cost only themselves.
+        let mut corrupt = record;
+        corrupt["productsFound"] = serde_json::json!("many");
+        let restored =
+            Statistics::with_id("x").with_state_extension(|| Products { products_found: 7, ..Default::default() });
+        restored.restore(corrupt).unwrap();
+        assert_eq!(restored.requests_succeeded(), 1);
+        assert_eq!(restored.state_extension::<Products>().unwrap().products_found, 7);
+
+        restored.state_extension::<Products>().unwrap().products_found = 9;
+        restored.reset();
+        assert_eq!(restored.state_extension::<Products>().unwrap().products_found, 7);
+    }
+
+    #[test]
+    #[should_panic(expected = "The custom statistics field `requestsFailed` collides with a built-in one")]
+    fn custom_fields_may_not_shadow_built_in_ones() {
+        #[derive(Serialize, Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Clash {
+            requests_failed: u64,
+        }
+        let _ = Statistics::new().with_state_extension(|| Clash { requests_failed: 0 });
+    }
+
+    #[test]
+    fn options_have_the_defaults_of_crawlee() {
+        let stats = Statistics::new();
+        assert_eq!(stats.log_interval(), Duration::from_secs(60));
+        assert_eq!(stats.log_message(), "Statistics");
+        assert!(stats.persistence_enabled());
+        assert_eq!(stats.key_value_store(), &StorageIdentifier::Default);
+    }
 
     #[test]
     fn counts_and_groups() {

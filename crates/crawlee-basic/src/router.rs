@@ -14,6 +14,7 @@ use crate::errors::MissingRouteError;
 use crate::handler::{BoxFuture, RequestHandler};
 
 type Route<C> = Arc<dyn RequestHandler<C>>;
+type Middleware<C> = Arc<dyn Fn(C) -> BoxFuture<anyhow::Result<C>> + Send + Sync>;
 
 /// Dispatches requests to handlers by label, falling back to the default handler.
 ///
@@ -41,11 +42,12 @@ pub struct Router<C> {
     default: Option<Route<C>>,
     /// Handler timeouts of the routes that override the crawler's.
     timeouts: HashMap<Option<String>, Duration>,
+    middlewares: Vec<Middleware<C>>,
 }
 
 impl<C> Default for Router<C> {
     fn default() -> Self {
-        Router { routes: HashMap::new(), default: None, timeouts: HashMap::new() }
+        Router { routes: HashMap::new(), default: None, timeouts: HashMap::new(), middlewares: Vec::new() }
     }
 }
 
@@ -125,6 +127,29 @@ impl<C: CrawlingContext> Router<C> {
         })
     }
 
+    /// Runs `middleware` before the handler of every request (`router.use()`), in the order they
+    /// were added. A middleware gets the context and hands it on, possibly changed; an error fails
+    /// the request without running the handler. The route is chosen by the label the request had
+    /// before the middlewares ran, as in Crawlee for JS.
+    ///
+    /// ```
+    /// use crawlee_basic::{BasicContext, Router};
+    ///
+    /// let mut router = Router::<BasicContext>::new();
+    /// router.use_middleware(|ctx: BasicContext| async move {
+    ///     tracing::info!("Handling {}", ctx.request().url);
+    ///     Ok(ctx)
+    /// });
+    /// ```
+    pub fn use_middleware<F, Fut>(&mut self, middleware: F) -> &mut Self
+    where
+        F: Fn(C) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<C>> + Send + 'static,
+    {
+        self.middlewares.push(Arc::new(move |ctx| Box::pin(middleware(ctx))));
+        self
+    }
+
     fn route_for(&self, label: Option<&str>) -> Result<&Route<C>, MissingRouteError> {
         label
             .and_then(|label| self.routes.get(label))
@@ -135,10 +160,22 @@ impl<C: CrawlingContext> Router<C> {
 
 impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
     fn handle(&self, ctx: C) -> BoxFuture<anyhow::Result<()>> {
-        match self.route_for(ctx.basic().request().label()) {
-            Ok(route) => route.handle(ctx),
-            Err(err) => Box::pin(async move { Err(err.into()) }),
+        let route = self.route_for(ctx.basic().request().label()).cloned();
+        if self.middlewares.is_empty() {
+            return match route {
+                Ok(route) => route.handle(ctx),
+                Err(err) => Box::pin(async move { Err(err.into()) }),
+            };
         }
+        let middlewares = self.middlewares.clone();
+        Box::pin(async move {
+            let mut ctx = ctx;
+            for middleware in middlewares {
+                ctx = middleware(ctx).await?;
+            }
+            // A missing route fails only after the middlewares ran, as in JS.
+            route?.handle(ctx).await
+        })
     }
 
     /// The route's timeout; a label without a route of its own gets the default route's.

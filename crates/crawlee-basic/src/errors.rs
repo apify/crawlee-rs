@@ -1,6 +1,8 @@
 //! How the crawler classifies handler errors.
 
-use crawlee_core::errors::{CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError};
+use crawlee_core::errors::{
+    AfterCommitError, CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError,
+};
 
 /// No route matches the request's label and there is no default route. Like in Crawlee for JS,
 /// this is a critical error: it stops the crawl, because every such request would fail.
@@ -102,7 +104,8 @@ impl ErrorKind {
             if cause.is::<SessionError>() {
                 return ErrorKind::Session;
             }
-            if cause.is::<NonRetryableError>() || cause.is::<NavigationSkippedError>() {
+            if cause.is::<NonRetryableError>() || cause.is::<NavigationSkippedError>() || cause.is::<AfterCommitError>()
+            {
                 return ErrorKind::NonRetryable;
             }
             if cause.is::<RetryRequestError>() {
