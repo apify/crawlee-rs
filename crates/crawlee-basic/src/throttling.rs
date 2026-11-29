@@ -25,7 +25,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use futures::future::BoxFuture;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
@@ -143,7 +142,7 @@ struct Inner {
 pub struct ThrottlingRequestManager(Arc<Shared>);
 
 /// Opens the manager a [`ThrottlingRequestManager`] wraps, on first use (`inner` as a factory).
-pub type InnerFactory = Arc<dyn Fn() -> BoxFuture<'static, StorageResult<Arc<dyn RequestManager>>> + Send + Sync>;
+pub type InnerFactory = crawlee_core::RequestManagerFactory;
 
 /// The state of a [`ThrottlingRequestManager`], shared with its background batches.
 struct Shared {
@@ -610,11 +609,6 @@ impl RequestManager for ThrottlingRequestManager {
         manager.extend_request_processing_time(request, by).await
     }
 
-    /// Nothing can be fetched right now: held-back and stalled domains count as empty.
-    async fn is_empty(&self) -> StorageResult<bool> {
-        Ok(self.check_readiness().await? != RequestSourceStatus::Ready)
-    }
-
     /// Ready when the inner manager or a domain that is not held back has a request; otherwise
     /// waiting until the earliest held-back domain with work left may be fetched again; otherwise
     /// stalled when a domain rate-limited every request for longer than `max_domain_stall`, and
@@ -741,20 +735,6 @@ impl RequestManager for ThrottlingRequestManager {
             Some(inner) => inner.set_expected_request_processing_time(duration).await,
             None => Ok(()),
         }
-    }
-
-    /// The earliest moment a held-back domain with a queue may be fetched from again.
-    fn ready_at(&self) -> Option<std::time::Instant> {
-        let state = self.0.state.lock();
-        let now = now_millis();
-        let until = state
-            .states
-            .iter()
-            .filter(|(domain, _)| state.queues.contains_key(*domain))
-            .map(|(_, domain_state)| domain_state.throttled_until())
-            .filter(|until| *until > now)
-            .min()?;
-        Some(std::time::Instant::now() + Duration::from_millis(u64::try_from(until - now).unwrap_or(0)))
     }
 
     fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {

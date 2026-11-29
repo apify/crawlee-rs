@@ -7,6 +7,8 @@
 
 use std::sync::Arc;
 
+use anyhow::Context as _;
+
 use crawlee::http_client::{HttpClient, RedirectingClient, ReqwestTransport};
 use crawlee::{HttpContext, HttpCrawler, Services};
 use crawlee_impit::{Browser, ImpitTransport};
@@ -16,7 +18,7 @@ async fn fingerprint(name: &str, client: Arc<dyn HttpClient>) -> anyhow::Result<
         .services(Services::in_memory())
         .http_client(client)
         .request_handler(|ctx: HttpContext| async move {
-            let info: serde_json::Value = ctx.json()?;
+            let info: serde_json::Value = ctx.json()?.context("not a JSON response")?;
             ctx.push_data(&serde_json::json!({
                 "ja4": info["tls"]["ja4"],
                 "akamai_h2": info["http2"]["akamai_fingerprint_hash"],

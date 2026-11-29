@@ -21,6 +21,7 @@ use crate::events::{EventKind, EventManager};
 use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
+use crate::storage::request_loader::RequestSourceStatus;
 
 /// Source and sink of requests for a crawler. [`RequestQueue`] is the default implementation;
 /// other request sources (lists, sitemaps, per-domain throttling) implement it as well.
@@ -50,10 +51,21 @@ pub trait RequestManager: Send + Sync {
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>>;
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>>;
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>>;
-    /// No request can be fetched right now.
-    async fn is_empty(&self) -> StorageResult<bool>;
-    /// All work is done: nothing pending, nothing in progress.
-    async fn is_finished(&self) -> StorageResult<bool>;
+    /// Whether a request can be fetched now, later, never, or all work is done
+    /// (`checkReadiness`, the one readiness method of `IRequestManager` in JS). A manager that
+    /// holds requests back reports when they are ready in [`Waiting`](RequestSourceStatus::Waiting),
+    /// and one that can stall reports it here.
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus>;
+    /// No request can be fetched right now: [`check_readiness`](Self::check_readiness) is not
+    /// `Ready`.
+    async fn is_empty(&self) -> StorageResult<bool> {
+        Ok(self.check_readiness().await? != RequestSourceStatus::Ready)
+    }
+    /// All work is done, nothing pending and nothing in progress:
+    /// [`check_readiness`](Self::check_readiness) is `Finished`.
+    async fn is_finished(&self) -> StorageResult<bool> {
+        Ok(self.check_readiness().await? == RequestSourceStatus::Finished)
+    }
     async fn handled_count(&self) -> StorageResult<u64>;
     /// Requests ever added, handled ones included (`getTotalCount`). A manager that cannot tell
     /// returns 0.
@@ -72,27 +84,6 @@ pub trait RequestManager: Send + Sync {
     /// handler that asked for more time. `false` when the manager holds no lock.
     async fn extend_request_processing_time(&self, _request: &Request, _by: Duration) -> StorageResult<bool> {
         Ok(false)
-    }
-
-    /// Whether a request can be fetched now, later, never, or all work is done
-    /// (`checkReadiness`). By default, from [`is_empty`](Self::is_empty),
-    /// [`is_finished`](Self::is_finished) and [`ready_at`](Self::ready_at); a manager that can
-    /// stall reports it here.
-    async fn check_readiness(&self) -> StorageResult<super::request_loader::RequestSourceStatus> {
-        use super::request_loader::RequestSourceStatus;
-        if !self.is_empty().await? {
-            return Ok(RequestSourceStatus::Ready);
-        }
-        if self.is_finished().await? {
-            return Ok(RequestSourceStatus::Finished);
-        }
-        Ok(RequestSourceStatus::Waiting { ready_at: self.ready_at() })
-    }
-    /// When a manager that has nothing to fetch now (see [`is_empty`](Self::is_empty)) will have
-    /// a request ready, if it knows: for example when a held-back domain may be fetched again. The
-    /// crawler wakes up then instead of waiting for its next check (`readyAt` of `checkReadiness`).
-    fn ready_at(&self) -> Option<std::time::Instant> {
-        None
     }
     /// Offers a pacing signal (a 429, a crawl delay). Returns `true` when the manager paces the
     /// requests it covers; a plain queue does not, and returns `false`.
@@ -701,6 +692,16 @@ impl RequestManager for RequestQueue {
             return Ok(false);
         }
         self.backend.is_finished().await
+    }
+
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
+        if !self.is_empty().await? {
+            return Ok(RequestSourceStatus::Ready);
+        }
+        if self.is_finished().await? {
+            return Ok(RequestSourceStatus::Finished);
+        }
+        Ok(RequestSourceStatus::Waiting { ready_at: None })
     }
 
     async fn handled_count(&self) -> StorageResult<u64> {

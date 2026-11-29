@@ -176,7 +176,10 @@ impl<C: CrawlingContext> Router<C> {
 
 impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
     fn handle(&self, ctx: C) -> BoxFuture<anyhow::Result<()>> {
-        let route = self.route_for(ctx.basic().request().label()).cloned();
+        let request = ctx.basic().request();
+        let label = request.label();
+        tracing::debug!(label, url = request.loaded_url.as_deref().unwrap_or(&request.url), "Page opened.");
+        let route = self.route_for(label).cloned();
         if self.middlewares.is_empty() {
             return match route {
                 Ok(route) => route.handle(ctx),

@@ -1,7 +1,7 @@
 //! `HtmlCrawler` with a router, the counterpart of Crawlee's `cheerio-ts` template.
 //!
-//! The start page enqueues every page of the site as a `detail` page; detail pages are scraped
-//! (title, meta description, headings). Results are saved to `storage/results.json`.
+//! The start page enqueues every page of the site as a `detail` page; the title of each detail page
+//! is saved to the default dataset (`storage/datasets/default`).
 //!
 //! Run it with `cargo run` (set `START_URL` to crawl another site).
 
@@ -32,7 +32,5 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     crawler.run([start_url]).await?;
-    let saved = crawler.export_data("storage/results.json").await?;
-    tracing::info!("Saved {saved} items to storage/results.json");
     Ok(())
 }

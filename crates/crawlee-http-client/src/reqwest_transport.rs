@@ -170,7 +170,7 @@ impl ReqwestTransport {
         let tls = if options.ignore_tls_errors { insecure_tls_config()? } else { tls_config()? };
         builder = builder.tls_backend_preconfigured(tls.clone());
         // Without an explicit proxy, the system proxy settings (`HTTPS_PROXY`, `NO_PROXY`, ...)
-        // apply, as with curl.
+        // apply, as with curl, and as with impit, the default client of Crawlee for JS.
         if let Some(proxy) = &options.proxy_url {
             builder = builder
                 .proxy(reqwest::Proxy::all(proxy.as_str()).map_err(|err| HttpClientError::Proxy(err.to_string()))?);
@@ -287,6 +287,16 @@ mod tests {
             )
             .route("/big", get(|| async { "x".repeat(10_000) }))
             .route(
+                "/zstd",
+                get(|headers: http::HeaderMap| async move {
+                    let accepted = headers.get("accept-encoding").and_then(|v| v.to_str().ok()).unwrap_or_default();
+                    assert!(accepted.contains("zstd"), "{accepted}");
+                    // A zstd frame holding "hi" in one raw block.
+                    let frame: &[u8] = &[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x02, 0x11, 0x00, 0x00, b'h', b'i'];
+                    ([("content-encoding", "zstd")], frame).into_response()
+                }),
+            )
+            .route(
                 "/slow",
                 get(|| async {
                     // The headers and a first chunk now, the rest never.
@@ -388,6 +398,11 @@ mod tests {
         assert_eq!(response.url.path(), "/landing");
         assert_eq!(response.body, Bytes::from(format!("ua={DEFAULT_USER_AGENT}")));
         assert_eq!(jar.cookie_header(&base).as_deref(), Some("visited=yes"));
+
+        // zstd is decoded, as by the default client of Crawlee for JS.
+        let response =
+            client.send_request(HttpRequest::get(base.join("/zstd").unwrap()), &SendOptions::default()).await.unwrap();
+        assert_eq!(response.body, Bytes::from_static(b"hi"));
 
         let err = client
             .send_request(

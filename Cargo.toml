@@ -43,7 +43,7 @@ psl = "2"
 quick-xml = "0.42"
 rand = "0.9"
 regex = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "socks"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd", "socks"] }
 # The TLS configuration reqwest builds, made once and shared by every client (see crawlee-http-client).
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 # The range of reqwest, so that both use one version.

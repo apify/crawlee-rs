@@ -62,11 +62,8 @@ impl RequestManager for LockExtensions {
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn is_empty(&self) -> StorageResult<bool> {
-        self.0.is_empty().await
-    }
-    async fn is_finished(&self) -> StorageResult<bool> {
-        self.0.is_finished().await
+    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
     }
     async fn handled_count(&self) -> StorageResult<u64> {
         self.0.handled_count().await

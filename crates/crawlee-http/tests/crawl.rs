@@ -314,7 +314,7 @@ async fn request_bodies_and_cookie_headers_as_in_js() {
         .request_handler(move |ctx: HttpContext| {
             let out = out.clone();
             async move {
-                let echoed: Value = ctx.json()?;
+                let echoed: Value = ctx.json()?.expect("a JSON response");
                 out.lock().insert(ctx.request().label().unwrap_or_default().to_owned(), echoed);
                 Ok(())
             }
@@ -453,7 +453,7 @@ async fn typed_json_legacy_charsets_and_cookies() {
         .max_request_retries(0)
         .request_handler(|ctx: HtmlContext| async move {
             if ctx.content_type().is_json() {
-                let listing: Listing = ctx.json()?;
+                let listing: Listing = ctx.json()?.expect("a JSON response");
                 for item in listing.items {
                     ctx.push_data(&json!({ "id": item.id, "name": item.name }))?;
                 }
@@ -731,4 +731,26 @@ async fn dom_crawler_with_a_parser_of_its_own() {
     assert_eq!(stats.requests_succeeded, 1);
     let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
     assert_eq!(items, [json!({ "anchors": 6, "links": 6 })]);
+}
+
+/// `ctx.json()` parses only `application/json`, as the `json` getter of JS is `null` otherwise.
+#[tokio::test]
+async fn json_is_none_for_other_types() {
+    let (addr, _hits) = serve().await;
+    let crawler = HttpCrawler::builder()
+        .services(Services::in_memory())
+        .request_handler(|ctx: HttpContext| async move {
+            let parsed = ctx.json::<Value>()?;
+            ctx.push_data(&json!({ "type": ctx.content_type().mime, "parsed": parsed.is_some() }))?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/page/start"), format!("http://{addr}/api/items")]).await.unwrap();
+    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    items.sort_by_key(|item| item["type"].as_str().unwrap_or_default().to_owned());
+    assert_eq!(
+        items,
+        [json!({ "type": "application/json", "parsed": true }), json!({ "type": "text/html", "parsed": false })]
+    );
 }

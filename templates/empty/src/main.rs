@@ -36,6 +36,5 @@ async fn main() -> anyhow::Result<()> {
         .build()?;
 
     crawler.run([start_url]).await?;
-    crawler.export_data("storage/results.json").await?;
     Ok(())
 }
