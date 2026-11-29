@@ -410,16 +410,18 @@ impl RequestQueue {
         &self.backend
     }
 
+    /// Adds one request. Fails with [`StorageError::InvalidArgument`] when the backend rejects it
+    /// (reports it as unprocessed), as it does with malformed request data. Crawlee for JS returns
+    /// a result without an id there, which reads as "added".
     pub async fn add_request(&self, request: impl Into<Request>, forefront: bool) -> StorageResult<ProcessedRequest> {
         let request = request.into();
-        let unique_key = request.unique_key.clone();
+        let (url, unique_key) = (request.url.clone(), request.unique_key.clone());
         let mut result = self.add_requests(vec![request], forefront).await?;
-        Ok(result.processed_requests.pop().unwrap_or(ProcessedRequest {
-            request_id: unique_key_to_request_id(&unique_key),
-            unique_key,
-            was_already_present: true,
-            was_already_handled: false,
-        }))
+        result.processed_requests.pop().ok_or_else(|| {
+            StorageError::InvalidArgument(format!(
+                "the request queue rejected the request {url} (unique key {unique_key})"
+            ))
+        })
     }
 
     pub async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>> {
@@ -736,12 +738,19 @@ mod tests {
         inner: Arc<dyn RequestQueueBackend>,
         batches: Mutex<Vec<Vec<String>>>,
         expected_times: Mutex<Vec<Duration>>,
+        /// Reports every request as unprocessed, as a backend rejecting malformed data does.
+        reject: std::sync::atomic::AtomicBool,
     }
 
     impl RecordingBackend {
         async fn new(storage: &MemoryStorageBackend) -> Arc<Self> {
             let inner = storage.create_request_queue_backend(&StorageIdentifier::Default).await.unwrap();
-            Arc::new(RecordingBackend { inner, batches: Mutex::default(), expected_times: Mutex::default() })
+            Arc::new(RecordingBackend {
+                inner,
+                batches: Mutex::default(),
+                expected_times: Mutex::default(),
+                reject: Default::default(),
+            })
         }
     }
 
@@ -762,6 +771,17 @@ mod tests {
             forefront: bool,
         ) -> StorageResult<BatchAddRequestsResult> {
             self.batches.lock().push(requests.iter().map(|request| request.unique_key.clone()).collect());
+            if self.reject.load(Ordering::Relaxed) {
+                let unprocessed_requests = requests
+                    .into_iter()
+                    .map(|request| crate::storage::backend::UnprocessedRequest {
+                        unique_key: request.unique_key,
+                        url: request.url,
+                        method: Some(request.method),
+                    })
+                    .collect();
+                return Ok(BatchAddRequestsResult { processed_requests: Vec::new(), unprocessed_requests });
+            }
             self.inner.add_batch_of_requests(requests, forefront).await
         }
         async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>> {
@@ -790,6 +810,22 @@ mod tests {
             self.expected_times.lock().push(duration);
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_the_backend_rejects_is_an_error_not_already_present() {
+        let storage = MemoryStorageBackend::new();
+        let backend = RecordingBackend::new(&storage).await;
+        let queue = RequestQueue::from_backend(backend.clone());
+
+        backend.reject.store(true, Ordering::Relaxed);
+        let err = queue.add_request("https://example.com/a", false).await.unwrap_err();
+        assert!(matches!(err, StorageError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("https://example.com/a"), "{err}");
+
+        // Nothing was cached: once the backend takes it, the request is added.
+        backend.reject.store(false, Ordering::Relaxed);
+        assert!(!queue.add_request("https://example.com/a", false).await.unwrap().was_already_present);
     }
 
     #[tokio::test]
