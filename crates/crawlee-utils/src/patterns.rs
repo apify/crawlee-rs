@@ -15,7 +15,6 @@ use crate::minimatch::Minimatch;
 ///
 /// Regular expressions take the syntax of a JS `RegExp`, look-around and backreferences included
 /// (`fancy-regex`, which leaves patterns without them to the `regex` crate).
-
 #[derive(Clone, Debug)]
 pub enum UrlPattern {
     Glob(String),
