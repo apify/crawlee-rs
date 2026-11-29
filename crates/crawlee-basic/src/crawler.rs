@@ -35,6 +35,7 @@ use crate::robots::RobotsCache;
 use crate::session::{Session, SessionPool, SessionPoolOptions};
 use crate::statistics::{FinalStatistics, Statistics};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
 const MAYBE_RUN_INTERVAL: Duration = Duration::from_millis(500);
@@ -104,6 +105,51 @@ pub struct CrawlerOptions {
     /// Keep running when the queue is empty, waiting for more requests, until
     /// [`stop`](BasicCrawler::stop) is called (`keepAlive`).
     pub keep_alive: bool,
+    /// Whether the storage writes of a request handler are applied only when it succeeds, and how
+    /// requests it adds are treated (`transactionalStorage`).
+    pub transactional_storage: TransactionalStorage,
+}
+
+/// The storage writes of request handlers (`transactionalStorage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionalStorage {
+    /// Applied only when the handler succeeds, so a failed attempt leaves nothing behind and its
+    /// retry does not write twice (`true`, the default). The policy says when the requests it
+    /// adds are added: right away, or with the other writes.
+    Enabled(StorageWritePolicy),
+    /// Applied whatever the outcome (`false`): a failing handler keeps what it wrote. The writes
+    /// are made when the attempt ends rather than when they are called for, as the context's
+    /// write methods are synchronous; requests are added right away.
+    Disabled,
+}
+
+impl Default for TransactionalStorage {
+    fn default() -> Self {
+        TransactionalStorage::Enabled(StorageWritePolicy::default())
+    }
+}
+
+impl From<bool> for TransactionalStorage {
+    fn from(enabled: bool) -> Self {
+        if enabled { TransactionalStorage::default() } else { TransactionalStorage::Disabled }
+    }
+}
+
+impl From<StorageWritePolicy> for TransactionalStorage {
+    fn from(policy: StorageWritePolicy) -> Self {
+        TransactionalStorage::Enabled(policy)
+    }
+}
+
+impl TransactionalStorage {
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, TransactionalStorage::Enabled(_))
+    }
+
+    /// Whether the requests handlers add wait for the commit.
+    pub fn defers_requests(&self) -> bool {
+        matches!(self, TransactionalStorage::Enabled(StorageWritePolicy { request_queue: StorageWriteMode::Deferred }))
+    }
 }
 
 impl Default for CrawlerOptions {
@@ -122,6 +168,7 @@ impl Default for CrawlerOptions {
             respect_robots_txt: None,
             same_domain_delay: Duration::ZERO,
             keep_alive: false,
+            transactional_storage: TransactionalStorage::default(),
         }
     }
 }
@@ -360,6 +407,13 @@ where
     /// See [`CrawlerOptions::keep_alive`].
     pub fn keep_alive(mut self, keep_alive: bool) -> Self {
         self.options.keep_alive = keep_alive;
+        self
+    }
+
+    /// See [`CrawlerOptions::transactional_storage`]: `false`, or a [`StorageWritePolicy`] such as
+    /// `StorageWritePolicy { request_queue: StorageWriteMode::Deferred }`.
+    pub fn transactional_storage(mut self, transactional_storage: impl Into<TransactionalStorage>) -> Self {
+        self.options.transactional_storage = transactional_storage.into();
         self
     }
 
@@ -678,6 +732,7 @@ where
                     max_requests_per_crawl: inner.options.max_requests_per_crawl,
                     on_skipped_request: inner.on_skipped_request.clone(),
                     user_data_validator: inner.handler.user_data_validator(),
+                    transactional_storage: inner.options.transactional_storage,
                     send_request_timeout: inner.options.send_request_timeout,
                     requests_added: Notify::new(),
                     state_key: if inner.has_explicit_id {
@@ -1547,9 +1602,8 @@ where
         // the commit timeout of its own, as in JS.
         if result.is_ok() {
             result = scope.transaction.commit().await;
-        }
-        if result.is_err() {
-            scope.transaction.rollback();
+        } else {
+            self.end_failed_transaction(&scope).await;
         }
         let mut request = scope.take_returned().unwrap_or(snapshot);
 
@@ -1593,6 +1647,16 @@ where
         // pipeline in Crawlee for JS.
         scope.run_deferred_cleanups().await;
         outcome
+    }
+
+    /// Ends the transaction of a failed attempt: rolled back, or with transactional storage
+    /// disabled, committed, as the writes would have been applied as they were made.
+    async fn end_failed_transaction(&self, scope: &RequestScope) {
+        if self.inner.options.transactional_storage.is_enabled() {
+            scope.transaction.rollback();
+        } else if let Err(error) = scope.transaction.commit().await {
+            tracing::warn!("Failed to apply the storage writes of a failed request: {error:#}");
+        }
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -1881,11 +1945,11 @@ where
         let result = match outcome {
             Ok(Ok(())) => scope.transaction.commit().await,
             Ok(Err(err)) => {
-                scope.transaction.rollback();
+                self.end_failed_transaction(&scope).await;
                 Err(err)
             }
             Err(panic) => {
-                scope.transaction.rollback();
+                self.end_failed_transaction(&scope).await;
                 Err(panic_error(panic))
             }
         };

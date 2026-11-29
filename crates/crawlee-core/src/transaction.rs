@@ -38,6 +38,29 @@ type PendingValue = Option<(Bytes, String)>;
 type AfterCommit =
     Box<dyn FnOnce(Option<Arc<anyhow::Error>>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send>;
 
+/// Requests added when the transaction commits (the `deferred` request queue policy).
+type DeferredAdd = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send>;
+
+/// How a transaction treats requests added to a request queue (`StorageWriteMode`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StorageWriteMode {
+    /// Added right away, and not rolled back (`writeThrough`, the default): adds are deduplicated
+    /// by unique key, so a retry adds nothing twice, and the crawler sees new requests while the
+    /// handler still runs.
+    #[default]
+    WriteThrough,
+    /// Added when the transaction commits, and dropped on rollback (`deferred`): all or nothing,
+    /// at the cost of the crawler seeing the requests only once the handler finished.
+    Deferred,
+}
+
+/// The write mode of each kind of storage a transaction covers (`StorageWritePolicy`). Dataset
+/// and key-value store writes are always deferred.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageWritePolicy {
+    pub request_queue: StorageWriteMode,
+}
+
 /// How long a commit may take by default (`commitTimeoutMillis`).
 const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -45,6 +68,9 @@ const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 struct Journal {
     datasets: Vec<(Dataset, Vec<DatasetItem>)>,
     key_value: Vec<KeyValueWrite>,
+    /// Requests to add on commit, and their unique keys.
+    request_adds: Vec<DeferredAdd>,
+    deferred_requests: std::collections::HashSet<String>,
     after_commit: Vec<AfterCommit>,
 }
 
@@ -146,6 +172,24 @@ impl StorageTransaction {
         self.journal.lock().after_commit.push(Box::new(move |error| Box::pin(callback(error))));
     }
 
+    /// Adds requests when the transaction commits (the `deferred` policy): `add` runs after the
+    /// key-value store writes and before the dataset pushes, as in JS. `unique_keys` are the
+    /// requests it adds, which [`is_request_deferred`](Self::is_request_deferred) then reports.
+    pub fn defer_request_adds<F, Fut>(&self, unique_keys: impl IntoIterator<Item = String>, add: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let mut journal = self.journal.lock();
+        journal.deferred_requests.extend(unique_keys);
+        journal.request_adds.push(Box::new(move || Box::pin(add())));
+    }
+
+    /// Whether a request with `unique_key` is waiting for the commit to be added.
+    pub fn is_request_deferred(&self, unique_key: &str) -> bool {
+        self.journal.lock().deferred_requests.contains(unique_key)
+    }
+
     /// How long a commit may take (`commitTimeoutMillis`, 300 s); the crawler sets its internal
     /// timeout.
     pub fn set_commit_timeout(&self, timeout: Duration) {
@@ -154,7 +198,7 @@ impl StorageTransaction {
 
     pub fn is_empty(&self) -> bool {
         let journal = self.journal.lock();
-        journal.datasets.is_empty() && journal.key_value.is_empty()
+        journal.datasets.is_empty() && journal.key_value.is_empty() && journal.request_adds.is_empty()
     }
 
     pub fn view(&self) -> TransactionView {
@@ -186,7 +230,7 @@ impl StorageTransaction {
         let callbacks = std::mem::take(&mut journal.after_commit);
         let timeout = *self.commit_timeout.lock();
         let flushed = match tokio::time::timeout(timeout, Self::flush(journal)).await {
-            Ok(flushed) => flushed.map_err(anyhow::Error::from),
+            Ok(flushed) => flushed,
             Err(_) => Err(anyhow::anyhow!(
                 "Committing the storage transaction timed out after {} seconds.",
                 timeout.as_secs_f64()
@@ -217,7 +261,7 @@ impl StorageTransaction {
         }
     }
 
-    async fn flush(journal: Journal) -> StorageResult<()> {
+    async fn flush(journal: Journal) -> anyhow::Result<()> {
         let mut stores: Vec<(KeyValueStore, IndexMap<String, PendingValue>)> = Vec::new();
         for write in journal.key_value {
             let position = match stores.iter().position(|(store, _)| store.same_storage(&write.store)) {
@@ -248,6 +292,9 @@ impl StorageTransaction {
                     None => store.delete_record(&key).await?,
                 }
             }
+        }
+        for add in journal.request_adds {
+            add().await?;
         }
         for (dataset, items) in datasets {
             if !items.is_empty() {

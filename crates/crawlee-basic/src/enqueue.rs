@@ -9,7 +9,8 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use url::Url;
 
-use crawlee_core::Request;
+use crawlee_core::request::unique_key_to_request_id;
+use crawlee_core::{Request, StorageTransaction};
 use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use crawlee_utils::patterns::PatternError;
@@ -426,6 +427,87 @@ impl CrawlerShared {
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
     ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
+        let (accepted, mut skipped, request_limit) = self.filter_requests(requests, options).await?;
+        let result = self.add_accepted(accepted, options, request_limit).await?;
+        skipped.extend(result.requests_over_limit.iter().map(|request| (request.clone(), SkipReason::Limit)));
+        self.report_skipped_requests(&skipped, options, request_limit).await;
+        Ok((result, skipped))
+    }
+
+    /// [`add_requests_filtered`](Self::add_requests_filtered) under the `deferred` request queue
+    /// policy: the requests are filtered now and added when `transaction` commits, within the
+    /// `max_requests_per_crawl` budget left at the call. Until then they are reported as added,
+    /// with the ids their unique keys give, and as already present only when this transaction
+    /// already holds them (there is no lookup in the request manager).
+    pub(crate) async fn defer_requests_filtered(
+        self: &Arc<Self>,
+        requests: Vec<Request>,
+        options: &CrawlerAddRequestsOptions,
+        transaction: &StorageTransaction,
+    ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
+        let (accepted, skipped, request_limit) = self.filter_requests(requests, options).await?;
+        self.report_skipped_requests(&skipped, options, request_limit).await;
+        if accepted.is_empty() {
+            return Ok((AddRequestsBatchedResult::default(), skipped));
+        }
+
+        let mut seen = std::collections::HashSet::new();
+        let added_requests = accepted
+            .iter()
+            .map(|request| ProcessedRequest {
+                unique_key: request.unique_key.clone(),
+                request_id: unique_key_to_request_id(&request.unique_key),
+                was_already_present: transaction.is_request_deferred(&request.unique_key)
+                    || !seen.insert(request.unique_key.clone()),
+                was_already_handled: false,
+            })
+            .collect();
+        let keys: Vec<String> = accepted.iter().map(|request| request.unique_key.clone()).collect();
+        let (shared, options) = (self.clone(), options.clone());
+        transaction.defer_request_adds(keys, move || async move {
+            // Every batch is awaited: the commit is what adds them.
+            let options = CrawlerAddRequestsOptions { wait_for_all_requests_to_be_added: true, ..options };
+            let result = shared.add_accepted(accepted, &options, request_limit).await?;
+            let over_limit: Vec<(Request, SkipReason)> =
+                result.requests_over_limit.into_iter().map(|request| (request, SkipReason::Limit)).collect();
+            shared.report_skipped_requests(&over_limit, &options, request_limit).await;
+            Ok(())
+        });
+        let result = AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() };
+        Ok((result, skipped))
+    }
+
+    /// Adds the requests that passed the filters, in batches, within `request_limit`.
+    async fn add_accepted(
+        &self,
+        accepted: Vec<Request>,
+        options: &CrawlerAddRequestsOptions,
+        request_limit: Option<usize>,
+    ) -> anyhow::Result<AddRequestsBatchedResult> {
+        if accepted.is_empty() {
+            return Ok(AddRequestsBatchedResult::default());
+        }
+        let batched = AddRequestsBatchedOptions {
+            forefront: options.forefront,
+            wait_for_all_requests_to_be_added: options.wait_for_all_requests_to_be_added,
+            batch_size: options.batch_size,
+            wait_between_batches: options.wait_between_batches,
+            max_new_requests: request_limit,
+        };
+        let result = self.request_manager.add_requests_batched(accepted, batched).await?;
+        self.requests_added.notify_one();
+        Ok(result)
+    }
+
+    /// Fills in the labels and options of `requests`, and splits them into those that pass the
+    /// depth, patterns, strategy, robots.txt and transform, and those skipped. Also returns what
+    /// is left of the `max_requests_per_crawl` budget.
+    #[allow(clippy::type_complexity)]
+    async fn filter_requests(
+        &self,
+        requests: Vec<Request>,
+        options: &CrawlerAddRequestsOptions,
+    ) -> Result<(Vec<Request>, Vec<(Request, SkipReason)>, Option<usize>), EnqueueError> {
         let filter = UrlFilter::new(&options.include, &options.exclude)?;
         let request_limit = self.enqueued_request_limit(options.limit).await?;
         let strategy = options.strategy.unwrap_or(EnqueueStrategy::All);
@@ -491,26 +573,7 @@ impl CrawlerShared {
             }
             accepted.push(request);
         }
-
-        let batched = AddRequestsBatchedOptions {
-            forefront: options.forefront,
-            wait_for_all_requests_to_be_added: options.wait_for_all_requests_to_be_added,
-            batch_size: options.batch_size,
-            wait_between_batches: options.wait_between_batches,
-            max_new_requests: request_limit,
-        };
-        let result = if accepted.is_empty() {
-            AddRequestsBatchedResult::default()
-        } else {
-            let result =
-                self.request_manager.add_requests_batched(accepted, batched).await.map_err(anyhow::Error::from)?;
-            self.requests_added.notify_one();
-            result
-        };
-        skipped.extend(result.requests_over_limit.iter().map(|request| (request.clone(), SkipReason::Limit)));
-
-        self.report_skipped_requests(&skipped, options, request_limit).await;
-        Ok((result, skipped))
+        Ok((accepted, skipped, request_limit))
     }
 
     async fn report_skipped_requests(

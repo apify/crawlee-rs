@@ -574,7 +574,7 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
                         anyhow::bail!("could not notify");
                     }
                     Ok(())
-                });
+                })?;
                 Ok(())
             }
         })
@@ -723,6 +723,66 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
     let stats = crawler.run([good().unwrap()]).await.unwrap();
     assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn without_transactional_storage_a_failed_attempt_keeps_its_writes() {
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .transactional_storage(false)
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.push_data(&json!({ "attempt": ctx.request().retry_count }))?;
+            assert!(ctx.after_storage_commit(|_| async { Ok(()) }).is_err(), "no commit to wait for");
+            anyhow::bail!("boom")
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1);
+    // Both attempts wrote their item, as JS applies writes as they are made.
+    assert_eq!(items(&crawler).await, [json!({ "attempt": 0 }), json!({ "attempt": 1 })]);
+}
+
+#[tokio::test]
+async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
+    use crawlee_basic::{StorageWriteMode, StorageWritePolicy};
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let in_handler = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .transactional_storage(StorageWritePolicy { request_queue: StorageWriteMode::Deferred })
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                let url = ctx.request().url.clone();
+                seen.lock().push(url.clone());
+                if url.ends_with("/start") {
+                    let attempt = ctx.request().retry_count;
+                    let result = ctx
+                        .add_requests([format!("https://a.dev/child-{attempt}"), format!("https://a.dev/child-{attempt}")])
+                        .await?;
+                    let present: Vec<bool> = result.added_requests.iter().map(|added| added.was_already_present).collect();
+                    assert_eq!(present, [false, true], "the second is the same request");
+                    // Not in the queue before the commit.
+                    assert_eq!(ctx.request_manager().total_count().await?, 1);
+                    if attempt == 0 {
+                        anyhow::bail!("boom");
+                    }
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/start"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_retries), (2, 1));
+    let mut seen = seen.lock().clone();
+    seen.sort();
+    // The child of the failed attempt was never added.
+    assert_eq!(seen, ["https://a.dev/child-1", "https://a.dev/start", "https://a.dev/start"]);
 }
 
 #[tokio::test]

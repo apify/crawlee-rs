@@ -47,6 +47,8 @@ pub struct CrawlerShared {
     pub(crate) on_skipped_request: Option<SkippedRequestCallback>,
     /// Checks the `user_data` of the requests being added (typed routes).
     pub(crate) user_data_validator: Option<crate::handler::UserDataValidator>,
+    /// `transactionalStorage`.
+    pub(crate) transactional_storage: crate::crawler::TransactionalStorage,
     /// Timeout for `send_request` from handlers.
     pub send_request_timeout: Duration,
     /// Woken when requests are added, so an idle crawler picks them up immediately.
@@ -445,12 +447,22 @@ impl BasicContext {
     /// Runs `callback` once the commit of this attempt's storage writes was attempted
     /// (`afterStorageCommit`): with `None` when it succeeded, with the error when it failed. See
     /// [`StorageTransaction::after_commit`] for what a failing callback does.
-    pub fn after_storage_commit<F, Fut>(&self, callback: F)
+    ///
+    /// Fails with transactional storage disabled, as there is no commit then.
+    pub fn after_storage_commit<F, Fut>(&self, callback: F) -> anyhow::Result<()>
     where
         F: FnOnce(Option<Arc<anyhow::Error>>) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
+        if !self.scope.shared.transactional_storage.is_enabled() {
+            anyhow::bail!(
+                "afterStorageCommit() needs an active storage transaction, and there is none. With \
+                 `transactionalStorage: false` the request's writes are applied as they are made, so they throw at \
+                 the call site instead of at commit time."
+            );
+        }
         self.scope.transaction.after_commit(callback);
+        Ok(())
     }
 
     /// Adds requests to the crawler's queue right away (not transactionally, as in Crawlee for
@@ -492,6 +504,9 @@ impl BasicContext {
                 request
             })
             .collect();
+        if self.scope.shared.transactional_storage.defers_requests() {
+            return self.scope.shared.defer_requests_filtered(requests, options, &self.scope.transaction).await;
+        }
         self.scope.shared.add_requests_filtered(requests, options).await
     }
 
