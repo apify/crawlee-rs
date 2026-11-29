@@ -809,22 +809,12 @@ where
         }
     }
 
-    /// Ends the run now (`autoscaledPool.abort()`): no new request starts, and the running ones
-    /// are cancelled at their next `.await`, so [`run`](Self::run) returns without waiting for
-    /// them, as in JS (where they are left to the process exit). Their requests are not given back
-    /// to the queue, and requests still in the queue are left there. Returns right away;
-    /// [`teardown`](Self::teardown) does the same and waits until the run's state is saved.
-    pub fn abort(&self) {
-        match self.live_run() {
-            Some(run) => run.abort(),
-            None => tracing::warn!("Cannot abort a crawler that is not running."),
-        }
-    }
-
-    /// Ends the run in progress now, without waiting for the requests in flight (as
-    /// [`abort`](Self::abort)), and returns once the run is over: the session pool torn down, the
-    /// state saved and an owned event manager closed (`crawler.teardown()` in JS). To wait for the
-    /// running requests instead, use [`stop`](Self::stop). Without a run, there is nothing to do.
+    /// Ends the run in progress now, and returns once the run is over: the session pool torn down,
+    /// the state saved and an owned event manager closed (`crawler.teardown()` in JS). No new
+    /// request starts, and the running ones are cancelled at their next `.await`, without waiting
+    /// for them, as in JS (where they are left to the process exit). Their requests are not given
+    /// back to the queue, and requests still in the queue are left there. To let the running
+    /// requests finish instead, use [`stop`](Self::stop). Without a run, there is nothing to do.
     pub async fn teardown(&self) {
         let Some(run) = self.live_run() else { return };
         run.abort();

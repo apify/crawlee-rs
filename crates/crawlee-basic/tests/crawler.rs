@@ -1704,7 +1704,7 @@ async fn stop_lets_running_requests_finish_and_starts_no_more() {
 }
 
 #[tokio::test]
-async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
+async fn teardown_from_a_handler_ends_the_run_without_waiting_for_the_running_requests() {
     let slot: Arc<Mutex<Option<BasicCrawler>>> = Arc::default();
     let crawler_slot = slot.clone();
     let crawler = BasicCrawler::builder()
@@ -1717,7 +1717,8 @@ async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
                     // the others have started
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let crawler = crawler_slot.lock().clone().unwrap();
-                    crawler.abort();
+                    // Cancelled with the other running requests, once the run is ending.
+                    crawler.teardown().await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
@@ -1741,9 +1742,9 @@ async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
 }
 
 #[tokio::test]
-async fn abort_outside_a_run_does_nothing() {
+async fn teardown_outside_a_run_does_nothing() {
     let crawler = noop_crawler().build().unwrap();
-    crawler.abort();
+    crawler.teardown().await;
     assert_eq!(crawler.run(["https://a.dev/"]).await.unwrap().requests_succeeded, 1);
 }
 
