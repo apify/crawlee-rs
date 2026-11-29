@@ -443,6 +443,7 @@ dependencies = [
  "chrono",
  "crawlee-storage",
  "crawlee-utils",
+ "fancy-regex",
  "flate2",
  "indexmap",
  "json5",

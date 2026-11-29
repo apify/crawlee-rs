@@ -32,7 +32,7 @@ pub use crate::storage::request_loader::{
     LoaderStatus, PacingScope, PacingSignal, RequestLoader, RequestManagerTandem, RequestSourceStatus,
 };
 pub use crate::storage::request_queue::{
-    RequestManager, RequestQueue, RequestQueueStats, RequestsFromUrl, UrlListFetcher,
+    RequestManager, RequestQueue, RequestQueueStats, RequestsFromUrl, UrlListFetcher, UrlRegex,
 };
 pub use crate::storage::spilling::{SpillingOptions, SpillingRequestQueueBackend};
 pub use crate::system_info::SystemInfo;
