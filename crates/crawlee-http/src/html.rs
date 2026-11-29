@@ -22,6 +22,7 @@ use crawlee_utils::links::{DEFAULT_LINK_SELECTOR, LinkExtractionError, extract_l
 
 use crate::body::Body;
 use crate::http::{HttpContext, HttpCrawlerOptions, HttpPipeline};
+use crate::selector::Selector;
 
 // ---------------------------------------------------------------------------------------------
 // Document facade
@@ -39,17 +40,15 @@ const SELECTOR_CACHE_CAPACITY: usize = 1024;
 
 /// Compiled selectors, shared by every page: handlers use the same few selectors on every page,
 /// so each one is compiled once per process instead of once per call.
-fn compiled_selector(css: &str) -> Result<Arc<scraper::Selector>, SelectorError> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Arc<scraper::Selector>>>> = OnceLock::new();
+fn compiled_selector(css: &str) -> Result<Arc<Selector>, SelectorError> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Arc<Selector>>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
     if let Some(selector) = cache.lock().get(css) {
         return Ok(selector.clone());
     }
-    let selector = Arc::new(
-        scraper::Selector::parse(css)
-            .map_err(|err| SelectorError { selector: css.to_owned(), message: err.to_string() })?,
-    );
+    let selector =
+        Arc::new(Selector::parse(css).map_err(|message| SelectorError { selector: css.to_owned(), message })?);
     let mut cache = cache.lock();
     if cache.len() >= SELECTOR_CACHE_CAPACITY {
         cache.clear();
@@ -115,13 +114,13 @@ impl Document {
     /// Every element matching `css`, in document order.
     pub fn select(&self, css: &str) -> Result<Selection<'_>, SelectorError> {
         let selector = compiled_selector(css)?;
-        Ok(Selection { elements: self.html.select(&selector).collect() })
+        Ok(Selection { elements: selector.select(self.html.tree.root()) })
     }
 
     /// The first element matching `css`.
     pub fn select_first(&self, css: &str) -> Result<Option<Element<'_>>, SelectorError> {
         let selector = compiled_selector(css)?;
-        Ok(self.html.select(&selector).next().map(Element))
+        Ok(selector.first(self.html.tree.root()).map(Element))
     }
 
     /// Text of `<title>`, trimmed.
@@ -171,19 +170,230 @@ impl<'a> Selection<'a> {
         self.elements.first().and_then(|el| el.value().attr(name))
     }
 
-    /// Descendants of the selected elements matching `css`.
+    /// Descendants of the selected elements matching `css`, each once, in document order, like
+    /// cheerio's `.find()`.
     pub fn find(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
         let selector = compiled_selector(css)?;
         let mut elements = Vec::new();
         for element in &self.elements {
-            elements.extend(element.select(&selector));
+            elements.extend(selector.select(**element));
         }
-        Ok(Selection { elements })
+        Ok(Selection::from_elements(elements))
     }
 
     /// `f` of every element, like cheerio's `.map().get()`.
     pub fn map<T>(&self, f: impl FnMut(Element<'a>) -> T) -> Vec<T> {
         self.iter().map(f).collect()
+    }
+
+    /// `elements`, each once, in document order (`uniqueSort`).
+    fn from_elements(elements: Vec<scraper::ElementRef<'a>>) -> Self {
+        Selection { elements: document_order(elements) }
+    }
+
+    /// The elements of this selection that match `css`, in their order (`.filter(selector)`).
+    pub fn filter(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        let selector = compiled_selector(css)?;
+        Ok(Selection { elements: self.elements.iter().copied().filter(|el| selector.matches(*el, None)).collect() })
+    }
+
+    /// The elements of this selection that do not match `css` (`.not(selector)`).
+    pub fn not(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        let selector = compiled_selector(css)?;
+        Ok(Selection { elements: self.elements.iter().copied().filter(|el| !selector.matches(*el, None)).collect() })
+    }
+
+    /// Whether any element of this selection matches `css` (`.is(selector)`).
+    pub fn is(&self, css: &str) -> Result<bool, SelectorError> {
+        let selector = compiled_selector(css)?;
+        Ok(self.elements.iter().any(|el| selector.matches(*el, None)))
+    }
+
+    /// The elements of this selection with a descendant matching `css` (`.has(selector)`).
+    pub fn has(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        self.filter(&format!(":has({css})"))
+    }
+
+    /// The first element, as a selection (`.first()`).
+    pub fn first_selection(&self) -> Selection<'a> {
+        self.eq(0)
+    }
+
+    /// The last element, as a selection (`.last()`).
+    pub fn last_selection(&self) -> Selection<'a> {
+        self.eq(-1)
+    }
+
+    /// The element at `index`, counted from the end when negative, as a selection (`.eq(i)`).
+    pub fn eq(&self, index: isize) -> Selection<'a> {
+        let index = if index < 0 { self.elements.len() as isize + index } else { index };
+        let element = usize::try_from(index).ok().and_then(|index| self.elements.get(index));
+        Selection { elements: element.copied().into_iter().collect() }
+    }
+
+    /// The parent of each element, each once, optionally filtered by `css` (`.parent(selector)`).
+    pub fn parent(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(css, |el| parent_element(el).into_iter().collect(), PostProcess::RemoveDuplicates)
+    }
+
+    /// The ancestors of each element, closest first, optionally filtered by `css`
+    /// (`.parents(selector)`). Those of several elements are in reverse document order.
+    pub fn parents(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| std::iter::successors(parent_element(el), |parent| parent_element(*parent)).collect(),
+            PostProcess::ReverseDocumentOrder,
+        )
+    }
+
+    /// For each element, the first of itself and its ancestors that matches `css`, each once
+    /// (`.closest(selector)`).
+    pub fn closest(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        let selector = compiled_selector(css)?;
+        let mut elements: Vec<scraper::ElementRef<'a>> = Vec::new();
+        for element in &self.elements {
+            let found =
+                std::iter::successors(Some(*element), |el| parent_element(*el)).find(|el| selector.matches(*el, None));
+            if let Some(found) = found
+                && !elements.iter().any(|seen| seen.id() == found.id())
+            {
+                elements.push(found);
+            }
+        }
+        Ok(Selection { elements })
+    }
+
+    /// The element children of each element, optionally filtered by `css` (`.children(selector)`).
+    pub fn children(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| el.children().filter_map(scraper::ElementRef::wrap).collect(),
+            PostProcess::RemoveDuplicates,
+        )
+    }
+
+    /// The other element siblings of each element, optionally filtered by `css`
+    /// (`.siblings(selector)`).
+    pub fn siblings(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| {
+                let parent = el.parent();
+                parent
+                    .into_iter()
+                    .flat_map(|parent| parent.children())
+                    .filter_map(scraper::ElementRef::wrap)
+                    .filter(|sibling| sibling.id() != el.id())
+                    .collect()
+            },
+            PostProcess::DocumentOrder,
+        )
+    }
+
+    /// The next element sibling of each element, optionally filtered by `css` (`.next(selector)`).
+    pub fn next(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| el.next_siblings().find_map(scraper::ElementRef::wrap).into_iter().collect(),
+            PostProcess::None,
+        )
+    }
+
+    /// The previous element sibling of each element, optionally filtered by `css` (`.prev(selector)`).
+    pub fn prev(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| el.prev_siblings().find_map(scraper::ElementRef::wrap).into_iter().collect(),
+            PostProcess::None,
+        )
+    }
+
+    /// The following element siblings of each element, optionally filtered by `css`
+    /// (`.nextAll(selector)`).
+    pub fn next_all(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| el.next_siblings().filter_map(scraper::ElementRef::wrap).collect(),
+            PostProcess::RemoveDuplicates,
+        )
+    }
+
+    /// The preceding element siblings of each element, closest first, optionally filtered by
+    /// `css` (`.prevAll(selector)`).
+    pub fn prev_all(&self, css: Option<&str>) -> Result<Selection<'a>, SelectorError> {
+        self.traverse(
+            css,
+            |el| el.prev_siblings().filter_map(scraper::ElementRef::wrap).collect(),
+            PostProcess::RemoveDuplicates,
+        )
+    }
+
+    /// The traversal methods of cheerio (`_matcher`): the elements `step` gives for each element,
+    /// filtered by `css`, post-processed only when both the selection and the result have more
+    /// than one element.
+    fn traverse(
+        &self,
+        css: Option<&str>,
+        step: impl Fn(scraper::ElementRef<'a>) -> Vec<scraper::ElementRef<'a>>,
+        post: PostProcess,
+    ) -> Result<Selection<'a>, SelectorError> {
+        let mut matched: Vec<scraper::ElementRef<'a>> = self.elements.iter().flat_map(|el| step(*el)).collect();
+        if let Some(css) = css {
+            let selector = compiled_selector(css)?;
+            matched.retain(|el| selector.matches(*el, None));
+        }
+        if self.elements.len() > 1 && matched.len() > 1 {
+            matched = match post {
+                PostProcess::None => matched,
+                PostProcess::RemoveDuplicates => {
+                    let mut seen = std::collections::HashSet::new();
+                    matched.into_iter().filter(|el| seen.insert(el.id())).collect()
+                }
+                PostProcess::DocumentOrder => document_order(matched),
+                PostProcess::ReverseDocumentOrder => {
+                    let mut ordered = document_order(matched);
+                    ordered.reverse();
+                    ordered
+                }
+            };
+        }
+        Ok(Selection { elements: matched })
+    }
+}
+
+/// What cheerio does with the result of a traversal of several elements.
+#[derive(Clone, Copy)]
+enum PostProcess {
+    None,
+    RemoveDuplicates,
+    DocumentOrder,
+    ReverseDocumentOrder,
+}
+
+/// The parent element, unless it is the document (`parent` in cheerio).
+fn parent_element(element: scraper::ElementRef<'_>) -> Option<scraper::ElementRef<'_>> {
+    element.parent().and_then(scraper::ElementRef::wrap)
+}
+
+/// `elements` without duplicates, in document order (`uniqueSort` of domutils).
+fn document_order(elements: Vec<scraper::ElementRef<'_>>) -> Vec<scraper::ElementRef<'_>> {
+    let Some(first) = elements.first() else { return elements };
+    if elements.len() == 1 {
+        return elements;
+    }
+    let wanted: std::collections::HashSet<_> = elements.iter().map(|el| el.id()).collect();
+    first
+        .tree()
+        .root()
+        .descendants()
+        .filter(|node| wanted.contains(&node.id()))
+        .filter_map(scraper::ElementRef::wrap)
+        .collect()
+}
+
+impl<'a> From<Element<'a>> for Selection<'a> {
+    fn from(element: Element<'a>) -> Self {
+        Selection { elements: vec![element.0] }
     }
 }
 
@@ -224,7 +434,37 @@ impl<'a> Element<'a> {
 
     pub fn select(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
         let selector = compiled_selector(css)?;
-        Ok(Selection { elements: self.0.select(&selector).collect() })
+        Ok(Selection { elements: selector.select(*self.0) })
+    }
+
+    /// Whether the element matches `css`.
+    pub fn is(&self, css: &str) -> Result<bool, SelectorError> {
+        Ok(compiled_selector(css)?.matches(self.0, None))
+    }
+
+    /// The parent element; `None` for the root element.
+    pub fn parent(&self) -> Option<Element<'a>> {
+        parent_element(self.0).map(Element)
+    }
+
+    /// The element children.
+    pub fn children(&self) -> Selection<'a> {
+        Selection { elements: self.0.children().filter_map(scraper::ElementRef::wrap).collect() }
+    }
+
+    /// The element itself or its closest ancestor that matches `css`.
+    pub fn closest(&self, css: &str) -> Result<Option<Element<'a>>, SelectorError> {
+        Ok(Selection::from(*self).closest(css)?.first())
+    }
+
+    /// The next element sibling.
+    pub fn next_element(&self) -> Option<Element<'a>> {
+        self.0.next_siblings().find_map(scraper::ElementRef::wrap).map(Element)
+    }
+
+    /// The previous element sibling.
+    pub fn prev_element(&self) -> Option<Element<'a>> {
+        self.0.prev_siblings().find_map(scraper::ElementRef::wrap).map(Element)
     }
 
     pub fn inner(&self) -> scraper::ElementRef<'a> {

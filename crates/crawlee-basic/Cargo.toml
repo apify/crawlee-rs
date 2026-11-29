@@ -16,6 +16,7 @@ crawlee-http-client.workspace = true
 crawlee-utils.workspace = true
 futures.workspace = true
 base64.workspace = true
+bytes.workspace = true
 http.workspace = true
 indexmap.workspace = true
 regex.workspace = true

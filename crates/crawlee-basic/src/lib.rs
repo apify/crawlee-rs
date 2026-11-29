@@ -10,6 +10,7 @@ pub mod handler;
 pub mod proxy;
 pub mod robots;
 pub mod router;
+pub mod send_request;
 pub mod session;
 pub mod sitemap;
 pub mod sitemap_loader;
@@ -35,6 +36,7 @@ pub use crate::handler::{ErrorHandler, FnMiddleware, Identity, Middleware, Reque
 pub use crate::proxy::{ProxyConfiguration, ProxyInfo, ProxySource};
 pub use crate::robots::RobotsTxtFile;
 pub use crate::router::Router;
+pub use crate::send_request::{SearchParams, SendRequestOptions};
 pub use crate::session::{
     NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError, SessionPoolOptions,
 };

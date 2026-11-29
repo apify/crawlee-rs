@@ -10,6 +10,7 @@ pub mod extract;
 pub mod html;
 pub mod http;
 mod mime_types;
+pub mod selector;
 
 pub use crate::html::{Document, Element, HtmlContext, HtmlCrawler, HtmlLayer, HtmlPipeline, Selection, SelectorError};
 pub use crate::http::{

@@ -1,0 +1,661 @@
+[
+  {
+    "id": "contains",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li:contains(\"Apple\")",
+    "ops": [],
+    "expected": [
+      "apple"
+    ]
+  },
+  {
+    "id": "contains-unquoted",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li:contains(juice)",
+    "ops": [],
+    "expected": [
+      "orange"
+    ]
+  },
+  {
+    "id": "contains-case",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":contains(\"apples\")",
+    "ops": [],
+    "expected": []
+  },
+  {
+    "id": "icontains",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "p:icontains(\"apples\")",
+    "ops": [],
+    "expected": [
+      "note"
+    ]
+  },
+  {
+    "id": "contains-nested",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "div:contains(\"Pear\") > h2",
+    "ops": [],
+    "expected": [
+      "h"
+    ]
+  },
+  {
+    "id": "header",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":header",
+    "ops": [],
+    "expected": [
+      "h"
+    ]
+  },
+  {
+    "id": "input",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":input",
+    "ops": [],
+    "expected": [
+      "i-text",
+      "i-empty-type",
+      "i-none",
+      "i-check",
+      "i-radio",
+      "i-dis",
+      "btn",
+      "i-btn",
+      "sel",
+      "sel2",
+      "ta",
+      "i-in-legend",
+      "i-in-fs"
+    ]
+  },
+  {
+    "id": "text",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":text",
+    "ops": [],
+    "expected": [
+      "i-text",
+      "i-empty-type",
+      "i-none",
+      "i-dis",
+      "i-in-legend",
+      "i-in-fs"
+    ]
+  },
+  {
+    "id": "button",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":button",
+    "ops": [],
+    "expected": [
+      "btn",
+      "i-btn"
+    ]
+  },
+  {
+    "id": "checkbox-radio",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":checkbox, :radio",
+    "ops": [],
+    "expected": [
+      "i-check",
+      "i-radio"
+    ]
+  },
+  {
+    "id": "checked",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":checked",
+    "ops": [],
+    "expected": [
+      "i-check",
+      "o2",
+      "o3"
+    ]
+  },
+  {
+    "id": "selected",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "option:selected",
+    "ops": [],
+    "expected": [
+      "o2",
+      "o3"
+    ]
+  },
+  {
+    "id": "disabled",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":disabled",
+    "ops": [],
+    "expected": [
+      "i-dis",
+      "fs"
+    ]
+  },
+  {
+    "id": "enabled",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "input:enabled",
+    "ops": [],
+    "expected": [
+      "i-text",
+      "i-empty-type",
+      "i-none",
+      "i-check",
+      "i-radio",
+      "i-btn",
+      "i-in-legend",
+      "i-in-fs"
+    ]
+  },
+  {
+    "id": "required-optional",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "textarea:required, select:optional",
+    "ops": [],
+    "expected": [
+      "sel",
+      "sel2",
+      "ta"
+    ]
+  },
+  {
+    "id": "parent-pseudo",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li:parent",
+    "ops": [],
+    "expected": [
+      "apple",
+      "orange",
+      "pear"
+    ]
+  },
+  {
+    "id": "link",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "a:link",
+    "ops": [],
+    "expected": [
+      "link"
+    ]
+  },
+  {
+    "id": "any-link",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": ":any-link",
+    "ops": [],
+    "expected": [
+      "link"
+    ]
+  },
+  {
+    "id": "hover",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "a:hover",
+    "ops": [],
+    "expected": []
+  },
+  {
+    "id": "has",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "div:has(b)",
+    "ops": [],
+    "expected": [
+      "fruits"
+    ]
+  },
+  {
+    "id": "find",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#fruits",
+    "ops": [
+      [
+        "find",
+        "li"
+      ]
+    ],
+    "expected": [
+      "apple",
+      "orange",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "find-nested",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "div, ul",
+    "ops": [
+      [
+        "find",
+        "li.fruit"
+      ]
+    ],
+    "expected": [
+      "apple",
+      "orange",
+      "pear"
+    ]
+  },
+  {
+    "id": "filter",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "filter",
+        ".fruit:not(.red)"
+      ]
+    ],
+    "expected": [
+      "orange",
+      "pear"
+    ]
+  },
+  {
+    "id": "not",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "not",
+        ".fruit"
+      ]
+    ],
+    "expected": [
+      "empty"
+    ]
+  },
+  {
+    "id": "is",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "is",
+        ".green"
+      ]
+    ],
+    "expected": true
+  },
+  {
+    "id": "is-not",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "is",
+        "p"
+      ]
+    ],
+    "expected": false
+  },
+  {
+    "id": "has-method",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "div, p, ul",
+    "ops": [
+      [
+        "has",
+        "b"
+      ]
+    ],
+    "expected": [
+      "fruits",
+      "note"
+    ]
+  },
+  {
+    "id": "parent",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "parent",
+        null
+      ]
+    ],
+    "expected": [
+      "ul"
+    ]
+  },
+  {
+    "id": "parent-filtered",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li, b",
+    "ops": [
+      [
+        "parent",
+        "p"
+      ]
+    ],
+    "expected": [
+      "note"
+    ]
+  },
+  {
+    "id": "parents-one",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#bold",
+    "ops": [
+      [
+        "parents",
+        null
+      ]
+    ],
+    "expected": [
+      "note",
+      "fruits",
+      "body",
+      "html"
+    ]
+  },
+  {
+    "id": "parents-many",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#bold, #pear",
+    "ops": [
+      [
+        "parents",
+        null
+      ]
+    ],
+    "expected": [
+      "note",
+      "ul",
+      "fruits",
+      "body",
+      "html"
+    ]
+  },
+  {
+    "id": "parents-filtered",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#bold, #pear",
+    "ops": [
+      [
+        "parents",
+        "div, ul"
+      ]
+    ],
+    "expected": [
+      "ul",
+      "fruits"
+    ]
+  },
+  {
+    "id": "closest",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li, b",
+    "ops": [
+      [
+        "closest",
+        "ul, p"
+      ]
+    ],
+    "expected": [
+      "ul",
+      "note"
+    ]
+  },
+  {
+    "id": "closest-self",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#pear",
+    "ops": [
+      [
+        "closest",
+        "li"
+      ]
+    ],
+    "expected": [
+      "pear"
+    ]
+  },
+  {
+    "id": "children",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#fruits, #ul",
+    "ops": [
+      [
+        "children",
+        null
+      ]
+    ],
+    "expected": [
+      "h",
+      "ul",
+      "note",
+      "apple",
+      "orange",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "children-filtered",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#ul",
+    "ops": [
+      [
+        "children",
+        ".fruit"
+      ]
+    ],
+    "expected": [
+      "apple",
+      "orange",
+      "pear"
+    ]
+  },
+  {
+    "id": "siblings",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#orange",
+    "ops": [
+      [
+        "siblings",
+        null
+      ]
+    ],
+    "expected": [
+      "apple",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "siblings-many",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#orange, #pear",
+    "ops": [
+      [
+        "siblings",
+        null
+      ]
+    ],
+    "expected": [
+      "apple",
+      "orange",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "next",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "next",
+        null
+      ]
+    ],
+    "expected": [
+      "orange",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "next-filtered",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "next",
+        ".green"
+      ]
+    ],
+    "expected": [
+      "pear"
+    ]
+  },
+  {
+    "id": "prev",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#pear, #apple",
+    "ops": [
+      [
+        "prev",
+        null
+      ]
+    ],
+    "expected": [
+      "orange"
+    ]
+  },
+  {
+    "id": "next-all",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#apple, #orange",
+    "ops": [
+      [
+        "nextAll",
+        null
+      ]
+    ],
+    "expected": [
+      "orange",
+      "pear",
+      "empty"
+    ]
+  },
+  {
+    "id": "prev-all",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#empty",
+    "ops": [
+      [
+        "prevAll",
+        null
+      ]
+    ],
+    "expected": [
+      "pear",
+      "orange",
+      "apple"
+    ]
+  },
+  {
+    "id": "prev-all-many",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#empty, #pear",
+    "ops": [
+      [
+        "prevAll",
+        ".fruit"
+      ]
+    ],
+    "expected": [
+      "orange",
+      "apple",
+      "pear"
+    ]
+  },
+  {
+    "id": "eq",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "eq",
+        1
+      ]
+    ],
+    "expected": [
+      "orange"
+    ]
+  },
+  {
+    "id": "eq-negative",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "eq",
+        -1
+      ]
+    ],
+    "expected": [
+      "empty"
+    ]
+  },
+  {
+    "id": "eq-out-of-range",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "eq",
+        9
+      ]
+    ],
+    "expected": []
+  },
+  {
+    "id": "first-last",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "li",
+    "ops": [
+      [
+        "last",
+        null
+      ]
+    ],
+    "expected": [
+      "empty"
+    ]
+  },
+  {
+    "id": "chain",
+    "html": "<html><head><title id=\"t\">T</title></head><body id=\"body\">\n<div id=\"fruits\" class=\"list\">\n  <h2 id=\"h\">Fruits</h2>\n  <ul id=\"ul\">\n    <li id=\"apple\" class=\"fruit red\">Apple pie</li>\n    <li id=\"orange\" class=\"fruit\">Orange juice</li>\n    <li id=\"pear\" class=\"fruit green\">Pear</li>\n    <li id=\"empty\"></li>\n  </ul>\n  <p id=\"note\">Fresh <b id=\"bold\">APPLES</b> daily</p>\n</div>\n<form id=\"form\">\n  <input id=\"i-text\" type=\"text\"><input id=\"i-empty-type\" type=\"\"><input id=\"i-none\">\n  <input id=\"i-check\" type=\"checkbox\" checked><input id=\"i-radio\" type=\"radio\">\n  <input id=\"i-dis\" type=\"text\" disabled><button id=\"btn\">Go</button><input id=\"i-btn\" type=\"button\">\n  <select id=\"sel\"><option id=\"o1\">One</option><option id=\"o2\" selected>Two</option></select>\n  <select id=\"sel2\"><option id=\"o3\">Three</option><option id=\"o4\">Four</option></select>\n  <textarea id=\"ta\" required></textarea>\n  <fieldset id=\"fs\" disabled><legend id=\"lg\"><input id=\"i-in-legend\"></legend><input id=\"i-in-fs\"></fieldset>\n</form>\n<a id=\"link\" href=\"/x\">x</a><a id=\"anchor\">no href</a>\n</body></html>",
+    "selector": "#bold",
+    "ops": [
+      [
+        "closest",
+        "div"
+      ],
+      [
+        "find",
+        "li"
+      ],
+      [
+        "filter",
+        ":contains(\"e\")"
+      ],
+      [
+        "first",
+        null
+      ]
+    ],
+    "expected": [
+      "apple"
+    ]
+  }
+]
