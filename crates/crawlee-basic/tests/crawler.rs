@@ -560,7 +560,7 @@ async fn export_data_writes_json_and_jsonl() {
         "{\"url\":\"https://a.dev/1\"}\n{\"url\":\"https://a.dev/2\"}\n"
     );
 
-    assert!(crawler.export_data(dir.join("results.csv")).await.is_err());
+    assert!(crawler.export_data(dir.join("results.xml")).await.is_err(), "neither JSON nor CSV");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1164,6 +1164,59 @@ async fn enqueued_links_take_a_session_id_and_skip_navigation() {
     let seen = seen.lock();
     assert_eq!(seen.len(), 2);
     assert_eq!(seen[1], (seen[0].0.clone(), true), "the session of the enqueuing request, and no navigation");
+}
+
+#[tokio::test]
+async fn run_takes_add_options_as_in_js() {
+    // `crawler.run(requests, options)`: the options of `addRequests`.
+    let labels = Arc::new(Mutex::new(Vec::new()));
+    let out = labels.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let out = out.clone();
+            async move {
+                out.lock().push(ctx.request().label().map(str::to_owned));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let options = crawlee_basic::CrawlerAddRequestsOptions::new().label("START");
+    crawler.run_with_options(["https://a.dev/"], options).await.unwrap();
+    assert_eq!(*labels.lock(), [Some("START".to_owned())]);
+}
+
+#[tokio::test]
+async fn the_crawler_reads_and_writes_datasets_as_in_js() {
+    // `crawler.pushData()`, `getData()`, `getDataset()` and `exportData()` to CSV and JSON.
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(|_: BasicContext| async { Ok(()) })
+        .build()
+        .unwrap();
+    crawler.push_data(&json!({ "a": 1, "b": "x,y" })).await.unwrap();
+    crawler.push_data(&json!({ "a": 2, "c": true })).await.unwrap();
+    let page = crawler.get_data::<Value>(Default::default()).await.unwrap();
+    assert_eq!(page.items, [json!({ "a": 1, "b": "x,y" }), json!({ "a": 2, "c": true })]);
+
+    let other = StorageIdentifier::name("other");
+    crawler.push_data_to(&json!({ "z": 0 }), &other).await.unwrap();
+    assert_eq!(crawler.get_dataset(&other).await.unwrap().get_all::<Value>().await.unwrap(), [json!({ "z": 0 })]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("out/items.CSV");
+    assert_eq!(crawler.export_data(&csv).await.unwrap(), 2);
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b\n1,\"x,y\"\n2,\n");
+    let all_keys = crawlee_core::DatasetExportOptions { collect_all_keys: true, ..Default::default() };
+    crawler.export_data_with_options(&csv, all_keys).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b,c\n1,\"x,y\",\n2,,1\n");
+
+    let json_path = dir.path().join("items.json");
+    crawler.export_data(&json_path).await.unwrap();
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    assert!(text.starts_with("[\n    {\n        \"a\": 1,"), "4-space indent, as JS: {text}");
+    assert!(text.ends_with("]\n"));
 }
 
 /// A request queue that answers fetches after a delay, like a remote one.

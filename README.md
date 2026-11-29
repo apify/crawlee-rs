@@ -267,10 +267,8 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
   - `ErrorSnapshotter`;
   - the `Statistics` options (`logIntervalSecs`, `logMessage`, `persistenceOptions`,
     `keyValueStore`, `stateExtension`);
-  - the options of `run()`;
-  - the crawler's `pushData`, `getData`, `getDataset` and `teardown`, and CSV in `export_data`;
+  - the crawler's `teardown` (`run` tears down by itself, and `abort` stops a run);
   - `Router.use()` middlewares, and validating `userData` when requests are added;
-  - `sessionId` and `skipNavigation` in `EnqueueLinksOptions`;
   - the `SessionPool` options `persistStateKey` and `persistStateKeyValueStoreId`, and
     `newSession()`;
   - async `newUrlFunction` and `createSessionFunction`;
