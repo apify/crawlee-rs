@@ -68,6 +68,10 @@ pub struct EnqueueLinksOptions {
     pub wait_for_all_requests_to_be_added: bool,
     /// Called with each link that is not enqueued, besides the crawler's own callback.
     pub on_skipped_request: Option<SkippedRequestCallback>,
+    /// The session the enqueued requests are crawled with (`sessionId`).
+    pub session_id: Option<String>,
+    /// The enqueued requests are not fetched; their handler gets no response (`skipNavigation`).
+    pub skip_navigation: bool,
 }
 
 impl std::fmt::Debug for EnqueueLinksOptions {
@@ -95,6 +99,18 @@ impl EnqueueLinksOptions {
 
     pub fn base_url(mut self, base_url: Url) -> Self {
         self.base_url = Some(base_url);
+        self
+    }
+
+    /// Crawls the enqueued requests with the session of this id (`sessionId`).
+    pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
+        self.session_id = Some(session_id.into());
+        self
+    }
+
+    /// Does not fetch the enqueued requests (`skipNavigation`).
+    pub fn skip_navigation(mut self, skip_navigation: bool) -> Self {
+        self.skip_navigation = skip_navigation;
         self
     }
 
@@ -562,6 +578,8 @@ impl BasicContext {
             user_data: options.user_data.clone(),
             transform: options.transform.clone(),
             on_skipped_request: options.on_skipped_request.clone(),
+            session_id: options.session_id.clone(),
+            skip_navigation: options.skip_navigation,
             ..CrawlerAddRequestsOptions::default()
         };
         let requests = urls.into_iter().map(|url| Request::new(url.as_str()));

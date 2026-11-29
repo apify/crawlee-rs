@@ -237,7 +237,9 @@ impl Dataset {
         if content_type == "application/json" {
             store.set_value(key, &items).await?;
         } else {
-            store.set_bytes(key, Bytes::from(to_csv(&items, options.collect_all_keys)), Some(content_type)).await?;
+            store
+                .set_bytes(key, Bytes::from(items_to_csv(&items, options.collect_all_keys)), Some(content_type))
+                .await?;
         }
         Ok(items)
     }
@@ -332,7 +334,7 @@ impl DatasetExportOptions {
 /// Items as CSV, as `csv-stringify` writes them with its defaults: a header row, `,` between
 /// fields, `\n` after every row, a field quoted when it holds `,`, `"`, `\n` or `\r`, `true` as
 /// `1`, `false`, `null` and missing fields empty, and objects as JSON.
-fn to_csv(items: &[Value], collect_all_keys: bool) -> String {
+pub fn items_to_csv(items: &[Value], collect_all_keys: bool) -> String {
     let Some(first) = items.first() else {
         return String::new();
     };

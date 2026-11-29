@@ -560,7 +560,7 @@ async fn export_data_writes_json_and_jsonl() {
         "{\"url\":\"https://a.dev/1\"}\n{\"url\":\"https://a.dev/2\"}\n"
     );
 
-    assert!(crawler.export_data(dir.join("results.csv")).await.is_err());
+    assert!(crawler.export_data(dir.join("results.xml")).await.is_err(), "neither JSON nor CSV");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1132,6 +1132,131 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
     assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part"]);
 }
 
+#[tokio::test]
+async fn enqueued_links_take_a_session_id_and_skip_navigation() {
+    // `sessionId` and `skipNavigation` of `EnqueueLinksOptions` in JS.
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let out = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let out = out.clone();
+            async move {
+                if ctx.request().crawl_depth() == 0 {
+                    let session_id = ctx.session().expect("a session").id().to_owned();
+                    out.lock().push((Some(session_id.clone()), false));
+                    let options = crawlee_basic::EnqueueLinksOptions::new()
+                        .strategy(crawlee_core::EnqueueStrategy::All)
+                        .session_id(session_id)
+                        .skip_navigation(true);
+                    ctx.enqueue_urls([url::Url::parse("https://a.dev/next").unwrap()], &options).await?;
+                } else {
+                    let request = ctx.request();
+                    out.lock().push((request.session_id().map(str::to_owned), request.skip_navigation()));
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let seen = seen.lock();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[1], (seen[0].0.clone(), true), "the session of the enqueuing request, and no navigation");
+}
+
+#[tokio::test]
+async fn run_takes_add_options_as_in_js() {
+    // `crawler.run(requests, options)`: the options of `addRequests`.
+    let labels = Arc::new(Mutex::new(Vec::new()));
+    let out = labels.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let out = out.clone();
+            async move {
+                out.lock().push(ctx.request().label().map(str::to_owned));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let options = crawlee_basic::CrawlerAddRequestsOptions::new().label("START");
+    crawler.run_with_options(["https://a.dev/"], options).await.unwrap();
+    assert_eq!(*labels.lock(), [Some("START".to_owned())]);
+}
+
+#[tokio::test]
+async fn the_crawler_reads_and_writes_datasets_as_in_js() {
+    // `crawler.pushData()`, `getData()`, `getDataset()` and `exportData()` to CSV and JSON.
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(|_: BasicContext| async { Ok(()) })
+        .build()
+        .unwrap();
+    crawler.push_data(&json!({ "a": 1, "b": "x,y" })).await.unwrap();
+    crawler.push_data(&json!({ "a": 2, "c": true })).await.unwrap();
+    let page = crawler.get_data::<Value>(Default::default()).await.unwrap();
+    assert_eq!(page.items, [json!({ "a": 1, "b": "x,y" }), json!({ "a": 2, "c": true })]);
+
+    let other = StorageIdentifier::name("other");
+    crawler.push_data_to(&json!({ "z": 0 }), &other).await.unwrap();
+    assert_eq!(crawler.get_dataset(&other).await.unwrap().get_all::<Value>().await.unwrap(), [json!({ "z": 0 })]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("out/items.CSV");
+    assert_eq!(crawler.export_data(&csv).await.unwrap(), 2);
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b\n1,\"x,y\"\n2,\n");
+    let all_keys = crawlee_core::DatasetExportOptions { collect_all_keys: true, ..Default::default() };
+    crawler.export_data_with_options(&csv, all_keys).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b,c\n1,\"x,y\",\n2,,1\n");
+
+    let json_path = dir.path().join("items.json");
+    crawler.export_data(&json_path).await.unwrap();
+    let text = std::fs::read_to_string(&json_path).unwrap();
+    assert!(text.starts_with("[\n    {\n        \"a\": 1,"), "4-space indent, as JS: {text}");
+    assert!(text.ends_with("]\n"));
+}
+
+#[tokio::test]
+async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
+    // `teardown()` does not wait for the requests in flight, as `stop()` does; once it resolves,
+    // the run is over and its state saved.
+    let started = Arc::new(tokio::sync::Notify::new());
+    let notify = started.clone();
+    let crawler = BasicCrawler::builder()
+        .id("teardown")
+        .services(services())
+        .request_handler(move |_ctx: BasicContext| {
+            let notify = notify.clone();
+            async move {
+                notify.notify_one();
+                tokio::time::sleep(Duration::from_secs(600)).await;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let run = tokio::spawn({
+        let crawler = crawler.clone();
+        async move { crawler.run(["https://a.dev/"]).await }
+    });
+    started.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), crawler.teardown())
+        .await
+        .expect("teardown does not wait for the request");
+    assert!(!crawler.running());
+    let saved: Option<Value> =
+        crawler.key_value_store().await.unwrap().get_value("CRAWLEE_CRAWLER_STATISTICS_teardown").await.unwrap();
+    assert!(saved.is_some(), "the final statistics are saved before teardown returns");
+    run.await.unwrap().unwrap();
+
+    // Without a run, there is nothing to tear down.
+    crawler.teardown().await;
+}
+
 /// A request queue that answers fetches after a delay, like a remote one.
 struct SlowFetches(crawlee_core::RequestQueue);
 
@@ -1579,7 +1704,7 @@ async fn stop_lets_running_requests_finish_and_starts_no_more() {
 }
 
 #[tokio::test]
-async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
+async fn teardown_from_a_handler_ends_the_run_without_waiting_for_the_running_requests() {
     let slot: Arc<Mutex<Option<BasicCrawler>>> = Arc::default();
     let crawler_slot = slot.clone();
     let crawler = BasicCrawler::builder()
@@ -1592,7 +1717,8 @@ async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
                     // the others have started
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let crawler = crawler_slot.lock().clone().unwrap();
-                    crawler.abort();
+                    // Cancelled with the other running requests, once the run is ending.
+                    crawler.teardown().await;
                 } else {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                 }
@@ -1616,9 +1742,9 @@ async fn abort_ends_the_run_without_waiting_for_the_running_requests() {
 }
 
 #[tokio::test]
-async fn abort_outside_a_run_does_nothing() {
+async fn teardown_outside_a_run_does_nothing() {
     let crawler = noop_crawler().build().unwrap();
-    crawler.abort();
+    crawler.teardown().await;
     assert_eq!(crawler.run(["https://a.dev/"]).await.unwrap().requests_succeeded, 1);
 }
 

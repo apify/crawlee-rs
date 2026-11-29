@@ -2,7 +2,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
@@ -12,9 +12,9 @@ use tracing::Instrument as _;
 
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    CriticalError, Dataset, Event, EventKind, KeyValueStore, PacingScope, PacingSignal, RecoverableState, Request,
-    RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState, SerdeState, Services,
-    StatusLevel, StatusMessage, StorageIdentifier,
+    CriticalError, Dataset, DatasetExportOptions, Event, EventKind, KeyValueStore, PacingScope, PacingSignal,
+    RecoverableState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
+    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -58,6 +58,17 @@ const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
 /// How often the statistics are logged (`logIntervalSecs`).
 const STATISTICS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const CRAWLEE_STATE_KEY: &str = "CRAWLEE_STATE";
+
+/// Records that the crawler `id`, which has no explicit id, calls `use_state()`. True the first
+/// time a second such crawler does: they share one state, which JS warns about once.
+fn anonymous_use_state(id: &str) -> bool {
+    static CRAWLERS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let mut crawlers = CRAWLERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let crawlers = crawlers.get_or_insert_with(std::collections::HashSet::new);
+    crawlers.insert(id.to_owned());
+    crawlers.len() > 1 && !WARNED.swap(true, Ordering::Relaxed)
+}
 
 /// Crawler settings, with the defaults of Crawlee for JS where they exist.
 #[derive(Clone, Debug)]
@@ -733,6 +744,14 @@ where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
         let shared = self.shared().await?;
+        if !self.inner.has_explicit_id && anonymous_use_state(&self.inner.id) {
+            tracing::warn!(
+                "Multiple crawler instances are calling use_state() without an explicit `id` option. \n\
+                 This means they will share the same state object, which is likely unintended. \n\
+                 To fix this, provide a unique `id` option to each crawler instance. \n\
+                 Example: BasicCrawler::builder().id(\"my-crawler-1\")"
+            );
+        }
         Ok(self.inner.services.auto_saved_value(&shared.state_key, default).await?)
     }
 
@@ -790,15 +809,16 @@ where
         }
     }
 
-    /// Ends the run now (`autoscaledPool.abort()`): no new request starts, and the running ones
-    /// are cancelled at their next `.await`, so [`run`](Self::run) returns without waiting for
-    /// them, as in JS (where they are left to the process exit). Their requests are not given back
-    /// to the queue, and requests still in the queue are left there.
-    pub fn abort(&self) {
-        match self.live_run() {
-            Some(run) => run.abort(),
-            None => tracing::warn!("Cannot abort a crawler that is not running."),
-        }
+    /// Ends the run in progress now, and returns once the run is over: the session pool torn down,
+    /// the state saved and an owned event manager closed (`crawler.teardown()` in JS). No new
+    /// request starts, and the running ones are cancelled at their next `.await`, without waiting
+    /// for them, as in JS (where they are left to the process exit). Their requests are not given
+    /// back to the queue, and requests still in the queue are left there. To let the running
+    /// requests finish instead, use [`stop`](Self::stop). Without a run, there is nothing to do.
+    pub async fn teardown(&self) {
+        let Some(run) = self.live_run() else { return };
+        run.abort();
+        run.wait_finished().await;
     }
 
     /// Whether [`run`](Self::run) is in progress.
@@ -907,19 +927,70 @@ where
         Ok(self.shared().await?.request_manager.clone())
     }
 
-    /// Writes the default dataset to a file, like `crawler.exportData()` in Crawlee for JS: a
-    /// JSON array for `.json`, one object per line for `.jsonl`. Returns the number of items.
-    pub async fn export_data(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<usize> {
-        let path = path.as_ref();
-        let items: Vec<serde_json::Value> = self.dataset().await?.get_all().await?;
+    /// Pushes `data` to the default dataset, right away (`crawler.pushData()`); inside a handler,
+    /// [`BasicContext::push_data`] is part of the request's transaction instead.
+    pub async fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
+        Ok(self.dataset().await?.push_data(data).await?)
+    }
 
-        let content = match path.extension().and_then(|ext| ext.to_str()) {
+    /// Pushes `data` to the dataset `dataset` (`crawler.pushData(data, datasetIdentifier)`).
+    pub async fn push_data_to<T: Serialize + ?Sized>(
+        &self,
+        data: &T,
+        dataset: &StorageIdentifier,
+    ) -> anyhow::Result<()> {
+        Ok(self.get_dataset(dataset).await?.push_data(data).await?)
+    }
+
+    /// The dataset `id`, opened through the crawler's services (`crawler.getDataset()`).
+    pub async fn get_dataset(&self, id: &StorageIdentifier) -> anyhow::Result<Dataset> {
+        Ok(self.inner.services.open_dataset(id).await?)
+    }
+
+    /// A page of the default dataset (`crawler.getData()`).
+    pub async fn get_data<T: DeserializeOwned>(
+        &self,
+        options: crawlee_core::storage::backend::DatasetListOptions,
+    ) -> anyhow::Result<crawlee_core::storage::dataset::DatasetPage<T>> {
+        Ok(self.dataset().await?.get_data(options).await?)
+    }
+
+    /// Writes the default dataset to a file, like `crawler.exportData()` in Crawlee for JS, in
+    /// the format of the extension (any case): a JSON array (indented by 4 spaces, as JS writes
+    /// it) for `.json`, CSV for `.csv`, and one object per line for `.jsonl`. Returns the number
+    /// of items.
+    pub async fn export_data(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<usize> {
+        self.export_data_with_options(path, DatasetExportOptions::default()).await
+    }
+
+    /// [`export_data`](Self::export_data) with the options of the export (fields, order,
+    /// `collect_all_keys` for the CSV columns, ...).
+    pub async fn export_data_with_options(
+        &self,
+        path: impl AsRef<std::path::Path>,
+        options: DatasetExportOptions,
+    ) -> anyhow::Result<usize> {
+        let path = path.as_ref();
+        let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
+        if !matches!(extension.as_deref(), Some("json" | "csv" | "jsonl")) {
+            anyhow::bail!(
+                "Failed to infer format from the path: '{}'. Supported formats: json, csv, jsonl",
+                path.display()
+            );
+        }
+        let items: Vec<serde_json::Value> = self.dataset().await?.export(&options).await?;
+
+        let content = match extension.as_deref() {
             Some("json") => {
-                let mut text = serde_json::to_string_pretty(&items)?;
-                text.push('\n');
-                text
+                let mut out = Vec::new();
+                let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
+                let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
+                items.serialize(&mut serializer)?;
+                out.push(b'\n');
+                String::from_utf8(out)?
             }
-            Some("jsonl") => {
+            Some("csv") => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
+            _ => {
                 let mut text = String::new();
                 for item in &items {
                     text.push_str(&serde_json::to_string(item)?);
@@ -927,13 +998,13 @@ where
                 }
                 text
             }
-            _ => anyhow::bail!("unsupported export format of '{}': use a .json or .jsonl file", path.display()),
         };
 
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
             tokio::fs::create_dir_all(parent).await?;
         }
         tokio::fs::write(path, content).await?;
+        tracing::info!("Export to {} finished!", path.display());
         Ok(items.len())
     }
 
@@ -949,6 +1020,20 @@ where
     ///
     /// [`CriticalError`]: crawlee_core::CriticalError
     pub async fn run<I, R>(&self, requests: I) -> anyhow::Result<FinalStatistics>
+    where
+        I: IntoIterator<Item = R>,
+        R: Into<Request>,
+    {
+        self.run_with_options(requests, CrawlerAddRequestsOptions::default()).await
+    }
+
+    /// [`run`](Self::run), adding `requests` with `options` (`crawler.run(requests, options)`):
+    /// a label, user data, filters, batching, ...
+    pub async fn run_with_options<I, R>(
+        &self,
+        requests: I,
+        options: impl Into<CrawlerAddRequestsOptions>,
+    ) -> anyhow::Result<FinalStatistics>
     where
         I: IntoIterator<Item = R>,
         R: Into<Request>,
@@ -1001,7 +1086,7 @@ where
             if inner.options.use_session_pool {
                 inner.session_pool_state.initialize().await?;
             }
-            let added = self.add_requests(requests).await?;
+            let added = self.add_requests_with_options(requests, options).await?;
             if let Some(rest) = added.wait_for_all_requests_to_be_added {
                 // The requests of a failed batch, and of the batches after it, are not crawled:
                 // said at error level, where JS stays silent.
@@ -1839,6 +1924,9 @@ struct RunState {
     /// Wakes the task loop.
     nudge: Notify,
     logged: parking_lot::Mutex<std::collections::HashSet<&'static str>>,
+    /// Set once [`run`](BasicCrawler::run) is over, its state saved, and [`finished`] notified.
+    done: std::sync::atomic::AtomicBool,
+    finished: Notify,
 }
 
 impl RunState {
@@ -1849,6 +1937,19 @@ impl RunState {
             aborted: Default::default(),
             nudge: Notify::new(),
             logged: Default::default(),
+            done: Default::default(),
+            finished: Notify::new(),
+        }
+    }
+
+    /// Waits until the run is over (see [`done`](Self::done)).
+    async fn wait_finished(&self) {
+        loop {
+            let finished = self.finished.notified();
+            if self.done.load(Ordering::Acquire) {
+                return;
+            }
+            finished.await;
         }
     }
 
@@ -1878,7 +1979,10 @@ struct LiveRun<'a>(&'a parking_lot::Mutex<Option<Arc<RunState>>>);
 
 impl Drop for LiveRun<'_> {
     fn drop(&mut self) {
-        self.0.lock().take();
+        if let Some(run) = self.0.lock().take() {
+            run.done.store(true, Ordering::Release);
+            run.finished.notify_waiters();
+        }
     }
 }
 
@@ -2034,5 +2138,18 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
         };
         let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
         Ok(self.0.send_request(request, &options).await?.body.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_crawler_without_an_id_calling_use_state_warns_once() {
+        assert!(!anonymous_use_state("use-state-test-a"));
+        assert!(!anonymous_use_state("use-state-test-a"), "the same crawler again");
+        assert!(anonymous_use_state("use-state-test-b"));
+        assert!(!anonymous_use_state("use-state-test-c"), "only once");
     }
 }
