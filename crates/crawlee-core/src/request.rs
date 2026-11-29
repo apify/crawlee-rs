@@ -448,6 +448,14 @@ pub fn compute_unique_key(
     always_enqueue: bool,
 ) -> String {
     let normalized_url = normalize_url(url, keep_url_fragment).unwrap_or_else(|| url.to_owned());
+    if !use_extended_unique_key && payload.is_some_and(|p| !p.is_empty()) && warn_once_for_payload(method) {
+        tracing::warn!(
+            "We've encountered a {} Request with a payload. This is fine. Just letting you know that if your \
+             requests point to the same URL and differ only in method and payload, you should see the \
+             `use_extended_unique_key` option of the request builder.",
+            method.to_ascii_uppercase()
+        );
+    }
 
     let unique_key = if use_extended_unique_key {
         let method = method.to_ascii_uppercase();
@@ -458,6 +466,22 @@ pub fn compute_unique_key(
     };
 
     if always_enqueue { format!("{}|{unique_key}", crypto_random_object_id(17)) } else { unique_key }
+}
+
+/// True the first time a request of `method` (other than `GET`) with a payload gets a unique key
+/// without the method and payload, which JS warns about once (`warningOnce`).
+fn warn_once_for_payload(method: &str) -> bool {
+    static WARNED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let method = method.to_ascii_uppercase();
+    if method == "GET" {
+        return false;
+    }
+    let mut warned = WARNED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if warned.contains(&method) {
+        return false;
+    }
+    warned.push(method);
+    true
 }
 
 /// First 8 characters of the base64 SHA-256 of the payload, with `+`, `/` and `=` removed.
@@ -665,6 +689,14 @@ impl<'de> Deserialize<'de> for Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_payload_without_an_extended_unique_key_is_warned_about_once_per_method() {
+        assert!(!warn_once_for_payload("get"));
+        assert!(warn_once_for_payload("PATCH"));
+        assert!(!warn_once_for_payload("patch"), "once");
+        assert!(warn_once_for_payload("DELETE"), "per method, as the message names it");
+    }
     use serde_json::json;
 
     #[test]
