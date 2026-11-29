@@ -37,7 +37,7 @@ pub use crate::storage::request_queue::{
 };
 pub use crate::storage::spilling::{SpillingOptions, SpillingRequestQueueBackend};
 pub use crate::system_info::SystemInfo;
-pub use crate::transaction::StorageTransaction;
+pub use crate::transaction::{StorageTransaction, StorageWriteMode, StorageWritePolicy};
 
 pub use crawlee_utils::EnqueueStrategy;
 

@@ -26,7 +26,18 @@ pub trait RequestHandler<C>: Send + Sync + 'static {
     fn max_timeout(&self) -> Option<std::time::Duration> {
         None
     }
+
+    /// Checks the `user_data` of requests being added against what their route expects (a
+    /// [`Router`](crate::Router) with typed handlers does), so that a bad request fails when it is
+    /// added rather than when it is handled. `None`: nothing to check.
+    fn user_data_validator(&self) -> Option<UserDataValidator> {
+        None
+    }
 }
+
+/// See [`RequestHandler::user_data_validator`].
+pub type UserDataValidator =
+    Arc<dyn Fn(&crawlee_core::Request) -> Result<(), crawlee_core::errors::RequestValidationError> + Send + Sync>;
 
 impl<C, F, Fut> RequestHandler<C> for F
 where

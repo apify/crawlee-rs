@@ -63,6 +63,15 @@ marker_error!(
     RequestThrottledError
 );
 
+/// A request's `userData` that does not match what its route expects (`RequestValidationError`).
+/// Not retryable: the data will not change.
+#[derive(Debug, Clone, thiserror::Error)]
+#[error("Request userData for label '{label}' failed schema validation:\n{issues}")]
+pub struct RequestValidationError {
+    pub label: String,
+    pub issues: String,
+}
+
 /// The failure of a callback registered with
 /// [`StorageTransaction::after_commit`](crate::transaction::StorageTransaction::after_commit)
 /// that ran after the writes had been committed. Not retryable: the writes are durable, so running

@@ -529,3 +529,44 @@ async fn redirect_outside_the_enqueue_strategy_is_skipped() {
     assert_eq!(stats.requests_skipped, 1);
     assert_eq!(hits.get("/page/elsewhere"), 1, "the redirect itself was followed");
 }
+
+/// `saveErrorSnapshots`: the page of the first occurrence of each error is saved as HTML in the
+/// default key-value store, once for the retries and once for the final failure; a response with
+/// an error status, whose body is not read as a page, has none.
+#[tokio::test]
+async fn error_snapshots_save_the_failed_page() {
+    use crawlee_basic::Statistics;
+    use crawlee_core::{Configuration, StorageIdentifier};
+
+    let (addr, _hits) = serve().await;
+    let dir = tempfile::tempdir().unwrap();
+    let services =
+        Services::from_configuration(Configuration { storage_dir: dir.path().to_owned(), ..Configuration::default() });
+    let statistics = Arc::new(Statistics::with_id("snapshots").with_save_error_snapshots(true));
+    let crawler = HttpCrawler::builder()
+        .services(services.clone())
+        .statistics(statistics.clone())
+        .max_request_retries(1)
+        .request_handler(|ctx: HttpContext| async move {
+            if ctx.request().url.ends_with("/page/a") {
+                anyhow::bail!("Price not found on the page");
+            }
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/page/a"), format!("http://{addr}/page/error")]).await.unwrap();
+
+    let stats = statistics.snapshot();
+    assert_eq!(stats.error_snapshots.len(), 1, "{:?}", stats.error_snapshots);
+    assert_eq!(stats.retry_error_snapshots.len(), 1);
+    let url = stats.error_snapshots.values().next().unwrap();
+    assert!(url.starts_with("file://"), "{url}");
+    let key = url.rsplit('/').next().unwrap().trim_end_matches(".html");
+    assert!(key.starts_with("ERROR_SNAPSHOT_") && key.ends_with("_Price-not-found-on-the-page"), "{key}");
+
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let record = store.get_record(key).await.unwrap().unwrap();
+    assert_eq!(record.content_type.as_deref(), Some("text/html"));
+    assert!(String::from_utf8_lossy(&record.value).contains("<title>A</title>"));
+}

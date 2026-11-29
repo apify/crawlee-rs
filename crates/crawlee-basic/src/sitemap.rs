@@ -479,9 +479,13 @@ pub fn discover_valid_sitemaps<'a>(
         stream::once(discover_for_site(hostname, urls, client, options)).map(stream::iter).flatten().boxed()
     });
     let mut seen = HashSet::new();
+    let deadline = tokio::time::Instant::now() + options.timeout;
+    // Ends when the timeout elapses, also while a request is pending; what is found after the
+    // deadline is dropped, so that the timeout holds whichever is polled first.
     let discovered = stream::select_all(per_site)
-        .filter(move |url| std::future::ready(seen.insert(url.clone())))
-        .take_until(tokio::time::sleep(options.timeout));
+        .take_until(tokio::time::sleep_until(deadline))
+        .take_while(move |_| std::future::ready(tokio::time::Instant::now() < deadline))
+        .filter(move |url| std::future::ready(seen.insert(url.clone())));
     Ok(discovered.boxed())
 }
 

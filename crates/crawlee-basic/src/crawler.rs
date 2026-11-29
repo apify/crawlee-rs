@@ -35,9 +35,66 @@ use crate::robots::RobotsCache;
 use crate::session::{Session, SessionPool, SessionPoolOptions};
 use crate::statistics::{FinalStatistics, Statistics};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
 const MAYBE_RUN_INTERVAL: Duration = Duration::from_millis(500);
+/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, a hash
+/// of the error and the start of its message. As JS hashes the stack trace (the message and where
+/// it was thrown), the error with its causes and its backtrace are hashed, when a backtrace was
+/// captured (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`); else the error alone.
+fn error_snapshot_key(error: &anyhow::Error) -> String {
+    use sha2::Digest as _;
+    let backtrace = error.backtrace();
+    let stack = match backtrace.status() {
+        std::backtrace::BacktraceStatus::Captured => format!("{error:#}\n{backtrace}"),
+        _ => format!("{error:#}"),
+    };
+    let digest = sha2::Sha256::digest(stack.as_bytes());
+    let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..30].to_owned();
+    let message = error.to_string();
+    let message = if message.is_empty() { "An error occurred".to_owned() } else { message };
+    let prefix: String = message.chars().take(30).collect();
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let sanitize = |text: &str| text.trim_matches(|c: char| !is_word(c)).to_owned();
+    let name = format!("ERROR_SNAPSHOT_{}_{}", sanitize(&hash), sanitize(prefix.trim()));
+    let mut key = String::with_capacity(name.len());
+    let mut in_non_word = false;
+    for c in name.chars() {
+        if is_word(c) {
+            key.push(c);
+            in_non_word = false;
+        } else if !in_non_word {
+            key.push('-');
+            in_non_word = true;
+        }
+    }
+    key.chars().take(250).collect()
+}
+
+/// Saves the page of the failed attempt as the snapshot of the first occurrence of an error
+/// (`ErrorSnapshotter.captureSnapshot`), and records its URL. Fails silently, as in JS.
+async fn capture_error_snapshot(
+    shared: &CrawlerShared,
+    attempt: Option<&RequestScope>,
+    error: &anyhow::Error,
+    message: &str,
+    retry: bool,
+) {
+    if !shared.statistics.save_error_snapshots() {
+        return;
+    }
+    let Some(html) = attempt.and_then(|attempt| attempt.error_snapshot_html.lock().clone()) else { return };
+    let key = error_snapshot_key(error);
+    let store = &shared.key_value_store;
+    if store.set_bytes(&key, bytes::Bytes::from(html()), Some("text/html")).await.is_err() {
+        return;
+    }
+    if let Ok(Some(url)) = store.get_public_url(&key).await {
+        shared.statistics.set_error_snapshot(retry, message, url);
+    }
+}
+
 /// Releases the session-specific proxy of a session nothing will use again, once the attempt
 /// (with its error handlers) is over, however it ends.
 struct ReleaseProxy {
@@ -104,6 +161,51 @@ pub struct CrawlerOptions {
     /// Keep running when the queue is empty, waiting for more requests, until
     /// [`stop`](BasicCrawler::stop) is called (`keepAlive`).
     pub keep_alive: bool,
+    /// Whether the storage writes of a request handler are applied only when it succeeds, and how
+    /// requests it adds are treated (`transactionalStorage`).
+    pub transactional_storage: TransactionalStorage,
+}
+
+/// The storage writes of request handlers (`transactionalStorage`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransactionalStorage {
+    /// Applied only when the handler succeeds, so a failed attempt leaves nothing behind and its
+    /// retry does not write twice (`true`, the default). The policy says when the requests it
+    /// adds are added: right away, or with the other writes.
+    Enabled(StorageWritePolicy),
+    /// Applied whatever the outcome (`false`): a failing handler keeps what it wrote. The writes
+    /// are made when the attempt ends rather than when they are called for, as the context's
+    /// write methods are synchronous; requests are added right away.
+    Disabled,
+}
+
+impl Default for TransactionalStorage {
+    fn default() -> Self {
+        TransactionalStorage::Enabled(StorageWritePolicy::default())
+    }
+}
+
+impl From<bool> for TransactionalStorage {
+    fn from(enabled: bool) -> Self {
+        if enabled { TransactionalStorage::default() } else { TransactionalStorage::Disabled }
+    }
+}
+
+impl From<StorageWritePolicy> for TransactionalStorage {
+    fn from(policy: StorageWritePolicy) -> Self {
+        TransactionalStorage::Enabled(policy)
+    }
+}
+
+impl TransactionalStorage {
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, TransactionalStorage::Enabled(_))
+    }
+
+    /// Whether the requests handlers add wait for the commit.
+    pub fn defers_requests(&self) -> bool {
+        matches!(self, TransactionalStorage::Enabled(StorageWritePolicy { request_queue: StorageWriteMode::Deferred }))
+    }
 }
 
 impl Default for CrawlerOptions {
@@ -122,6 +224,7 @@ impl Default for CrawlerOptions {
             respect_robots_txt: None,
             same_domain_delay: Duration::ZERO,
             keep_alive: false,
+            transactional_storage: TransactionalStorage::default(),
         }
     }
 }
@@ -360,6 +463,13 @@ where
     /// See [`CrawlerOptions::keep_alive`].
     pub fn keep_alive(mut self, keep_alive: bool) -> Self {
         self.options.keep_alive = keep_alive;
+        self
+    }
+
+    /// See [`CrawlerOptions::transactional_storage`]: `false`, or a [`StorageWritePolicy`] such as
+    /// `StorageWritePolicy { request_queue: StorageWriteMode::Deferred }`.
+    pub fn transactional_storage(mut self, transactional_storage: impl Into<TransactionalStorage>) -> Self {
+        self.options.transactional_storage = transactional_storage.into();
         self
     }
 
@@ -677,6 +787,8 @@ where
                     max_crawl_depth: inner.options.max_crawl_depth,
                     max_requests_per_crawl: inner.options.max_requests_per_crawl,
                     on_skipped_request: inner.on_skipped_request.clone(),
+                    user_data_validator: inner.handler.user_data_validator(),
+                    transactional_storage: inner.options.transactional_storage,
                     send_request_timeout: inner.options.send_request_timeout,
                     requests_added: Notify::new(),
                     state_key: if inner.has_explicit_id {
@@ -1546,9 +1658,8 @@ where
         // the commit timeout of its own, as in JS.
         if result.is_ok() {
             result = scope.transaction.commit().await;
-        }
-        if result.is_err() {
-            scope.transaction.rollback();
+        } else {
+            self.end_failed_transaction(&scope).await;
         }
         let mut request = scope.take_returned().unwrap_or(snapshot);
 
@@ -1592,6 +1703,16 @@ where
         // pipeline in Crawlee for JS.
         scope.run_deferred_cleanups().await;
         outcome
+    }
+
+    /// Ends the transaction of a failed attempt: rolled back, or with transactional storage
+    /// disabled, committed, as the writes would have been applied as they were made.
+    async fn end_failed_transaction(&self, scope: &RequestScope) {
+        if self.inner.options.transactional_storage.is_enabled() {
+            scope.transaction.rollback();
+        } else if let Err(error) = scope.transaction.commit().await {
+            tracing::warn!("Failed to apply the storage writes of a failed request: {error:#}");
+        }
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -1788,7 +1909,9 @@ where
         let error = Arc::new(error);
 
         if self.can_be_retried(request, kind) {
-            shared.statistics.record_retry(&message);
+            if shared.statistics.record_retry(&message) {
+                capture_error_snapshot(shared, attempt, &error, &message, true).await;
+            }
             if let Some(handler) = &self.inner.error_handler
                 && let Err(handler_error) =
                     self.call_error_handler(handler, shared, attempt, request, error.clone()).await
@@ -1828,7 +1951,9 @@ where
         {
             session.retire();
         }
-        shared.statistics.record_error(&message);
+        if shared.statistics.record_error(&message) {
+            capture_error_snapshot(shared, attempt, &error, &message, false).await;
+        }
         manager.mark_request_as_handled(request).await?;
         shared.statistics.record_failure(started.elapsed(), request.retry_count);
         tracing::error!("Request failed and reached maximum retries. {message}");
@@ -1880,11 +2005,11 @@ where
         let result = match outcome {
             Ok(Ok(())) => scope.transaction.commit().await,
             Ok(Err(err)) => {
-                scope.transaction.rollback();
+                self.end_failed_transaction(&scope).await;
                 Err(err)
             }
             Err(panic) => {
-                scope.transaction.rollback();
+                self.end_failed_transaction(&scope).await;
                 Err(panic_error(panic))
             }
         };
@@ -2166,6 +2291,24 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_snapshot_keys_have_the_format_of_js() {
+        let key = error_snapshot_key(&anyhow::anyhow!("Price not found: $12.50 (page 3)!"));
+        let (hash, message) = key.strip_prefix("ERROR_SNAPSHOT_").unwrap().split_once('_').unwrap();
+        assert_eq!(hash.len(), 30);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        // The first 30 characters of the message, with non-word characters as dashes.
+        assert_eq!(message, "Price-not-found-12-50-page");
+        // From one place: the same message gives the same key, another one another key. (With a
+        // backtrace captured, errors from other places get other keys, as stack traces do in JS.)
+        let keys: Vec<String> = ["12.50", "12.50", "12.51"]
+            .into_iter()
+            .map(|price| error_snapshot_key(&anyhow::anyhow!("Price not found: ${price} (page 3)!")))
+            .collect();
+        assert_eq!(keys[0], keys[1]);
+        assert_ne!(keys[0], keys[2]);
+    }
 
     #[test]
     fn a_second_crawler_without_an_id_calling_use_state_warns_once() {

@@ -19,10 +19,10 @@ pub mod throttling;
 pub mod timeout;
 
 pub use crate::autoscaling::{ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalsOptions};
-pub use crate::context::{BasicContext, CrawlingContext};
+pub use crate::context::{BasicContext, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, HttpUrlListFetcher, StatusMessageCallback,
-    StatusMessageInfo, TaskLoopOptions, TaskLoopPredicate,
+    StatusMessageInfo, StorageWriteMode, StorageWritePolicy, TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
 };
 pub use crate::enqueue::{
     CrawlerAddRequestsOptions, EnqueueLinksOptions, EnqueueLinksResult, SkipReason, SkippedRequest,

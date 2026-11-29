@@ -574,7 +574,7 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
                         anyhow::bail!("could not notify");
                     }
                     Ok(())
-                });
+                })?;
                 Ok(())
             }
         })
@@ -680,6 +680,114 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
     let (_, second_options) = &sent[1];
     assert_eq!(second_options.proxy_url.as_ref().unwrap().as_str(), "http://per-call.proxy:8000/");
     assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));
+}
+
+#[tokio::test]
+async fn typed_routes_check_user_data_when_requests_are_added() {
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        #[allow(dead_code)]
+        sku: u32,
+    }
+
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counter = handled.clone();
+    let mut router = Router::<BasicContext>::new();
+    router.add_typed_handler("DETAIL", move |ctx: BasicContext, _detail: Detail| {
+        let counter = counter.clone();
+        async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            // A bad request from a handler fails it, without a retry.
+            if ctx.request().url.ends_with("/1") {
+                let bad = Request::builder("https://a.dev/bad").label("DETAIL").build()?;
+                ctx.add_requests([bad]).await?;
+            }
+            Ok(())
+        }
+    });
+    router.add_default_handler(|_ctx: BasicContext| async move { Ok(()) });
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
+
+    let good = || Request::builder("https://a.dev/1").label("DETAIL").user_data(&json!({ "sku": 1 })).unwrap().build();
+    let err = crawler
+        .add_requests([good().unwrap(), Request::builder("https://a.dev/2").label("DETAIL").build().unwrap()])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .starts_with("Request userData for label 'DETAIL' failed schema validation:\nmissing field `sku`"),
+        "{err}"
+    );
+    // Labels without a typed route are not checked.
+    crawler.add_requests([Request::builder("https://a.dev/other").label("OTHER").build().unwrap()]).await.unwrap();
+
+    let stats = crawler.run([good().unwrap()]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
+    assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn without_transactional_storage_a_failed_attempt_keeps_its_writes() {
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .transactional_storage(false)
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.push_data(&json!({ "attempt": ctx.request().retry_count }))?;
+            assert!(ctx.after_storage_commit(|_| async { Ok(()) }).is_err(), "no commit to wait for");
+            anyhow::bail!("boom")
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1);
+    // Both attempts wrote their item, as JS applies writes as they are made.
+    assert_eq!(items(&crawler).await, [json!({ "attempt": 0 }), json!({ "attempt": 1 })]);
+}
+
+#[tokio::test]
+async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
+    use crawlee_basic::{StorageWriteMode, StorageWritePolicy};
+
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let in_handler = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .transactional_storage(StorageWritePolicy { request_queue: StorageWriteMode::Deferred })
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                let url = ctx.request().url.clone();
+                seen.lock().push(url.clone());
+                if url.ends_with("/start") {
+                    let attempt = ctx.request().retry_count;
+                    let result = ctx
+                        .add_requests([
+                            format!("https://a.dev/child-{attempt}"),
+                            format!("https://a.dev/child-{attempt}"),
+                        ])
+                        .await?;
+                    let present: Vec<bool> =
+                        result.added_requests.iter().map(|added| added.was_already_present).collect();
+                    assert_eq!(present, [false, true], "the second is the same request");
+                    // Not in the queue before the commit.
+                    assert_eq!(ctx.request_manager().total_count().await?, 1);
+                    if attempt == 0 {
+                        anyhow::bail!("boom");
+                    }
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/start"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_retries), (2, 1));
+    let mut seen = seen.lock().clone();
+    seen.sort();
+    // The child of the failed attempt was never added.
+    assert_eq!(seen, ["https://a.dev/child-1", "https://a.dev/start", "https://a.dev/start"]);
 }
 
 #[tokio::test]

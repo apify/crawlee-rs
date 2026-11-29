@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 
-use crawlee_core::errors::NonRetryableError;
+use crawlee_core::Request;
+use crawlee_core::errors::RequestValidationError;
 
 use crate::context::CrawlingContext;
 use crate::errors::MissingRouteError;
@@ -15,6 +16,8 @@ use crate::handler::{BoxFuture, RequestHandler};
 
 type Route<C> = Arc<dyn RequestHandler<C>>;
 type Middleware<C> = Arc<dyn Fn(C) -> BoxFuture<anyhow::Result<C>> + Send + Sync>;
+/// Checks the `user_data` of a request against a typed route; the error says what is wrong.
+type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 
 /// Dispatches requests to handlers by label, falling back to the default handler.
 ///
@@ -43,11 +46,19 @@ pub struct Router<C> {
     /// Handler timeouts of the routes that override the crawler's.
     timeouts: HashMap<Option<String>, Duration>,
     middlewares: Vec<Middleware<C>>,
+    /// The `user_data` checks of the typed routes, by label.
+    validators: HashMap<String, RouteValidator>,
 }
 
 impl<C> Default for Router<C> {
     fn default() -> Self {
-        Router { routes: HashMap::new(), default: None, timeouts: HashMap::new(), middlewares: Vec::new() }
+        Router {
+            routes: HashMap::new(),
+            default: None,
+            timeouts: HashMap::new(),
+            middlewares: Vec::new(),
+            validators: HashMap::new(),
+        }
     }
 }
 
@@ -102,9 +113,11 @@ impl<C: CrawlingContext> Router<C> {
         self.add_default_handler(handler)
     }
 
-    /// Adds a handler that receives the request's `user_data` deserialized into `T`. A request
-    /// whose data does not match fails without retries, like a failed schema validation in
-    /// Crawlee for JS.
+    /// Adds a handler that receives the request's `user_data` deserialized into `T`, like a
+    /// route with a schema in Crawlee for JS. A request whose data does not deserialize fails with
+    /// a [`RequestValidationError`], not retried: when it is added to the crawler (by
+    /// `add_requests`, `run` or `enqueue_links` of the crawler or a context), and else when it is
+    /// handled.
     pub fn add_typed_handler<T, F, Fut>(&mut self, label: impl Into<String>, handler: F) -> &mut Self
     where
         T: DeserializeOwned + Send + 'static,
@@ -114,14 +127,17 @@ impl<C: CrawlingContext> Router<C> {
         let label = label.into();
         let route_label = label.clone();
         let handler = Arc::new(handler);
+        self.validators.insert(
+            label.clone(),
+            Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())),
+        );
         self.add_handler(label, move |ctx: C| {
             let handler = handler.clone();
             let parsed = ctx.basic().request().user_data_as::<T>();
             let route_label = route_label.clone();
             async move {
-                let data = parsed.map_err(|err| {
-                    NonRetryableError::new(format!("Invalid userData for route '{route_label}': {err}"))
-                })?;
+                let data =
+                    parsed.map_err(|err| RequestValidationError { label: route_label, issues: err.to_string() })?;
                 handler(ctx, data).await
             }
         })
@@ -188,6 +204,24 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
 
     fn max_timeout(&self) -> Option<Duration> {
         self.timeouts.values().copied().max()
+    }
+
+    /// The check of the route a request's label leads to, if it is a typed one. A label without a
+    /// route of its own leads to the default route, which has none.
+    fn user_data_validator(&self) -> Option<crate::handler::UserDataValidator> {
+        if self.validators.is_empty() {
+            return None;
+        }
+        let validators = self.validators.clone();
+        Some(Arc::new(move |request: &Request| {
+            let Some(label) = request.label() else { return Ok(()) };
+            match validators.get(label) {
+                Some(validate) => {
+                    validate(request).map_err(|issues| RequestValidationError { label: label.to_owned(), issues })
+                }
+                None => Ok(()),
+            }
+        }))
     }
 }
 
