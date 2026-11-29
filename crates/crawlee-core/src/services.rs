@@ -151,6 +151,31 @@ impl Services {
         self.open_key_value_store(&StorageIdentifier::Default).await?.get_auto_saved_value(key, default).await
     }
 
+    /// A state saved under `name` (`CRAWLEE_GLOBAL_STATE` by default) in `store` on every
+    /// `PersistState` event, as the standalone `useState(name, default, { keyValueStoreName })` of
+    /// JS (whose store is the default one unless named).
+    pub async fn use_state<T>(
+        &self,
+        name: Option<&str>,
+        store: &StorageIdentifier,
+        default: impl Fn() -> T + Send + Sync + 'static,
+    ) -> StorageResult<Arc<SerdeState<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        let key = name.filter(|name| !name.is_empty()).unwrap_or("CRAWLEE_GLOBAL_STATE");
+        self.open_key_value_store(store).await?.get_auto_saved_value(key, default).await
+    }
+
+    /// Empties the run-scoped storages (the default and aliased ones) now, whatever
+    /// [`purge_on_start`](Configuration::purge_on_start) says, as `purgeDefaultStorages()` of JS
+    /// does by default. A later [`purge_on_start`](Self::purge_on_start) does not purge again.
+    pub async fn purge_default_storages(&self) -> StorageResult<()> {
+        self.storage.purge().await?;
+        let _ = self.purged.set(());
+        Ok(())
+    }
+
     /// Opens a dataset, returning the instance already open for the same id, name or alias
     /// (`StorageInstanceManager.openStorage` in JS). The run-scoped storages are purged first if
     /// [`purge_on_start`](Configuration::purge_on_start) is set and they were not yet.
@@ -380,6 +405,30 @@ mod tests {
         let other = Arc::new(CountingBackend::default());
         Services::with_configuration(Configuration::default(), other.clone()).purge_on_start().await.unwrap();
         assert_eq!(other.purges.load(Ordering::SeqCst), 1, "another backend is purged too");
+    }
+
+    #[tokio::test]
+    async fn use_state_and_purge_default_storages_as_in_js() {
+        let config = Configuration { purge_on_start: false, ..Configuration::default() };
+        let services = Services::with_configuration(config, Arc::new(MemoryStorageBackend::new()));
+
+        // `useState(name, default, { keyValueStoreName })`, and its default key.
+        let store = StorageIdentifier::name("states");
+        let state = services.use_state(None, &store, || 1_u32).await.unwrap();
+        *state.lock() = 7;
+        services.events.emit(crate::Event::PersistState { is_migrating: false });
+        services.events.wait_for_all_listeners_to_complete().await;
+        let saved: Option<u32> =
+            services.open_key_value_store(&store).await.unwrap().get_value("CRAWLEE_GLOBAL_STATE").await.unwrap();
+        assert_eq!(saved, Some(7));
+
+        // `purgeDefaultStorages()` purges, whatever `purgeOnStart` says.
+        let dataset = services.open_dataset(&StorageIdentifier::Default).await.unwrap();
+        dataset.push_data(&serde_json::json!({ "a": 1 })).await.unwrap();
+        services.purge_on_start().await.unwrap();
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 1, "purge_on_start is off");
+        services.purge_default_storages().await.unwrap();
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 0);
     }
 
     #[tokio::test]
