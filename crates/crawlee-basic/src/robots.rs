@@ -73,7 +73,7 @@ impl RobotsTxtFile {
         Self::find_with_options(url, client, &options).await
     }
 
-    async fn find_with_options(
+    pub(crate) async fn find_with_options(
         url: &str,
         client: &dyn HttpClient,
         options: &SendOptions,

@@ -168,7 +168,11 @@ JS, it does not write a record equal to the one it last saved or restored, and
     the crawl with a `PersistentRateLimitError` once nothing else can be crawled, unless the
     crawler keeps alive. Its requests stay queued.
 - **Sitemaps.** `Sitemap::load` fetches sitemaps, nested and gzipped ones included, and returns
-  their pages.
+  their pages; `Sitemap::from_xml_string` starts from sitemap XML instead.
+  - `parse_sitemap` streams the pages with the sitemap that listed them, and optionally the nested
+    sitemaps it follows; `nested_sitemap_filter` decides which ones are followed.
+  - `discover_valid_sitemaps` finds the sitemaps of sites: from robots.txt, from URLs that name a
+    sitemap file, or at the well-known paths.
   - `SitemapRequestLoader` crawls them in the background, loading `concurrency` sitemaps at once
     (one by default). Put it in front of a request queue with `RequestManagerTandem`.
   - Its progress is saved, so a resumed crawl continues where it stopped.
@@ -275,8 +279,7 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
   - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
     `persistenceTimeoutMillis`.
 - **Utilities:**
-  - the social-handle helpers, `htmlToText`, `parseOpenGraph` and `extractMicrodata`;
-  - `discoverValidSitemaps`, `Sitemap.fromXmlString` and the nested-sitemap options.
+  - the social-handle helpers, `htmlToText`, `parseOpenGraph` and `extractMicrodata`.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

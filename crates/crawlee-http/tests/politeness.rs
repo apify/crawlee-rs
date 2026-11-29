@@ -14,10 +14,14 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use parking_lot::Mutex;
 
-use crawlee_basic::sitemap::{Sitemap, SitemapOptions};
+use crawlee_basic::sitemap::{
+    DiscoverSitemapsOptions, ParsedSitemapItem, Sitemap, SitemapOptions, SitemapSource, discover_valid_sitemaps,
+    parse_sitemap,
+};
 use crawlee_basic::{SitemapRequestLoader, SitemapRequestLoaderOptions};
 use crawlee_core::{LoaderStatus, RequestLoader, RequestManagerTandem, Services, StorageIdentifier};
 use crawlee_http::{EnqueueLinksOptions, HtmlContext, HtmlCrawler};
+use futures::StreamExt;
 
 #[derive(Clone, Default)]
 struct Site {
@@ -140,6 +144,13 @@ async fn serve(robots: Option<&'static str>) -> Site {
         .route("/page/{name}", get(page))
         .route("/private/{name}", get(page))
         .route("/sitemaps/{name}", get(sitemap))
+        .route(
+            "/sitemap.xml",
+            get(|State(site): State<Site>| async move {
+                site.hit("/sitemap.xml");
+                "<urlset></urlset>"
+            }),
+        )
         .with_state(site.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     *site.addr.lock() = Some(listener.local_addr().unwrap());
@@ -337,4 +348,102 @@ async fn a_sitemap_that_is_a_source_and_a_nested_entry_is_fetched_once() {
     urls.sort_unstable();
     assert_eq!(urls, ["/page/excluded", "/page/s1", "/page/s2", "/page/s3"]);
     assert_eq!(site.hits("/sitemaps/list.txt"), 1);
+}
+
+/// `nestedSitemapFilter` and `emitNestedSitemaps`: a filtered nested sitemap is not fetched, and
+/// the followed ones come before their pages.
+#[tokio::test]
+async fn nested_sitemaps_can_be_filtered_and_emitted() {
+    let site = serve(None).await;
+    let base = site.base();
+    let client = crawlee_http_client::default_client();
+    let options = SitemapOptions {
+        emit_nested_sitemaps: true,
+        nested_sitemap_filter: Some(Arc::new(|url: &str| !url.ends_with("list.txt"))),
+        ..SitemapOptions::default()
+    };
+    let items: Vec<ParsedSitemapItem> =
+        parse_sitemap([SitemapSource::Url(format!("{base}/sitemaps/index.xml"))], client.as_ref(), &options)
+            .collect()
+            .await;
+    let described: Vec<String> = items
+        .iter()
+        .map(|item| match item {
+            ParsedSitemapItem::NestedSitemap(url) => format!("nested {}", url.trim_start_matches(&base)),
+            ParsedSitemapItem::Url(entry) => format!(
+                "{} from {}",
+                entry.url.loc.trim_start_matches(&base),
+                entry.origin_sitemap_url.trim_start_matches(&base)
+            ),
+        })
+        .collect();
+    assert_eq!(
+        described,
+        [
+            "nested /sitemaps/pages.xml.gz",
+            "/page/s1 from /sitemaps/pages.xml.gz",
+            "/page/s2 from /sitemaps/pages.xml.gz"
+        ]
+    );
+    assert_eq!(site.hits("/sitemaps/list.txt"), 0, "filtered out before it is fetched");
+
+    // Without emitting them, only pages come out.
+    let sitemap = Sitemap::load(&[format!("{base}/sitemaps/index.xml")], client.as_ref(), &options).await;
+    assert_eq!(sitemap.urls.len(), 2);
+}
+
+/// `Sitemap.fromXmlString`: the pages of the XML whatever their site, and those of the sitemaps
+/// it lists, fetched.
+#[tokio::test]
+async fn sitemaps_from_xml_strings() {
+    let site = serve(None).await;
+    let base = site.base();
+    let client = crawlee_http_client::default_client();
+    let options = SitemapOptions::default();
+
+    let pages =
+        "<urlset><url><loc>https://elsewhere.test/a</loc></url><url><loc>https://other.test/b</loc></url></urlset>";
+    let sitemap = Sitemap::from_xml_string(pages, client.as_ref(), &options).await;
+    assert_eq!(sitemap.urls, ["https://elsewhere.test/a", "https://other.test/b"]);
+
+    let index = format!("<sitemapindex><sitemap><loc>{base}/sitemaps/list.txt</loc></sitemap></sitemapindex>");
+    let sitemap = Sitemap::from_xml_string(&index, client.as_ref(), &options).await;
+    let urls: Vec<&str> = sitemap.urls.iter().map(|url| url.trim_start_matches(&base)).collect();
+    assert_eq!(urls, ["/page/s3", "/page/excluded"]);
+
+    // The origin of a raw sitemap's pages is its content's hash.
+    let items: Vec<ParsedSitemapItem> =
+        parse_sitemap([SitemapSource::Raw(pages.to_owned())], client.as_ref(), &options).collect().await;
+    let ParsedSitemapItem::Url(entry) = &items[0] else { panic!("a page") };
+    assert!(entry.origin_sitemap_url.starts_with("raw://"), "{}", entry.origin_sitemap_url);
+    assert_eq!(entry.origin_sitemap_url.len(), "raw://".len() + 44);
+}
+
+/// `discoverValidSitemaps`: the sitemaps robots.txt lists (on any site), then the well-known
+/// paths that exist; a URL naming a sitemap file is taken instead of probing.
+#[tokio::test]
+async fn sitemaps_are_discovered() {
+    let site = serve(Some("Sitemap: https://cdn.example.test/sitemap.xml\nSitemap: ftp://x.test/s.xml\n")).await;
+    let base = site.base();
+    let client = crawlee_http_client::default_client();
+    let options = DiscoverSitemapsOptions::default();
+
+    let urls = [format!("{base}/page/start?q=1#top"), format!("{base}/page/other")];
+    let found: Vec<String> = discover_valid_sitemaps(&urls, client.as_ref(), &options).unwrap().collect().await;
+    assert_eq!(found, ["https://cdn.example.test/sitemap.xml".to_owned(), format!("{base}/sitemap.xml")]);
+    assert_eq!(site.hits("/robots.txt"), 1);
+    assert_eq!(site.hits("/sitemap.xml"), 1, "probed once, with HEAD");
+
+    let urls = [format!("{base}/page/start"), format!("{base}/my-sitemap.xml")];
+    let found: Vec<String> = discover_valid_sitemaps(&urls, client.as_ref(), &options).unwrap().collect().await;
+    assert_eq!(found, ["https://cdn.example.test/sitemap.xml".to_owned(), format!("{base}/my-sitemap.xml")]);
+    assert_eq!(site.hits("/sitemap.xml"), 1, "not probed again");
+
+    assert!(discover_valid_sitemaps(&["not a url".to_owned()], client.as_ref(), &options).is_err());
+
+    // The whole discovery has a timeout.
+    let instant = DiscoverSitemapsOptions { timeout: Duration::ZERO, ..DiscoverSitemapsOptions::default() };
+    let found: Vec<String> =
+        discover_valid_sitemaps(&[format!("{base}/page/start")], client.as_ref(), &instant).unwrap().collect().await;
+    assert!(found.is_empty());
 }
