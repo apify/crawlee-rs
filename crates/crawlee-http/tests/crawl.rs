@@ -176,6 +176,41 @@ async fn html_crawl_follows_same_hostname_links() {
 }
 
 #[tokio::test]
+async fn links_resolve_against_the_given_base_url() {
+    // As in JS: relative links resolve against `baseUrl ?? loadedUrl ?? url`.
+    let (addr, _) = serve().await;
+    let base = url::Url::parse(&format!("http://{addr}/page/sub/")).unwrap();
+    let expected = base.join("b?x=1&y=2").unwrap();
+    let found = Arc::new(parking_lot::Mutex::new(None));
+    let out = found.clone();
+    let crawler = HtmlCrawler::builder()
+        .services(Services::in_memory())
+        .request_handler(move |ctx: HtmlContext| {
+            let (base, out) = (base.clone(), out.clone());
+            async move {
+                let extracted = ctx.extract_links_with_base_url(None, &base).await?;
+                // Dropped by the transform, so nothing is crawled.
+                let enqueued = ctx
+                    .enqueue_links(EnqueueLinksOptions::new().base_url(base).transform(|_| None))
+                    .await?
+                    .skipped
+                    .into_iter()
+                    .map(|(url, _)| url)
+                    .collect::<Vec<_>>();
+                *out.lock() = Some((extracted, enqueued));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
+    let (extracted, enqueued) = found.lock().take().unwrap();
+    assert!(extracted.contains(&expected), "{extracted:?}");
+    assert!(enqueued.contains(&expected), "{enqueued:?}");
+}
+
+#[tokio::test]
 async fn enqueue_options_filter_and_label() {
     let (addr, hits) = serve().await;
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
