@@ -33,6 +33,8 @@ futures = "0.3"
 globset = "0.4"
 http = "1"
 indexmap = { version = "2", features = ["serde"] }
+# JSON5, which Crawlee for JS parses crawlee.json and JSON key-value records with.
+json5 = "1"
 lol_html = "3"
 mime = "0.3"
 parking_lot = "0.12"
