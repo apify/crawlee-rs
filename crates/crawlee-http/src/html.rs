@@ -107,7 +107,7 @@ impl Document {
     }
 
     /// Parses `text` as [XML](Self::parse_xml) when `xml` is set, as HTML otherwise.
-    pub(crate) fn parse_as(text: &str, xml: bool) -> Self {
+    pub fn parse_as(text: &str, xml: bool) -> Self {
         if xml { Document::parse_xml(text) } else { Document::parse(text) }
     }
 
