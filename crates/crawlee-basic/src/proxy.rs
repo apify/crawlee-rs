@@ -1,9 +1,11 @@
 //! Proxy rotation. Each new session gets the next proxy; a session keeps its proxy for life, so
 //! rotating a blocked session also rotates its proxy.
 
+use std::future::Future;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use futures::future::BoxFuture;
 use url::Url;
 
 /// A proxy assigned to a session.
@@ -53,6 +55,14 @@ pub trait ProxySource: Send + Sync {
     /// The proxy for a new session, or `None` to connect directly.
     fn new_proxy_info(&self, session_id: &str) -> Option<ProxyInfo>;
 
+    /// [`new_proxy_info`](Self::new_proxy_info) for a source that has to wait for its proxies,
+    /// or can fail to get one (an async `newUrlFunction`). The session pool calls this one;
+    /// by default it is the synchronous one.
+    fn new_proxy_info_async<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<ProxyInfo>>> {
+        let proxy_info = self.new_proxy_info(session_id);
+        Box::pin(std::future::ready(Ok(proxy_info)))
+    }
+
     /// The proxy of a session restored from the saved state of the session pool. Return the
     /// equivalent proxy usable in the current environment (for example, the Apify Proxy endpoint
     /// after a migration), the argument itself when there is nothing to refresh, or `None` to
@@ -88,6 +98,10 @@ proxy_url_entries!(&str, String, &String);
 /// A function that gives the URL of each new proxy, or `None` for no proxy (`newUrlFunction`).
 pub type NewUrlFunction = Arc<dyn Fn() -> Option<Url> + Send + Sync>;
 
+/// An asynchronous [`NewUrlFunction`], which may fail, and gives the URL as text, checked when it
+/// is used (`newUrlFunction` returning a promise).
+pub type AsyncNewUrlFunction = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Option<String>>> + Send + Sync>;
+
 enum Urls {
     /// Rotated round-robin; `None` entries mean no proxy.
     List {
@@ -95,6 +109,7 @@ enum Urls {
         next: AtomicUsize,
     },
     Function(NewUrlFunction),
+    AsyncFunction(AsyncNewUrlFunction),
 }
 
 /// Proxies from a fixed list of URLs rotated round-robin (`proxyUrls` in Crawlee for JS), or from
@@ -107,7 +122,9 @@ impl std::fmt::Debug for ProxyConfiguration {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match &self.urls {
             Urls::List { urls, .. } => f.debug_struct("ProxyConfiguration").field("urls", urls).finish(),
-            Urls::Function(_) => f.debug_struct("ProxyConfiguration").field("new_url_function", &true).finish(),
+            Urls::Function(_) | Urls::AsyncFunction(_) => {
+                f.debug_struct("ProxyConfiguration").field("new_url_function", &true).finish()
+            }
         }
     }
 }
@@ -159,18 +176,55 @@ impl ProxyConfiguration {
         ProxyConfiguration { urls: Urls::Function(Arc::new(new_url)) }
     }
 
-    /// The next proxy URL, or `None` for no proxy (`newUrl`).
-    pub fn new_url(&self) -> Option<Url> {
+    /// Awaits `new_url` for the URL of each new proxy (`newUrlFunction` returning a promise):
+    /// `None` means no proxy, and an error, or a URL that does not parse, fails the session
+    /// being created, and with it the request.
+    pub fn with_async_new_url_function<F, Fut>(new_url: F) -> Self
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<Option<String>>> + Send + 'static,
+    {
+        ProxyConfiguration { urls: Urls::AsyncFunction(Arc::new(move || Box::pin(new_url()))) }
+    }
+
+    /// The next proxy URL, or `None` for no proxy (`newUrl`). Fails when an async new-URL
+    /// function fails or gives a URL that does not parse.
+    pub async fn new_url(&self) -> anyhow::Result<Option<Url>> {
+        match &self.urls {
+            Urls::AsyncFunction(new_url) => match new_url().await? {
+                None => Ok(None),
+                Some(url) => Url::parse(&url).map(Some).map_err(|err| {
+                    anyhow::anyhow!("The provided newUrlFunction did not return a valid URL.\nCause: {err}")
+                }),
+            },
+            _ => Ok(self.next_url()),
+        }
+    }
+
+    /// The next URL of a list or a synchronous function.
+    fn next_url(&self) -> Option<Url> {
         match &self.urls {
             Urls::List { urls, next } => urls[next.fetch_add(1, Ordering::Relaxed) % urls.len()].clone(),
             Urls::Function(new_url) => new_url(),
+            Urls::AsyncFunction(_) => None,
         }
     }
 }
 
 impl ProxySource for ProxyConfiguration {
+    /// The next proxy. With an async new-URL function there is none here: it is called by
+    /// [`new_proxy_info_async`](ProxySource::new_proxy_info_async), which the session pool uses.
     fn new_proxy_info(&self, _session_id: &str) -> Option<ProxyInfo> {
-        self.new_url().map(ProxyInfo::from_url)
+        if matches!(self.urls, Urls::AsyncFunction(_)) {
+            tracing::error!(
+                "A ProxyConfiguration with an async new-URL function gives its proxies through new_proxy_info_async"
+            );
+        }
+        self.next_url().map(ProxyInfo::from_url)
+    }
+
+    fn new_proxy_info_async<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<ProxyInfo>>> {
+        Box::pin(async move { Ok(self.new_url().await?.map(ProxyInfo::from_url)) })
     }
 }
 
@@ -212,8 +266,8 @@ mod tests {
         assert!(matches!(ProxyConfiguration::new(Vec::<String>::new()), Err(ProxyConfigurationError::Empty)));
     }
 
-    #[test]
-    fn new_url_function_gives_each_proxy() {
+    #[tokio::test]
+    async fn new_url_function_gives_each_proxy() {
         let calls = AtomicUsize::new(0);
         let config = ProxyConfiguration::with_new_url_function(move || {
             let n = calls.fetch_add(1, Ordering::Relaxed);
@@ -221,7 +275,32 @@ mod tests {
         });
         assert_eq!(config.new_proxy_info("a").unwrap().hostname, "p0");
         assert!(config.new_proxy_info("b").is_none(), "None means no proxy");
-        assert_eq!(config.new_url().unwrap().host_str(), Some("p2"));
+        assert_eq!(config.new_url().await.unwrap().unwrap().host_str(), Some("p2"));
+    }
+
+    #[tokio::test]
+    async fn an_async_new_url_function_is_awaited_and_checked() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let config = ProxyConfiguration::with_async_new_url_function(move || {
+            let n = counter.fetch_add(1, Ordering::Relaxed);
+            async move {
+                tokio::task::yield_now().await;
+                match n {
+                    0 => Ok(Some("http://user:pass@p0:8000".to_owned())),
+                    1 => Ok(None),
+                    2 => Ok(Some("not a url".to_owned())),
+                    _ => anyhow::bail!("the proxy service is down"),
+                }
+            }
+        });
+        let first = config.new_proxy_info_async("a").await.unwrap().unwrap();
+        assert_eq!((first.hostname.as_str(), first.username.as_str()), ("p0", "user"));
+        assert!(config.new_proxy_info_async("b").await.unwrap().is_none(), "None means no proxy");
+        let invalid = config.new_proxy_info_async("c").await.unwrap_err().to_string();
+        assert!(invalid.starts_with("The provided newUrlFunction did not return a valid URL.\nCause: "), "{invalid}");
+        assert_eq!(config.new_url().await.unwrap_err().to_string(), "the proxy service is down");
+        assert_eq!(calls.load(Ordering::Relaxed), 4);
     }
 
     /// The URLs of a `ProxyConfiguration` are shared by many sessions: the crawler must not drop

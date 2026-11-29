@@ -29,6 +29,9 @@ pub enum RobotsTxtError {
         #[source]
         source: Box<crawlee_http_client::HttpClientError>,
     },
+    /// No session to fetch it with: the proxy source or the session pool failed.
+    #[error("failed to get a session to load robots.txt with: {0}")]
+    Session(String),
 }
 
 /// Loads robots.txt files.
@@ -119,7 +122,8 @@ impl RobotsCache {
     async fn find(&self, url: &str, client: &dyn HttpClient) -> Result<RobotsTxt, RobotsTxtError> {
         match &self.sessions {
             Some((pool, use_session_pool)) => {
-                let session = if *use_session_pool { pool.get_session() } else { pool.detached_session() };
+                let session = if *use_session_pool { pool.get_session().await } else { pool.detached_session().await };
+                let session = session.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
                 RobotsTxtFile::find_with_session(url, client, &session).await
             }
             None => RobotsTxtFile::find(url, client, None).await,

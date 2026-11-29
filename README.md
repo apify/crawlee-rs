@@ -273,8 +273,7 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 - **Crawler:**
   - the `transactionalStorage` options;
   - `ErrorSnapshotter`;
-  - validating `userData` when requests are added;
-  - async `newUrlFunction` and `createSessionFunction`.
+  - validating `userData` when requests are added.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

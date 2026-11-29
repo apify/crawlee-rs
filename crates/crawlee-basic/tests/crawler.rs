@@ -591,6 +591,44 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
 }
 
 #[tokio::test]
+/// A session that cannot be created (here, its proxy) is tried again while the session is fetched,
+/// as `timeoutAndRetry` of `resolveSession` does in JS.
+async fn an_async_proxy_function_that_fails_is_tried_again() {
+    use crawlee_basic::ProxyConfiguration;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let proxies = ProxyConfiguration::with_async_new_url_function(move || {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if n == 0 {
+                anyhow::bail!("the proxy service is down");
+            }
+            Ok(Some("http://proxy.test:8000".to_owned()))
+        }
+    });
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let in_handler = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .proxy_configuration(Arc::new(proxies))
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                seen.lock().push(ctx.proxy_info().unwrap().hostname.clone());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_retries), (1, 0));
+    assert_eq!(*seen.lock(), ["proxy.test"]);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
 async fn marker_errors_steer_retries() {
     let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let log = attempts.clone();
