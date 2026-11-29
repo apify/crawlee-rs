@@ -1472,18 +1472,19 @@ where
     }
 
     /// The session of a request (`resolveSession`): the one it is pinned to, or one from the pool.
-    /// A pinned session the pool does not have (or that is no longer usable) is an error.
-    fn session_for(&self, request: &Request) -> Result<Arc<Session>, MissingSessionError> {
+    /// A pinned session the pool does not have (or that is no longer usable) is an error, and so
+    /// is a session that could not be created.
+    async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<Session>> {
         if !self.inner.options.use_session_pool {
-            return Ok(self.inner.session_pool.detached_session());
+            return self.inner.session_pool.detached_session().await;
         }
         match request.session_id() {
-            Some(id) => self
+            Some(id) => Ok(self
                 .inner
                 .session_pool
                 .get_session_by_id(id)
-                .ok_or_else(|| MissingSessionError { session_id: id.to_owned() }),
-            None => Ok(self.inner.session_pool.get_session()),
+                .ok_or_else(|| MissingSessionError { session_id: id.to_owned() })?),
+            None => self.inner.session_pool.get_session().await,
         }
     }
 
@@ -1511,7 +1512,7 @@ where
         let session = match timeout_and_retry(
             internal_timeout,
             &format!("Fetching session timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            || std::future::ready(self.session_for(&request).map_err(anyhow::Error::from)),
+            || self.session_for(&request),
         )
         .await
         {
