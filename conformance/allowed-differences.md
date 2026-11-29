@@ -142,10 +142,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **Loaded sitemaps are compared normalized.** `SitemapRequestLoader` loads each sitemap once, as
-  JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
-  `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
-  compares and saves them as written.
 - **`Request.state` is not tracked.** Crawlee for JS sets `request.state` (`RequestState`) as a
   request goes through navigation, its handler and its error handling. crawlee-rs never sets it:
   the field only keeps a state another implementation wrote, so it survives a round trip through
