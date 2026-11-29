@@ -142,9 +142,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 
 These are neither forced by Rust nor JS bugs, so crawlee-rs should behave as JS does.
 
-- **JSON5 key-value records.** JS parses JSON key-value records with JSON5, which allows comments,
-  trailing commas and single quotes. crawlee-rs parses them as strict JSON, so `get_value` fails on
-  such a record.
 - **Loaded sitemaps are compared normalized.** `SitemapRequestLoader` loads each sitemap once, as
   JS does. To tell whether a nested sitemap was loaded already, it compares URLs normalized by the
   `url` crate (as `Sitemap::load_entries` does), and saves them so in `processedSitemapUrls`. JS
