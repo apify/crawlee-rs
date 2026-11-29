@@ -16,8 +16,11 @@ chrono.workspace = true
 crawlee-core.workspace = true
 crawlee-http-client.workspace = true
 crawlee-utils.workspace = true
+ego-tree.workspace = true
 encoding_rs.workspace = true
+fancy-regex.workspace = true
 http.workspace = true
+indexmap.workspace = true
 parking_lot.workspace = true
 scraper.workspace = true
 xml5ever.workspace = true
@@ -33,7 +36,9 @@ url.workspace = true
 axum.workspace = true
 futures.workspace = true
 flate2.workspace = true
+ego-tree.workspace = true
 encoding_rs.workspace = true
+fancy-regex.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net"] }
 
 [lints]

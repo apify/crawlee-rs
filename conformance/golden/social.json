@@ -1,0 +1,373 @@
+[
+  {
+    "id": "text-0",
+    "kind": "text",
+    "input": "Contact us at info@example.com or SALES@Example.co.uk.",
+    "emails": [
+      "info@example.com",
+      "SALES@Example.co.uk"
+    ],
+    "phones": []
+  },
+  {
+    "id": "text-1",
+    "kind": "text",
+    "input": "Weird but valid: \"john..doe\"@example.com, a+b@sub.example.org, x@[192.168.0.1]",
+    "emails": [
+      "a+b@sub.example.org",
+      "x@[192.168.0.1]"
+    ],
+    "phones": []
+  },
+  {
+    "id": "text-2",
+    "kind": "text",
+    "input": "Not emails: @example.com, a@b, a@.com, a..b@example.com",
+    "emails": [
+      "b@example.com"
+    ],
+    "phones": []
+  },
+  {
+    "id": "text-3",
+    "kind": "text",
+    "input": "Call +420 775 123 456, (303) 494-2320 or 1 (413) 555-2378.",
+    "emails": [],
+    "phones": [
+      "+420 775 123 456",
+      "(303) 494-2320",
+      "1 (413) 555-2378"
+    ]
+  },
+  {
+    "id": "text-4",
+    "kind": "text",
+    "input": "Phones: 775123456, 413-577-1234-564, 413.577.1234, 00420775123456, 123 4567",
+    "emails": [],
+    "phones": [
+      "775123456",
+      "413-577-1234-564",
+      "413.577.1234",
+      "00420775123456",
+      "123 4567"
+    ]
+  },
+  {
+    "id": "text-5",
+    "kind": "text",
+    "input": "Not phones: 2018-11-10, 12-34, 1.5, 123",
+    "emails": [],
+    "phones": []
+  },
+  {
+    "id": "text-6",
+    "kind": "text",
+    "input": "Mixed 6HTeva@example.com text",
+    "emails": [
+      "6HTeva@example.com"
+    ],
+    "phones": []
+  },
+  {
+    "id": "email-urls",
+    "kind": "emailUrls",
+    "input": [
+      "mailto:a@b.com",
+      "mailto:a@b.com,c%40d.com?subject=x",
+      "MAILTO:%zz@e.com",
+      "mailto:",
+      "https://x.com",
+      ""
+    ],
+    "expected": [
+      "a@b.com",
+      "a@b.com",
+      "c@d.com",
+      "%zz@e.com"
+    ]
+  },
+  {
+    "id": "phone-urls",
+    "kind": "phoneUrls",
+    "input": [
+      "tel:+420775123456",
+      "tel://+1-555-123-4567;ext=89",
+      "phone:/123-456-7890",
+      "callto:123",
+      "TELEPHONE:(303) 494-2320",
+      "tel:%2B420%20775"
+    ],
+    "expected": [
+      "+420775123456",
+      "+1-555-123-4567",
+      "123-456-7890",
+      "(303) 494-2320",
+      "+420 775"
+    ]
+  },
+  {
+    "id": "profiles-0",
+    "kind": "profiles",
+    "input": "https://www.linkedin.com/in/alan-turing/detail/recent-activity/ http://linkedin.com/company/apify blahttps://linkedin.com/in/xx",
+    "expected": {
+      "LINKEDIN": [
+        "https://www.linkedin.com/in/alan-turing/",
+        "http://linkedin.com/company/apify",
+        "linkedin.com/in/xx"
+      ],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-1",
+    "kind": "profiles",
+    "input": "https://twitter.com/apify x.com/@elon https://x.com/home https://x.com/home/ help.x.com/abc https://twitter.com/compose/post",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [
+        "https://twitter.com/apify",
+        "x.com/@elon",
+        "https://x.com/home"
+      ],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-2",
+    "kind": "profiles",
+    "input": "https://www.instagram.com/old_prague/ instagr.am/test.user https://instagram.com/explore/x",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [
+        "https://www.instagram.com/old_prague/",
+        "instagr.am/test.user"
+      ],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-3",
+    "kind": "profiles",
+    "input": "https://www.facebook.com/apifytech fb.com/profile.php?id=12345 https://facebook.com/pages/Some-Page/123 https://facebook.com/groups/x facebook.com/abc",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [
+        "https://www.facebook.com/apifytech",
+        "fb.com/profile.php?id=12345",
+        "https://facebook.com/pages/Some-Page/123"
+      ],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-4",
+    "kind": "profiles",
+    "input": "https://www.youtube.com/watch?v=dQw4w9WgXcQ https://youtu.be/abc123 youtube.com/@apify https://m.youtube.com/channel/UCxyz",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        "https://youtu.be/abc123",
+        "youtube.com/@apify",
+        "https://m.youtube.com/channel/UCxyz"
+      ],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-5",
+    "kind": "profiles",
+    "input": "https://www.tiktok.com/@user.name/video/1234567 tiktok.com/embed/12345 https://m.tiktok.com/v/987",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [
+        "https://www.tiktok.com/@user.name/video/1234567",
+        "tiktok.com/embed/12345",
+        "https://m.tiktok.com/v/987"
+      ],
+      "PINTEREST": [],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-6",
+    "kind": "profiles",
+    "input": "https://pinterest.com/user/board/ https://www.pinterest.co.uk/pin/123456 cz.pinterest.com/someone",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [
+        "https://pinterest.com/user/board/",
+        "https://www.pinterest.co.uk/pin/123456",
+        "cz.pinterest.com/someone"
+      ],
+      "DISCORD": []
+    }
+  },
+  {
+    "id": "profiles-7",
+    "kind": "profiles",
+    "input": "https://discord.gg/invite123 discord.com/channels/123/456 https://ptb.discordapp.com/invite/abc",
+    "expected": {
+      "LINKEDIN": [],
+      "TWITTER": [],
+      "INSTAGRAM": [],
+      "FACEBOOK": [],
+      "YOUTUBE": [],
+      "TIKTOK": [],
+      "PINTEREST": [],
+      "DISCORD": [
+        "https://discord.gg/invite123",
+        "discord.com/channels/123/456",
+        "https://ptb.discordapp.com/invite/abc"
+      ]
+    }
+  },
+  {
+    "id": "handles-0",
+    "kind": "handles",
+    "input": "<html><body><a href=\"mailto:boss@example.com\">Mail</a><p>Write to eva@example.com</p><div>6HT<a>eva2@example.com</a></div><a href=\"tel:+420775123456\">Call</a><p>Or 775 123 456 789</p></body></html>",
+    "expected": {
+      "emails": [
+        "boss@example.com",
+        "eva2@example.com",
+        "eva@example.com"
+      ],
+      "phones": [
+        "+420775123456"
+      ],
+      "phonesUncertain": [
+        "775 123 456 789"
+      ],
+      "linkedIns": [],
+      "twitters": [],
+      "instagrams": [],
+      "facebooks": [],
+      "youtubes": [],
+      "tiktoks": [],
+      "pinterests": [],
+      "discords": []
+    },
+    "text": "Mail\nWrite to eva@example.com\n6HTeva2@example.com\nCall\nOr 775 123 456 789"
+  },
+  {
+    "id": "handles-1",
+    "kind": "handles",
+    "input": "<body><p>Line one<br>phone 775123456<br>and more</p><a href=\"https://twitter.com/apify\">t</a><a href=\"https://www.linkedin.com/in/alan-turing/\">l</a></body>",
+    "expected": {
+      "emails": [],
+      "phones": [],
+      "phonesUncertain": [],
+      "linkedIns": [
+        "https://www.linkedin.com/in/alan-turing/"
+      ],
+      "twitters": [
+        "https://twitter.com/apify"
+      ],
+      "instagrams": [],
+      "facebooks": [],
+      "youtubes": [],
+      "tiktoks": [],
+      "pinterests": [],
+      "discords": []
+    },
+    "text": "Line one\ntl"
+  },
+  {
+    "id": "handles-2",
+    "kind": "handles",
+    "input": "<body><script>var e = \"hidden@example.com\";</script><a HREF=\"mailto:upper@example.com\">x</a><A href=\"mailto:upper2@example.com\">y</A><p>Tom&amp;Jerry jerry@example.com&nbsp;</p></body>",
+    "expected": {
+      "emails": [
+        "hidden@example.com",
+        "jerry@example.com"
+      ],
+      "phones": [],
+      "phonesUncertain": [],
+      "linkedIns": [],
+      "twitters": [],
+      "instagrams": [],
+      "facebooks": [],
+      "youtubes": [],
+      "tiktoks": [],
+      "pinterests": [],
+      "discords": []
+    },
+    "text": "xy\nTom&Jerry jerry@example.com&nbsp;"
+  },
+  {
+    "id": "handles-3",
+    "kind": "handles",
+    "input": "<p>no body tag a@example.com</p><p>b@example.com</p>b@example.com",
+    "expected": {
+      "emails": [
+        "a@example.com",
+        "b@example.com"
+      ],
+      "phones": [],
+      "phonesUncertain": [],
+      "linkedIns": [],
+      "twitters": [],
+      "instagrams": [],
+      "facebooks": [],
+      "youtubes": [],
+      "tiktoks": [],
+      "pinterests": [],
+      "discords": []
+    },
+    "text": "no body tag a@example.com\nb@example.com\nb@example.com"
+  },
+  {
+    "id": "handles-4",
+    "kind": "handles",
+    "input": "plain c@example.com",
+    "expected": {
+      "emails": [],
+      "phones": [],
+      "phonesUncertain": [],
+      "linkedIns": [],
+      "twitters": [],
+      "instagrams": [],
+      "facebooks": [],
+      "youtubes": [],
+      "tiktoks": [],
+      "pinterests": [],
+      "discords": []
+    },
+    "text": "plain c@example.com"
+  }
+]

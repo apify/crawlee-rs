@@ -84,6 +84,8 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | A request the queue's backend rejects | `RequestQueue.addRequest` returns `processedRequests[0]` of the backend's answer, which is missing: a result without `requestId` or `wasAlreadyPresent` | The result reads as "added", so the caller never learns that the request is not in the queue | `RequestQueue::add_request` fails with `StorageError::InvalidArgument`, naming the request. Batched adds warn and skip it, as in JS |
 | Connection and proxy errors that retire the session | A request error retires the session when its message contains `ECONNRESET`, `ECONNREFUSED`, `ERR_PROXY_CONNECTION_FAILED`, `ERR_TUNNEL_CONNECTION_FAILED` or `Proxy responded with` (`ROTATE_PROXY_ERRORS`) | These are the messages of Node's network stack and got-scraping. The default client, impit, words them otherwise (`Failed to connect to the server`, `Proxy rejected the CONNECT tunnel`), so with it no connection or proxy error retires the session | An error the HTTP client reports as a proxy error (`HttpClientError::Proxy`: the proxy failed, refused the tunnel, or could not be reached) retires the session, whatever its wording |
 | Proxy URL schemes | `ProxyConfiguration` takes a URL of any scheme | A scheme the HTTP clients cannot use is accepted, and then every request through it fails | Only `http`, `https`, `socks4`, `socks4a`, `socks5` and `socks5h` are accepted; another scheme fails when the configuration is made |
+| Quoted local parts of email addresses (`EMAIL_REGEX`) | The pattern is a string literal, so its `\x5d` is a `]` before the `RegExp` is built, and closes the character class of the quoted local part early | Addresses such as `"john..doe"@example.com`, valid by RFC 5321 and meant to be matched, never are (golden case `social/text-1/emails`) | The pattern as intended: the class runs up to `\x7f` |
+| `parseHandlesFromHtml` parses the page in XML mode | cheerio's `xml` option: an unclosed `<br>` holds the rest of its parent as children, which `htmlToText` skips; tag and attribute names are case-sensitive; HTML entities such as `&nbsp;` are not decoded; text outside any element is not searched | Phone numbers after a `<br>` are lost, `<A HREF="mailto:…">` links are ignored, and `&nbsp;` ends up in the text (golden cases `social/handles-1`, `social/handles-2`, `social/handles-4`) | Parses the page as HTML, as browsers do |
 
 ## API and design differences
 
@@ -126,6 +128,10 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
     on malformed markup, and `<template>` contents are not part of the scraper DOM.
   - Streaming link extraction does match htmlparser2 on every golden case. That includes
     `<noscript>` links, which are re-scanned for this reason.
+- **Case-insensitive JavaScript patterns** (`social`). They are compiled with Unicode case
+  folding, so `[a-z]` also matches the Kelvin sign `K` (U+212A) and the long `ſ` (U+017F), which
+  JavaScript's `i` flag without `u` does not fold to ASCII letters. `\w`, `\d`, `\s` and `.`
+  keep their JavaScript meaning.
 - **XML responses.** A content type that contains `xml` (XHTML included) is parsed as XML, as
   `CheerioCrawler` does with `xmlMode`, by xml5ever. It resolves namespace prefixes, so
   `<dc:creator>` matches the selector `creator`, where cheerio matches it as `dc\:creator`.

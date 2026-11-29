@@ -36,6 +36,9 @@ const { uniqueKeyToRequestId } = await import(
 );
 const { RobotsTxtFile } = await import(pathToFileURL(join(utilsDir, 'src', 'internals', 'robots.ts')).href);
 const { parseSitemap } = await import(pathToFileURL(join(utilsDir, 'src', 'internals', 'sitemap.ts')).href);
+const social = await import(pathToFileURL(join(utilsDir, 'src', 'internals', 'social.ts')).href);
+const { parseOpenGraph } = await import(pathToFileURL(join(utilsDir, 'src', 'internals', 'open-graph-parser.ts')).href);
+const { extractMicrodata } = await import(pathToFileURL(join(utilsDir, 'src', 'internals', 'extract-microdata.ts')).href);
 const { parseRetryAfterHeader } = await import(
     pathToFileURL(join(root, 'packages', 'basic-crawler', 'src', 'internals', 'http.ts')).href
 );
@@ -479,3 +482,123 @@ write(
         return globUrls.map((url) => ({ glob, url, expected: object.match(url) }));
     }),
 );
+
+// --- htmlToText ---------------------------------------------------------------------------------
+
+const textCases: { id: string; html: string }[] = [
+    { id: 'empty', html: '' },
+    { id: 'plain', html: 'Just text' },
+    { id: 'blocks', html: '<html><body><h1>Title</h1><p>First   paragraph\nwith  spaces.</p><div>Div<span> inline </span>text</div></body></html>' },
+    { id: 'no-body', html: '<title>The title</title><p>Paragraph</p>' },
+    { id: 'head-and-body', html: '<html><head><title>Hidden</title></head><body>Shown</body></html>' },
+    { id: 'line-breaks', html: '<body>a<br>b<br/>c</body>' },
+    { id: 'table', html: '<body><table><tr><th>H1</th><th>H2</th></tr><tr><td>A</td><td>B</td></tr></table></body>' },
+    { id: 'pre', html: '<body><pre>\n  keep   this\n    indent</pre><p>after</p></body>' },
+    { id: 'pre-nested', html: '<body><pre><code>  x  =  1\n  y</code></pre></body>' },
+    { id: 'skipped', html: '<body><script>var a = 1;</script><style>p{}</style><noscript>ns</noscript><template>t</template><svg><text>s</text></svg><iframe>i</iframe>visible</body>' },
+    { id: 'comments', html: '<body>a<!-- comment -->b</body>' },
+    { id: 'entities', html: '<body>Tom&nbsp;&amp;&nbsp;Jerry &lt;3 &copy;</body>' },
+    { id: 'lists', html: '<body><ul><li>One</li><li>Two <b>bold</b></li></ul><ol><li>x</li></ol></body>' },
+    { id: 'inline-whitespace', html: '<body> <span>a</span> <span>b</span>  <em> c </em></body>' },
+    { id: 'nested-blocks', html: '<body><div><div><p>deep</p></div></div><section><article>x</article></section></body>' },
+    { id: 'uppercase', html: '<BODY><P>Upper</P><BR>case<TABLE><TR><TD>c</TD></TR></TABLE></BODY>' },
+    { id: 'unicode-spaces', html: '<body>a  b　c</body>' },
+];
+write(
+    'html_to_text',
+    await Promise.all(textCases.map(async ({ id, html }) => ({ id, html, expected: await cheerioUtils.htmlToText(html) }))),
+);
+
+// --- social -------------------------------------------------------------------------------------
+
+const socialTexts = [
+    'Contact us at info@example.com or SALES@Example.co.uk.',
+    'Weird but valid: "john..doe"@example.com, a+b@sub.example.org, x@[192.168.0.1]',
+    'Not emails: @example.com, a@b, a@.com, a..b@example.com',
+    'Call +420 775 123 456, (303) 494-2320 or 1 (413) 555-2378.',
+    'Phones: 775123456, 413-577-1234-564, 413.577.1234, 00420775123456, 123 4567',
+    'Not phones: 2018-11-10, 12-34, 1.5, 123',
+    'Mixed 6HTeva@example.com text',
+];
+const socialUrls = [
+    ['mailto:a@b.com', 'mailto:a@b.com,c%40d.com?subject=x', 'MAILTO:%zz@e.com', 'mailto:', 'https://x.com', ''],
+    ['tel:+420775123456', 'tel://+1-555-123-4567;ext=89', 'phone:/123-456-7890', 'callto:123', 'TELEPHONE:(303) 494-2320', 'tel:%2B420%20775'],
+];
+const profileTexts = [
+    'https://www.linkedin.com/in/alan-turing/detail/recent-activity/ http://linkedin.com/company/apify blahttps://linkedin.com/in/xx',
+    'https://twitter.com/apify x.com/@elon https://x.com/home https://x.com/home/ help.x.com/abc https://twitter.com/compose/post',
+    'https://www.instagram.com/old_prague/ instagr.am/test.user https://instagram.com/explore/x',
+    'https://www.facebook.com/apifytech fb.com/profile.php?id=12345 https://facebook.com/pages/Some-Page/123 https://facebook.com/groups/x facebook.com/abc',
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ https://youtu.be/abc123 youtube.com/@apify https://m.youtube.com/channel/UCxyz',
+    'https://www.tiktok.com/@user.name/video/1234567 tiktok.com/embed/12345 https://m.tiktok.com/v/987',
+    'https://pinterest.com/user/board/ https://www.pinterest.co.uk/pin/123456 cz.pinterest.com/someone',
+    'https://discord.gg/invite123 discord.com/channels/123/456 https://ptb.discordapp.com/invite/abc',
+];
+const handlesHtml = [
+    '<html><body><a href="mailto:boss@example.com">Mail</a><p>Write to eva@example.com</p><div>6HT<a>eva2@example.com</a></div><a href="tel:+420775123456">Call</a><p>Or 775 123 456 789</p></body></html>',
+    '<body><p>Line one<br>phone 775123456<br>and more</p><a href="https://twitter.com/apify">t</a><a href="https://www.linkedin.com/in/alan-turing/">l</a></body>',
+    '<body><script>var e = "hidden@example.com";</script><a HREF="mailto:upper@example.com">x</a><A href="mailto:upper2@example.com">y</A><p>Tom&amp;Jerry jerry@example.com&nbsp;</p></body>',
+    '<p>no body tag a@example.com</p><p>b@example.com</p>b@example.com',
+    'plain c@example.com',
+];
+write('social', [
+    ...socialTexts.map((text, i) => ({ id: `text-${i}`, kind: 'text', input: text, emails: social.emailsFromText(text), phones: social.phonesFromText(text) })),
+    { id: 'email-urls', kind: 'emailUrls', input: socialUrls[0], expected: social.emailsFromUrls(socialUrls[0]) },
+    { id: 'phone-urls', kind: 'phoneUrls', input: socialUrls[1], expected: social.phonesFromUrls(socialUrls[1]) },
+    ...profileTexts.map((text, i) => ({
+        id: `profiles-${i}`,
+        kind: 'profiles',
+        input: text,
+        expected: Object.fromEntries(
+            ['LINKEDIN', 'TWITTER', 'INSTAGRAM', 'FACEBOOK', 'YOUTUBE', 'TIKTOK', 'PINTEREST', 'DISCORD'].map((name) => [
+                name,
+                text.match(social[`${name}_REGEX_GLOBAL`]) || [],
+            ]),
+        ),
+    })),
+    ...(await Promise.all(
+        handlesHtml.map(async (html, i) => {
+            const data: Record<string, unknown> = {};
+            const handles = await social.parseHandlesFromHtml(html, data);
+            return { id: `handles-${i}`, kind: 'handles', input: html, expected: handles, text: data.text };
+        }),
+    )),
+]);
+
+// --- parseOpenGraph -----------------------------------------------------------------------------
+
+const ogCases = [
+    { id: 'basic', html: '<head><meta property="og:title" content="Title"><meta property="og:type" content="website"><meta property="og:url" content="https://example.com/"><meta property="og:site_name" content="Site"></head>' },
+    { id: 'image-children', html: '<meta property="og:image" content="https://example.com/a.png"><meta property="og:image:width" content="100"><meta property="og:image:height" content="50"><meta property="og:image:alt" content="Alt">' },
+    { id: 'image-children-only', html: '<meta property="og:image:url" content="https://example.com/a.png"><meta property="og:image:secure_url" content="https://example.com/b.png">' },
+    { id: 'repeated', html: '<meta property="video:actor" content="A"><meta property="video:actor" content="B"><meta property="video:actor:role" content="Lead"><meta property="video:tag" content="t1"><meta property="video:tag" content="t2">' },
+    { id: 'empty-and-missing', html: '<meta property="og:title" content=""><meta property="og:description"><meta property="og:type" content="article"><meta property="article:author" content="Me">' },
+    { id: 'locale', html: '<meta property="og:locale" content="en_US"><meta property="og:locale:alternate" content="cs_CZ"><meta property="og:locale:alternate" content="de_DE">' },
+    { id: 'in-body', html: '<body><meta property="og:title" content="In body"><meta name="og:description" content="by name"></body>' },
+    { id: 'music-profile-book', html: '<meta property="music:song" content="s"><meta property="music:song:disc" content="1"><meta property="profile:first_name" content="Ada"><meta property="book:isbn" content="123">' },
+    { id: 'none', html: '<p>nothing</p>' },
+];
+write(
+    'open_graph',
+    await Promise.all(ogCases.map(async ({ id, html }) => ({ id, html, expected: await parseOpenGraph(html) }))),
+);
+
+// --- extractMicrodata ---------------------------------------------------------------------------
+
+const microdataCases = [
+    { id: 'basic', html: '<div itemscope itemtype="https://schema.org/Person"><span itemprop="name">  Jane   Doe </span><a itemprop="url" href="/jane">site</a><img itemprop="image" src="jane.jpg"></div>' },
+    { id: 'nested', html: '<div itemscope itemtype="https://schema.org/Movie" itemid="  urn:x  "><h1 itemprop="name">Avatar</h1><div itemprop="director" itemscope itemtype="https://schema.org/Person"><span itemprop="name">James</span></div></div>' },
+    { id: 'repeated-and-multiple-names', html: '<div itemscope><span itemprop="genre">A</span><span itemprop="genre">B</span><span itemprop="genre">C</span><span itemprop="a b a">both</span></div>' },
+    { id: 'value-attributes', html: '<div itemscope><meta itemprop="m" content="meta"><link itemprop="l" href="/link"><time itemprop="t1" datetime="2020-01-01">Jan</time><time itemprop="t2"> Feb  1 </time><data itemprop="d" value="42">x</data><meter itemprop="me" value="0.5"></meter><object itemprop="o" data="o.swf"></object><audio itemprop="au" src="a.mp3"></audio><meta itemprop="empty"></div>' },
+    { id: 'itemref', html: '<div itemscope itemref="ref2 ref1"><span itemprop="own">o</span></div><p id="ref1" itemprop="first">one</p><div id="ref2"><span itemprop="second">two</span></div>' },
+    { id: 'itemref-before', html: '<p id="early" itemprop="early">e</p><div itemscope itemref="early"><span itemprop="late">l</span></div>' },
+    { id: 'itemref-cycle', html: '<div id="a" itemscope itemref="b"><span itemprop="x">x</span></div><div id="b" itemprop="loop" itemscope itemref="a"></div>' },
+    { id: 'multiple-types', html: '<div itemscope itemtype="https://schema.org/A https://schema.org/B https://schema.org/A"></div><div itemscope itemtype=""></div>' },
+    { id: 'template', html: '<template><div itemscope><span itemprop="x">t</span></div></template><div itemscope><template><span itemprop="y">in template</span></template><span itemprop="z">z</span></div>' },
+    { id: 'none', html: '<p itemprop="orphan">x</p>' },
+];
+write(
+    'microdata',
+    await Promise.all(microdataCases.map(async ({ id, html }) => ({ id, html, expected: await extractMicrodata(html) }))),
+);
+

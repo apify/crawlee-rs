@@ -1,0 +1,148 @@
+[
+  {
+    "id": "basic",
+    "html": "<div itemscope itemtype=\"https://schema.org/Person\"><span itemprop=\"name\">  Jane   Doe </span><a itemprop=\"url\" href=\"/jane\">site</a><img itemprop=\"image\" src=\"jane.jpg\"></div>",
+    "expected": [
+      {
+        "properties": {
+          "name": "Jane Doe",
+          "url": "/jane",
+          "image": "jane.jpg"
+        },
+        "type": [
+          "https://schema.org/Person"
+        ]
+      }
+    ]
+  },
+  {
+    "id": "nested",
+    "html": "<div itemscope itemtype=\"https://schema.org/Movie\" itemid=\"  urn:x  \"><h1 itemprop=\"name\">Avatar</h1><div itemprop=\"director\" itemscope itemtype=\"https://schema.org/Person\"><span itemprop=\"name\">James</span></div></div>",
+    "expected": [
+      {
+        "properties": {
+          "name": "Avatar",
+          "director": {
+            "properties": {
+              "name": "James"
+            },
+            "type": [
+              "https://schema.org/Person"
+            ]
+          }
+        },
+        "type": [
+          "https://schema.org/Movie"
+        ],
+        "id": "urn:x"
+      }
+    ]
+  },
+  {
+    "id": "repeated-and-multiple-names",
+    "html": "<div itemscope><span itemprop=\"genre\">A</span><span itemprop=\"genre\">B</span><span itemprop=\"genre\">C</span><span itemprop=\"a b a\">both</span></div>",
+    "expected": [
+      {
+        "properties": {
+          "genre": [
+            "A",
+            "B",
+            "C"
+          ],
+          "a": "both",
+          "b": "both"
+        }
+      }
+    ]
+  },
+  {
+    "id": "value-attributes",
+    "html": "<div itemscope><meta itemprop=\"m\" content=\"meta\"><link itemprop=\"l\" href=\"/link\"><time itemprop=\"t1\" datetime=\"2020-01-01\">Jan</time><time itemprop=\"t2\"> Feb  1 </time><data itemprop=\"d\" value=\"42\">x</data><meter itemprop=\"me\" value=\"0.5\"></meter><object itemprop=\"o\" data=\"o.swf\"></object><audio itemprop=\"au\" src=\"a.mp3\"></audio><meta itemprop=\"empty\"></div>",
+    "expected": [
+      {
+        "properties": {
+          "m": "meta",
+          "l": "/link",
+          "t1": "2020-01-01",
+          "t2": "Feb 1",
+          "d": "42",
+          "me": "0.5",
+          "o": "o.swf",
+          "au": "a.mp3",
+          "empty": ""
+        }
+      }
+    ]
+  },
+  {
+    "id": "itemref",
+    "html": "<div itemscope itemref=\"ref2 ref1\"><span itemprop=\"own\">o</span></div><p id=\"ref1\" itemprop=\"first\">one</p><div id=\"ref2\"><span itemprop=\"second\">two</span></div>",
+    "expected": [
+      {
+        "properties": {
+          "own": "o",
+          "first": "one",
+          "second": "two"
+        }
+      }
+    ]
+  },
+  {
+    "id": "itemref-before",
+    "html": "<p id=\"early\" itemprop=\"early\">e</p><div itemscope itemref=\"early\"><span itemprop=\"late\">l</span></div>",
+    "expected": [
+      {
+        "properties": {
+          "early": "e",
+          "late": "l"
+        }
+      }
+    ]
+  },
+  {
+    "id": "itemref-cycle",
+    "html": "<div id=\"a\" itemscope itemref=\"b\"><span itemprop=\"x\">x</span></div><div id=\"b\" itemprop=\"loop\" itemscope itemref=\"a\"></div>",
+    "expected": [
+      {
+        "properties": {
+          "x": "x",
+          "loop": {
+            "properties": {}
+          }
+        }
+      }
+    ]
+  },
+  {
+    "id": "multiple-types",
+    "html": "<div itemscope itemtype=\"https://schema.org/A https://schema.org/B https://schema.org/A\"></div><div itemscope itemtype=\"\"></div>",
+    "expected": [
+      {
+        "properties": {},
+        "type": [
+          "https://schema.org/A",
+          "https://schema.org/B"
+        ]
+      },
+      {
+        "properties": {}
+      }
+    ]
+  },
+  {
+    "id": "template",
+    "html": "<template><div itemscope><span itemprop=\"x\">t</span></div></template><div itemscope><template><span itemprop=\"y\">in template</span></template><span itemprop=\"z\">z</span></div>",
+    "expected": [
+      {
+        "properties": {
+          "z": "z"
+        }
+      }
+    ]
+  },
+  {
+    "id": "none",
+    "html": "<p itemprop=\"orphan\">x</p>",
+    "expected": []
+  }
+]

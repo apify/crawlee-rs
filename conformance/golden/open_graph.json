@@ -1,0 +1,106 @@
+[
+  {
+    "id": "basic",
+    "html": "<head><meta property=\"og:title\" content=\"Title\"><meta property=\"og:type\" content=\"website\"><meta property=\"og:url\" content=\"https://example.com/\"><meta property=\"og:site_name\" content=\"Site\"></head>",
+    "expected": {
+      "title": "Title",
+      "type": "website",
+      "url": "https://example.com/",
+      "siteName": "Site"
+    }
+  },
+  {
+    "id": "image-children",
+    "html": "<meta property=\"og:image\" content=\"https://example.com/a.png\"><meta property=\"og:image:width\" content=\"100\"><meta property=\"og:image:height\" content=\"50\"><meta property=\"og:image:alt\" content=\"Alt\">",
+    "expected": {
+      "image": {
+        "imageValue": "https://example.com/a.png",
+        "width": "100",
+        "height": "50",
+        "alt": "Alt"
+      }
+    }
+  },
+  {
+    "id": "image-children-only",
+    "html": "<meta property=\"og:image:url\" content=\"https://example.com/a.png\"><meta property=\"og:image:secure_url\" content=\"https://example.com/b.png\">",
+    "expected": {
+      "image": {
+        "url": "https://example.com/a.png",
+        "secureUrl": "https://example.com/b.png"
+      }
+    }
+  },
+  {
+    "id": "repeated",
+    "html": "<meta property=\"video:actor\" content=\"A\"><meta property=\"video:actor\" content=\"B\"><meta property=\"video:actor:role\" content=\"Lead\"><meta property=\"video:tag\" content=\"t1\"><meta property=\"video:tag\" content=\"t2\">",
+    "expected": {
+      "videoInfo": {
+        "actor": {
+          "actorValue": [
+            "A",
+            "B"
+          ],
+          "role": "Lead"
+        },
+        "tag": [
+          "t1",
+          "t2"
+        ]
+      }
+    }
+  },
+  {
+    "id": "empty-and-missing",
+    "html": "<meta property=\"og:title\" content=\"\"><meta property=\"og:description\"><meta property=\"og:type\" content=\"article\"><meta property=\"article:author\" content=\"Me\">",
+    "expected": {
+      "type": "article",
+      "articleInfo": {
+        "author": "Me"
+      }
+    }
+  },
+  {
+    "id": "locale",
+    "html": "<meta property=\"og:locale\" content=\"en_US\"><meta property=\"og:locale:alternate\" content=\"cs_CZ\"><meta property=\"og:locale:alternate\" content=\"de_DE\">",
+    "expected": {
+      "locale": {
+        "localeValue": "en_US",
+        "alternate": [
+          "cs_CZ",
+          "de_DE"
+        ]
+      }
+    }
+  },
+  {
+    "id": "in-body",
+    "html": "<body><meta property=\"og:title\" content=\"In body\"><meta name=\"og:description\" content=\"by name\"></body>",
+    "expected": {
+      "title": "In body"
+    }
+  },
+  {
+    "id": "music-profile-book",
+    "html": "<meta property=\"music:song\" content=\"s\"><meta property=\"music:song:disc\" content=\"1\"><meta property=\"profile:first_name\" content=\"Ada\"><meta property=\"book:isbn\" content=\"123\">",
+    "expected": {
+      "musicInfo": {
+        "song": {
+          "songValue": "s",
+          "disc": "1"
+        }
+      },
+      "bookInfo": {
+        "isbn": "123"
+      },
+      "profileInfo": {
+        "firstName": "Ada"
+      }
+    }
+  },
+  {
+    "id": "none",
+    "html": "<p>nothing</p>",
+    "expected": {}
+  }
+]
