@@ -439,8 +439,14 @@ impl BasicContext {
         Ok(self.scope.transaction.get_value(&self.scope.shared.key_value_store, key).await?)
     }
 
-    /// Runs `callback` after this attempt's storage writes were committed.
-    pub fn after_storage_commit(&self, callback: impl FnOnce() + Send + 'static) {
+    /// Runs `callback` once the commit of this attempt's storage writes was attempted
+    /// (`afterStorageCommit`): with `None` when it succeeded, with the error when it failed. See
+    /// [`StorageTransaction::after_commit`] for what a failing callback does.
+    pub fn after_storage_commit<F, Fut>(&self, callback: F)
+    where
+        F: FnOnce(Option<Arc<anyhow::Error>>) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
         self.scope.transaction.after_commit(callback);
     }
 

@@ -453,6 +453,144 @@ async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally
 }
 
 #[tokio::test]
+async fn router_middlewares_run_in_order_before_the_route() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let router = || {
+        let mut router = Router::<BasicContext>::new();
+        for name in ["first", "second"] {
+            let seen = seen.clone();
+            router.use_middleware(move |mut ctx: BasicContext| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().push(format!("{name} {}", ctx.request().url));
+                    // The route was chosen before: changing the label does not reroute.
+                    ctx.request_mut().set_label("OTHER");
+                    if ctx.request().url.ends_with("/stop") {
+                        anyhow::bail!("stopped by {name}");
+                    }
+                    Ok(ctx)
+                }
+            });
+        }
+        let in_route = seen.clone();
+        router.add_handler("DETAIL", move |ctx: BasicContext| {
+            let seen = in_route.clone();
+            async move {
+                seen.lock().push(format!("DETAIL {} {:?}", ctx.request().url, ctx.request().label()));
+                Ok(())
+            }
+        });
+        router
+    };
+    let crawler = || {
+        BasicCrawler::builder().services(services()).max_request_retries(0).request_handler(router()).build().unwrap()
+    };
+
+    let stats = crawler()
+        .run([
+            Request::builder("https://a.dev/ok").label("DETAIL").build().unwrap(),
+            Request::builder("https://a.dev/stop").label("DETAIL").build().unwrap(),
+        ])
+        .await
+        .unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 1));
+    let mut lines = seen.lock().clone();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            "DETAIL https://a.dev/ok Some(\"OTHER\")",
+            "first https://a.dev/ok",
+            "first https://a.dev/stop",
+            "second https://a.dev/ok",
+        ]
+    );
+
+    // Without a route, the run fails (`MissingRouteError` is critical), after the middlewares ran.
+    seen.lock().clear();
+    assert!(crawler().run(["https://a.dev/missing"]).await.is_err());
+    assert_eq!(*seen.lock(), ["first https://a.dev/missing", "second https://a.dev/missing"]);
+}
+
+#[tokio::test]
+async fn statistics_are_saved_where_and_if_their_options_say() {
+    use crawlee_basic::Statistics;
+
+    let services = services();
+    let statistics = Arc::new(
+        Statistics::with_id("custom").with_key_value_store(StorageIdentifier::name("stats")).with_log_message("Mine"),
+    );
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .statistics(statistics.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let key = statistics.persist_state_key();
+    let store = services.open_key_value_store(&StorageIdentifier::name("stats")).await.unwrap();
+    let saved: Value = store.get_value(&key).await.unwrap().unwrap();
+    assert_eq!(saved["requestsSucceeded"], 1);
+    let default_store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    assert!(default_store.get_value::<Value>(&key).await.unwrap().is_none());
+
+    // Without persistence, nothing is saved.
+    let services = self::services();
+    let statistics = Arc::new(Statistics::with_id("off").with_persistence_enabled(false));
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .statistics(statistics.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let default_store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    assert!(default_store.get_value::<Value>(&statistics.persist_state_key()).await.unwrap().is_none());
+
+    // The crawler's own statistics are logged as JS logs them.
+    let crawler = BasicCrawler::builder()
+        .services(self::services())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    assert_eq!(crawler.statistics().log_message(), "BasicCrawler request statistics:");
+}
+
+#[tokio::test]
+async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
+    let calls: Arc<Mutex<Vec<String>>> = Arc::default();
+    let in_handler = calls.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(3)
+        .request_handler(move |ctx: BasicContext| {
+            let calls = in_handler.clone();
+            async move {
+                ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                let url = ctx.request().url.clone();
+                ctx.after_storage_commit(move |error| async move {
+                    calls.lock().push(format!("{url} committed: {}", error.is_none()));
+                    if url.ends_with("/notify-fails") {
+                        anyhow::bail!("could not notify");
+                    }
+                    Ok(())
+                });
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let stats = crawler.run(["https://a.dev/ok", "https://a.dev/notify-fails"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
+    let mut calls = calls.lock().clone();
+    calls.sort();
+    assert_eq!(calls, ["https://a.dev/notify-fails committed: true", "https://a.dev/ok committed: true"]);
+    // The writes are durable: both items are stored, once.
+    assert_eq!(items(&crawler).await.len(), 2);
+}
+
+#[tokio::test]
 async fn marker_errors_steer_retries() {
     let attempts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
     let log = attempts.clone();

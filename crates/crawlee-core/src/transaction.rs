@@ -7,13 +7,18 @@
 //! Items are journaled already serialized, so committing is a move, not a copy: there is no
 //! `structuredClone` equivalent on this path.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
 use bytes::Bytes;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::errors::StorageResult;
+use crate::errors::{AfterCommitError, NonRetryableError, StorageResult};
 use crate::storage::backend::{DatasetItem, KeyValueStoreRecord};
 use crate::storage::dataset::{Dataset, serialize_items};
 use crate::storage::key_value_store::{CONTENT_TYPE_JSON, KeyValueStore, read_typed, serialize_json, validate_key};
@@ -29,17 +34,30 @@ pub struct KeyValueWrite {
 /// A value to write (bytes and content type), or `None` for a deletion.
 type PendingValue = Option<(Bytes, String)>;
 
+/// A callback of [`StorageTransaction::after_commit`].
+type AfterCommit =
+    Box<dyn FnOnce(Option<Arc<anyhow::Error>>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send>;
+
+/// How long a commit may take by default (`commitTimeoutMillis`).
+const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Default)]
 struct Journal {
     datasets: Vec<(Dataset, Vec<DatasetItem>)>,
     key_value: Vec<KeyValueWrite>,
-    after_commit: Vec<Box<dyn FnOnce() + Send>>,
+    after_commit: Vec<AfterCommit>,
 }
 
 /// The journal of one request handler attempt.
-#[derive(Default)]
 pub struct StorageTransaction {
     journal: Mutex<Journal>,
+    commit_timeout: Mutex<Duration>,
+}
+
+impl Default for StorageTransaction {
+    fn default() -> Self {
+        StorageTransaction { journal: Mutex::default(), commit_timeout: Mutex::new(DEFAULT_COMMIT_TIMEOUT) }
+    }
 }
 
 impl std::fmt::Debug for StorageTransaction {
@@ -112,9 +130,26 @@ impl StorageTransaction {
         }
     }
 
-    /// Runs `callback` once the transaction has been committed; dropped on rollback.
-    pub fn after_commit(&self, callback: impl FnOnce() + Send + 'static) {
-        self.journal.lock().after_commit.push(Box::new(callback));
+    /// Runs `callback` once a commit has been attempted (`afterCommit`): with `None` when it
+    /// succeeded, with the error when it failed. Callbacks run in registration order; not on
+    /// rollback, as nothing was written.
+    ///
+    /// The first callback that fails stops the others. After a failed commit, its error replaces
+    /// the commit's. After a successful one, the commit fails with an [`AfterCommitError`], which
+    /// is not retried (the writes are durable), unless the callback failed with a
+    /// [`NonRetryableError`] of its own.
+    pub fn after_commit<F, Fut>(&self, callback: F)
+    where
+        F: FnOnce(Option<Arc<anyhow::Error>>) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.journal.lock().after_commit.push(Box::new(move |error| Box::pin(callback(error))));
+    }
+
+    /// How long a commit may take (`commitTimeoutMillis`, 300 s); the crawler sets its internal
+    /// timeout.
+    pub fn set_commit_timeout(&self, timeout: Duration) {
+        *self.commit_timeout.lock() = timeout;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -143,9 +178,46 @@ impl StorageTransaction {
     /// one), then datasets, each with one push of all its items in order. Key-value writes are
     /// idempotent under retry and dataset pushes are not, so a commit that fails half-way is
     /// retried with as little duplication as possible (`StorageTransaction.flush` in JS).
-    pub async fn commit(&self) -> StorageResult<()> {
-        let journal = std::mem::take(&mut *self.journal.lock());
+    ///
+    /// Then runs the [`after_commit`](Self::after_commit) callbacks. A commit that takes longer
+    /// than the commit timeout fails.
+    pub async fn commit(&self) -> anyhow::Result<()> {
+        let mut journal = std::mem::take(&mut *self.journal.lock());
+        let callbacks = std::mem::take(&mut journal.after_commit);
+        let timeout = *self.commit_timeout.lock();
+        let flushed = match tokio::time::timeout(timeout, Self::flush(journal)).await {
+            Ok(flushed) => flushed.map_err(anyhow::Error::from),
+            Err(_) => Err(anyhow::anyhow!(
+                "Committing the storage transaction timed out after {} seconds.",
+                timeout.as_secs_f64()
+            )),
+        };
+        match flushed {
+            Err(error) => {
+                let error = Arc::new(error);
+                for callback in callbacks {
+                    // A callback that fails was handed the failure and decided what the request
+                    // fails with.
+                    callback(Some(error.clone())).await?;
+                }
+                Err(Arc::try_unwrap(error).unwrap_or_else(|shared| anyhow::anyhow!("{shared:#}")))
+            }
+            Ok(()) => {
+                for callback in callbacks {
+                    if let Err(error) = callback(None).await {
+                        return Err(if error.is::<NonRetryableError>() {
+                            error
+                        } else {
+                            AfterCommitError::new(error).into()
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 
+    async fn flush(journal: Journal) -> StorageResult<()> {
         let mut stores: Vec<(KeyValueStore, IndexMap<String, PendingValue>)> = Vec::new();
         for write in journal.key_value {
             let position = match stores.iter().position(|(store, _)| store.same_storage(&write.store)) {
@@ -182,13 +254,10 @@ impl StorageTransaction {
                 dataset.push_items(items).await?;
             }
         }
-        for callback in journal.after_commit {
-            callback();
-        }
         Ok(())
     }
 
-    /// Discards the journal.
+    /// Discards the journal and the commit callbacks.
     pub fn rollback(&self) {
         *self.journal.lock() = Journal::default();
     }
@@ -225,13 +294,107 @@ mod tests {
 
         let committed = Arc::new(AtomicBool::new(false));
         let flag = committed.clone();
-        tx.after_commit(move || flag.store(true, Ordering::SeqCst));
+        tx.after_commit(move |error| async move {
+            assert!(error.is_none());
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
         assert_eq!(tx.view().dataset_items, vec![json!({ "attempt": 2 })]);
 
         tx.commit().await.unwrap();
         assert!(committed.load(Ordering::SeqCst));
         assert_eq!(dataset.get_all::<serde_json::Value>().await.unwrap(), vec![json!({ "attempt": 2 })]);
         assert_eq!(store.get_value::<serde_json::Value>("STATE").await.unwrap(), Some(json!({ "n": 1 })));
+    }
+
+    /// A dataset whose pushes fail, or never finish.
+    struct BrokenDataset {
+        hangs: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::storage::backend::DatasetBackend for BrokenDataset {
+        async fn get_metadata(&self) -> StorageResult<crate::storage::backend::DatasetInfo> {
+            unimplemented!()
+        }
+        async fn drop_storage(&self) -> StorageResult<()> {
+            Ok(())
+        }
+        async fn purge(&self) -> StorageResult<()> {
+            Ok(())
+        }
+        async fn push_data(&self, _items: Vec<DatasetItem>) -> StorageResult<()> {
+            if self.hangs {
+                std::future::pending::<()>().await;
+            }
+            Err(crate::errors::StorageError::InvalidArgument("the backend is down".into()))
+        }
+        async fn get_data(
+            &self,
+            _options: crate::storage::backend::DatasetListOptions,
+        ) -> StorageResult<crate::storage::backend::PaginatedList<DatasetItem>> {
+            unimplemented!()
+        }
+    }
+
+    #[tokio::test]
+    async fn callbacks_see_a_failed_commit_and_may_replace_its_error() {
+        let dataset = Dataset::from_backend(Arc::new(BrokenDataset { hangs: false }));
+        let seen = Arc::new(Mutex::new(Vec::new()));
+
+        let tx = StorageTransaction::new();
+        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        for n in [1, 2] {
+            let seen = seen.clone();
+            tx.after_commit(move |error| async move {
+                seen.lock().push(format!("{n}: {}", error.map_or("ok".to_owned(), |e| e.to_string())));
+                Ok(())
+            });
+        }
+        let err = tx.commit().await.unwrap_err();
+        assert_eq!(err.to_string(), "the backend is down");
+        assert_eq!(*seen.lock(), ["1: the backend is down", "2: the backend is down"]);
+
+        let tx = StorageTransaction::new();
+        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        tx.after_commit(|_| async { anyhow::bail!("my own error") });
+        assert_eq!(tx.commit().await.unwrap_err().to_string(), "my own error");
+    }
+
+    #[tokio::test]
+    async fn a_callback_failing_after_a_commit_is_not_retryable() {
+        let tx = StorageTransaction::new();
+        tx.after_commit(|_| async { anyhow::bail!("notify failed") });
+        let ran_after = Arc::new(AtomicBool::new(false));
+        let flag = ran_after.clone();
+        tx.after_commit(move |_| async move {
+            flag.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        let err = tx.commit().await.unwrap_err();
+        assert!(err.is::<AfterCommitError>(), "{err:?}");
+        assert_eq!(err.to_string(), "notify failed");
+        assert!(!ran_after.load(Ordering::SeqCst), "the first failure stops the others");
+
+        let tx = StorageTransaction::new();
+        tx.after_commit(|_| async { Err(NonRetryableError::new("mine").into()) });
+        assert!(tx.commit().await.unwrap_err().is::<NonRetryableError>());
+
+        // Rolled back: the callbacks never run.
+        let tx = StorageTransaction::new();
+        tx.after_commit(|_| async { panic!("not run") });
+        tx.rollback();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_commit_has_a_time_limit() {
+        let dataset = Dataset::from_backend(Arc::new(BrokenDataset { hangs: true }));
+        let tx = StorageTransaction::new();
+        tx.set_commit_timeout(Duration::from_millis(20));
+        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        let err = tx.commit().await.unwrap_err();
+        assert_eq!(err.to_string(), "Committing the storage transaction timed out after 0.02 seconds.");
     }
 
     /// Logs every write that reaches a backend, in order.

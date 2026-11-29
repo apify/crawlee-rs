@@ -55,8 +55,6 @@ impl Drop for ReleaseProxy {
 
 /// How long a migration or abort waits for running requests (`SAFE_MIGRATION_WAIT_MILLIS`).
 const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
-/// How often the statistics are logged (`logIntervalSecs`).
-const STATISTICS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const CRAWLEE_STATE_KEY: &str = "CRAWLEE_STATE";
 
 /// Records that the crawler `id`, which has no explicit id, calls `use_state()`. True the first
@@ -557,9 +555,17 @@ where
             .session_pool
             .unwrap_or_else(|| Arc::new(SessionPool::new(self.options.session_pool.clone(), self.proxies)));
         let owns_statistics = self.statistics.is_none();
-        let statistics = self.statistics.unwrap_or_else(|| Arc::new(Statistics::with_id(id.clone())));
-        let statistics_state =
-            RecoverableState::new(&services, statistics.persist_state_key(), statistics.clone(), true);
+        let statistics = self.statistics.unwrap_or_else(|| {
+            let message = format!("{} request statistics:", crawler_name::<P::Out>());
+            Arc::new(Statistics::with_id(id.clone()).with_log_message(message))
+        });
+        let statistics_state = RecoverableState::in_store(
+            &services,
+            statistics.key_value_store().clone(),
+            statistics.persist_state_key(),
+            statistics.clone(),
+            statistics.persistence_enabled(),
+        );
         let session_pool_state = RecoverableState::in_store(
             &services,
             session_pool.persist_state_store(),
@@ -891,12 +897,13 @@ where
         })
     }
 
-    /// Logs the statistics every minute until the returned task is aborted (`logIntervalSecs`).
+    /// Logs the statistics on their log interval until the returned task is aborted
+    /// (`logIntervalSecs`), with their log message.
     fn spawn_statistics_logger(&self) -> tokio::task::JoinHandle<()> {
         let statistics = self.inner.statistics.clone();
-        let message = format!("{} request statistics:", crawler_name::<P::Out>());
+        let message = statistics.log_message().to_owned();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(STATISTICS_LOG_INTERVAL);
+            let mut ticker = tokio::time::interval(statistics.log_interval().max(Duration::from_millis(1)));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
@@ -1515,6 +1522,7 @@ where
         let _release_proxy = (!self.inner.options.use_session_pool)
             .then(|| ReleaseProxy { client: shared.http_client.clone(), session: session.clone() });
         let scope = RequestScope::new(shared.clone(), Some(session.clone()));
+        scope.transaction.set_commit_timeout(internal_timeout);
         // Fallback in case the handler leaks its context into a task that outlives it.
         let snapshot = request.clone();
 
@@ -1524,11 +1532,7 @@ where
         let phases = self.inner.pipeline.navigation_timeout() + self.handler_timeout(request.label());
         let request_timeout = internal_timeout.max(phases);
         let request_id = request.id.clone().unwrap_or_default();
-        let attempt = async {
-            self.run_pipeline_and_handler(BasicContext::new(request, scope.clone())).await?;
-            // Committed before the request is marked as handled, so that a failed commit fails it.
-            Ok::<_, anyhow::Error>(scope.transaction.commit().await?)
-        };
+        let attempt = self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()));
         let mut result = match scope.timeouts.window(request_timeout).run(attempt).await {
             Some(result) => result,
             None => Err(anyhow::anyhow!(
@@ -1536,6 +1540,12 @@ where
                 request_timeout.as_secs_f64()
             )),
         };
+        // Committed before the request is marked as handled, so that a failed commit fails it.
+        // The request timeout does not cut the commit of a handler that succeeded short: it has
+        // the commit timeout of its own, as in JS.
+        if result.is_ok() {
+            result = scope.transaction.commit().await;
+        }
         if result.is_err() {
             scope.transaction.rollback();
         }
@@ -1859,6 +1869,7 @@ where
         error: Arc<anyhow::Error>,
     ) -> anyhow::Result<()> {
         let scope = RequestScope::for_error_handler(shared.clone(), attempt);
+        scope.transaction.set_commit_timeout(self.internal_timeout());
         let outcome = AssertUnwindSafe(handler.handle(BasicContext::new(request.clone(), scope.clone()), error))
             .catch_unwind()
             .await;
@@ -1866,7 +1877,7 @@ where
             *request = returned;
         }
         let result = match outcome {
-            Ok(Ok(())) => scope.transaction.commit().await.map_err(Into::into),
+            Ok(Ok(())) => scope.transaction.commit().await,
             Ok(Err(err)) => {
                 scope.transaction.rollback();
                 Err(err)

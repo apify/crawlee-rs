@@ -194,9 +194,11 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
   the handler succeeds, as with v4's default policy.
   - Dataset items and key-value records are journaled. Requests are added to the queue right
     away, as with v4's `writeThrough` queue policy.
-  - Not ported yet: turning transactions off (`transactionalStorage: false`), the `deferred` queue
-    policy and the commit timeout. `after_storage_commit` callbacks are synchronous, get no error
-    and run only after a successful commit.
+  - `after_storage_commit` callbacks run once the commit was attempted, with its error if it
+    failed. The commit has a timeout of its own (the crawler's internal timeout), outside the
+    request timeout.
+  - Not ported yet: turning transactions off (`transactionalStorage: false`) and the `deferred`
+    queue policy.
   - Items are serialized once, when pushed, into `RawValue` bytes. There is no `structuredClone`
     step, and a backend (such as a future Apify one) can send those bytes as they are.
 - **HTML without `unsafe`.**
@@ -271,13 +273,8 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 - **Crawler:**
   - the `transactionalStorage` options;
   - `ErrorSnapshotter`;
-  - the `Statistics` options (`logIntervalSecs`, `logMessage`, `persistenceOptions`,
-    `keyValueStore`, `stateExtension`);
-  - `Router.use()` middlewares, and validating `userData` when requests are added;
+  - validating `userData` when requests are added;
   - async `newUrlFunction` and `createSessionFunction`.
-- **Storage and configuration:**
-  - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
-    `persistenceTimeoutMillis`.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

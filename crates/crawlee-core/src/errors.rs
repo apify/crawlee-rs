@@ -63,6 +63,24 @@ marker_error!(
     RequestThrottledError
 );
 
+/// The failure of a callback registered with
+/// [`StorageTransaction::after_commit`](crate::transaction::StorageTransaction::after_commit)
+/// that ran after the writes had been committed. Not retryable: the writes are durable, so running
+/// the request handler again would duplicate them.
+#[derive(Debug, thiserror::Error)]
+#[error("{message}")]
+pub struct AfterCommitError {
+    message: String,
+    #[source]
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+impl AfterCommitError {
+    pub fn new(cause: anyhow::Error) -> Self {
+        AfterCommitError { message: cause.to_string(), source: cause.into() }
+    }
+}
+
 /// Errors produced by storages and storage backends.
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
