@@ -43,8 +43,11 @@ pub trait DomParser: Send + Sync + 'static {
     fn extract_links(&self, parsed: &Self::Parsed, selector: &str, base_url: &Url) -> anyhow::Result<Vec<Url>>;
 
     /// The elements matching `selector` (`querySelectorAll`).
-    fn query_selector_all<'a>(&self, parsed: &'a Self::Parsed, selector: &str)
-    -> anyhow::Result<Vec<Self::Element<'a>>>;
+    fn query_selector_all<'a>(
+        &self,
+        parsed: &'a Self::Parsed,
+        selector: &str,
+    ) -> anyhow::Result<Vec<Self::Element<'a>>>;
 
     /// The first element matching `selector` (`querySelectorOne`).
     fn query_selector_one<'a>(
@@ -207,8 +210,7 @@ impl<P: DomParser> DomContext<P> {
     pub async fn extract_links(&self, selector: Option<&str>, base_url: Option<&Url>) -> anyhow::Result<Vec<Url>> {
         let selector = selector.unwrap_or(DEFAULT_LINK_SELECTOR).to_owned();
         let base = base_url.unwrap_or_else(|| self.http.url()).clone();
-        self.run_blocking("extract_links", move |parser, parsed| parser.extract_links(parsed, &selector, &base))
-            .await?
+        self.run_blocking("extract_links", move |parser, parsed| parser.extract_links(parsed, &selector, &base)).await?
     }
 
     /// Finds links with the parser and enqueues those that pass `options` (by default: same
@@ -219,7 +221,12 @@ impl<P: DomParser> DomContext<P> {
     }
 
     /// The page in `scraper`'s DOM, waiting for `selector` first if given (`parseWithCheerio`).
-    pub async fn parse_with_document<R, F>(&self, selector: Option<&str>, timeout: Option<Duration>, f: F) -> anyhow::Result<R>
+    pub async fn parse_with_document<R, F>(
+        &self,
+        selector: Option<&str>,
+        timeout: Option<Duration>,
+        f: F,
+    ) -> anyhow::Result<R>
     where
         R: Send + 'static,
         F: FnOnce(&Document) -> R + Send + 'static,

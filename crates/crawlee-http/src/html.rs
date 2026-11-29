@@ -22,7 +22,7 @@ use crawlee_utils::links::{DEFAULT_LINK_SELECTOR, LinkExtractionError, extract_l
 
 use crate::body::Body;
 use crate::http::{HttpContext, HttpCrawlerOptions, HttpPipeline};
-use crate::selector::Selector;
+use crate::selector::{self, Selector};
 
 // ---------------------------------------------------------------------------------------------
 // Document facade
@@ -113,12 +113,18 @@ impl Document {
 
     /// Every element matching `css`, in document order.
     pub fn select(&self, css: &str) -> Result<Selection<'_>, SelectorError> {
+        if selector::has_positional(css) {
+            return positional(css, selector::select_document(self.html.tree.root(), css));
+        }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: selector.select(self.html.tree.root()) })
     }
 
     /// The first element matching `css`.
     pub fn select_first(&self, css: &str) -> Result<Option<Element<'_>>, SelectorError> {
+        if selector::has_positional(css) {
+            return Ok(self.select(css)?.first());
+        }
         let selector = compiled_selector(css)?;
         Ok(selector.first(self.html.tree.root()).map(Element))
     }
@@ -173,6 +179,9 @@ impl<'a> Selection<'a> {
     /// Descendants of the selected elements matching `css`, each once, in document order, like
     /// cheerio's `.find()`.
     pub fn find(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        if selector::has_positional(css) {
+            return positional(css, selector::select_descendants(self.elements.clone(), css));
+        }
         let selector = compiled_selector(css)?;
         let mut elements = Vec::new();
         for element in &self.elements {
@@ -193,18 +202,30 @@ impl<'a> Selection<'a> {
 
     /// The elements of this selection that match `css`, in their order (`.filter(selector)`).
     pub fn filter(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        if selector::has_positional(css) {
+            return positional(css, selector::filter_elements(self.elements.clone(), css));
+        }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: self.elements.iter().copied().filter(|el| selector.matches(*el, None)).collect() })
     }
 
     /// The elements of this selection that do not match `css` (`.not(selector)`).
     pub fn not(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        if selector::has_positional(css) {
+            let excluded: std::collections::HashSet<_> = self.filter(css)?.elements.iter().map(|el| el.id()).collect();
+            return Ok(Selection {
+                elements: self.elements.iter().copied().filter(|el| !excluded.contains(&el.id())).collect(),
+            });
+        }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: self.elements.iter().copied().filter(|el| !selector.matches(*el, None)).collect() })
     }
 
     /// Whether any element of this selection matches `css` (`.is(selector)`).
     pub fn is(&self, css: &str) -> Result<bool, SelectorError> {
+        if selector::has_positional(css) {
+            return Ok(!self.filter(css)?.is_empty());
+        }
         let selector = compiled_selector(css)?;
         Ok(self.elements.iter().any(|el| selector.matches(*el, None)))
     }
@@ -375,20 +396,14 @@ fn parent_element(element: scraper::ElementRef<'_>) -> Option<scraper::ElementRe
     element.parent().and_then(scraper::ElementRef::wrap)
 }
 
-/// `elements` without duplicates, in document order (`uniqueSort` of domutils).
-fn document_order(elements: Vec<scraper::ElementRef<'_>>) -> Vec<scraper::ElementRef<'_>> {
-    let Some(first) = elements.first() else { return elements };
-    if elements.len() == 1 {
-        return elements;
-    }
-    let wanted: std::collections::HashSet<_> = elements.iter().map(|el| el.id()).collect();
-    first
-        .tree()
-        .root()
-        .descendants()
-        .filter(|node| wanted.contains(&node.id()))
-        .filter_map(scraper::ElementRef::wrap)
-        .collect()
+use crate::selector::document_order;
+
+/// The result of a selection with positional pseudo-classes.
+fn positional<'a>(
+    css: &str,
+    found: Result<Vec<scraper::ElementRef<'a>>, String>,
+) -> Result<Selection<'a>, SelectorError> {
+    found.map(|elements| Selection { elements }).map_err(|message| SelectorError { selector: css.to_owned(), message })
 }
 
 impl<'a> From<Element<'a>> for Selection<'a> {
@@ -433,6 +448,9 @@ impl<'a> Element<'a> {
     }
 
     pub fn select(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
+        if selector::has_positional(css) {
+            return positional(css, selector::select_descendants(vec![self.0], css));
+        }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: selector.select(*self.0) })
     }

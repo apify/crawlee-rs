@@ -689,7 +689,12 @@ async fn dom_crawler_with_a_parser_of_its_own() {
             Ok(input.body.split('>').map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect())
         }
 
-        fn extract_links(&self, parsed: &Vec<String>, selector: &str, base_url: &url::Url) -> anyhow::Result<Vec<url::Url>> {
+        fn extract_links(
+            &self,
+            parsed: &Vec<String>,
+            selector: &str,
+            base_url: &url::Url,
+        ) -> anyhow::Result<Vec<url::Url>> {
             Ok(parsed
                 .iter()
                 .filter(|line| line.contains(selector))
@@ -727,4 +732,3 @@ async fn dom_crawler_with_a_parser_of_its_own() {
     let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
     assert_eq!(items, [json!({ "anchors": 6, "links": 6 })]);
 }
-

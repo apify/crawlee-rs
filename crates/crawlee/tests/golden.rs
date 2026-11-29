@@ -30,6 +30,7 @@ const ALLOWED_DIFFERENCES: &[(&str, &str)] = &[
     ("social/handles-2", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
     ("social/handles-2/text", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
     ("social/handles-4", "probable JS bug: parseHandlesFromHtml parses HTML in XML mode"),
+    ("dom_traversal/pos-then-adjacent", "probable JS bug: cheerio-select widens `+` after a positional pseudo-class"),
 ];
 
 fn golden<T: for<'de> Deserialize<'de>>(name: &str) -> Vec<T> {
