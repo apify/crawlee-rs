@@ -145,20 +145,28 @@ fn decode(value: &[u8], content_type: Option<&str>) -> Decoded {
         name.trim().eq_ignore_ascii_case("charset").then(|| value.trim().trim_matches('"').to_ascii_lowercase())
     });
     // The encodings of Node's `Buffer`; any other charset leaves the bytes as they are.
-    let text = match charset.as_deref() {
-        None | Some("utf8" | "utf-8") => String::from_utf8_lossy(value).into_owned(),
-        Some("latin1" | "binary") => value.iter().map(|&b| char::from(b)).collect(),
-        Some("ascii") => value.iter().map(|&b| char::from(b & 0x7f)).collect(),
-        Some("utf16le" | "utf-16le" | "ucs2" | "ucs-2") => {
+    let Some(text) = buffer_to_string(value, charset.as_deref().unwrap_or("utf8")) else {
+        return Decoded::Bytes;
+    };
+    if essence == "application/json" { Decoded::Json(text) } else { Decoded::Text(text) }
+}
+
+/// `buffer.toString(encoding)` of Node, for the encodings of its `Buffer` (any case); `None` for
+/// another encoding.
+pub fn buffer_to_string(value: &[u8], encoding: &str) -> Option<String> {
+    Some(match encoding.to_ascii_lowercase().as_str() {
+        "utf8" | "utf-8" => String::from_utf8_lossy(value).into_owned(),
+        "latin1" | "binary" => value.iter().map(|&b| char::from(b)).collect(),
+        "ascii" => value.iter().map(|&b| char::from(b & 0x7f)).collect(),
+        "utf16le" | "utf-16le" | "ucs2" | "ucs-2" => {
             let units: Vec<u16> = value.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
             String::from_utf16_lossy(&units)
         }
-        Some("base64") => base64::engine::general_purpose::STANDARD.encode(value),
-        Some("base64url") => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value),
-        Some("hex") => value.iter().map(|b| format!("{b:02x}")).collect(),
-        Some(_) => return Decoded::Bytes,
-    };
-    if essence == "application/json" { Decoded::Json(text) } else { Decoded::Text(text) }
+        "base64" => base64::engine::general_purpose::STANDARD.encode(value),
+        "base64url" => base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value),
+        "hex" => value.iter().map(|b| format!("{b:02x}")).collect(),
+        _ => return None,
+    })
 }
 
 /// Parses a JSON record as JS does, with JSON5 (comments, trailing commas, single quotes, ...).

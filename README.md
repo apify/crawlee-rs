@@ -280,13 +280,10 @@ Parts of Crawlee for JS v4 in the HTTP scope that are not ported yet:
 - **Storage and configuration:**
   - `CRAWLEE_LOG_LEVEL`;
   - `RecoverableState`'s `serialize` / `deserialize`, `contentType` and
-    `persistenceTimeoutMillis`;
-  - the key-value store's `values`, `entries` and `forEachKey`;
-  - `useState` with a named store, and `purgeDefaultStorages()`.
+    `persistenceTimeoutMillis`.
 - **Utilities:**
   - the social-handle helpers, `htmlToText`, `parseOpenGraph` and `extractMicrodata`;
-  - `discoverValidSitemaps`, `Sitemap.fromXmlString` and the nested-sitemap options;
-  - public `extractUrls` and `downloadListOfUrls`.
+  - `discoverValidSitemaps`, `Sitemap.fromXmlString` and the nested-sitemap options.
 - **Observability:** OpenTelemetry spans (`@crawlee/otel`). Only a `request` span exists.
 
 The Apify SDK for Rust, [apify-sdk-rs](https://github.com/apify/apify-sdk-rs), runs crawlee-rs

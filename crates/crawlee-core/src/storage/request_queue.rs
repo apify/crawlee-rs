@@ -120,6 +120,37 @@ pub static URL_NO_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid regex")
 });
 
+/// [`URL_NO_COMMAS_REGEX`] that also takes commas in the path and query
+/// (`URL_WITH_COMMAS_REGEX` of `@crawlee/utils`). A comma-separated list of URLs then reads as one
+/// URL.
+pub static URL_WITH_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(
+        r"https?://(www\.)?([\p{L}0-9]|[\p{L}0-9][-\p{L}\p{M}0-9@:%._+~#=]{0,254}[\p{L}\p{M}0-9])\.(xn--[a-z0-9-]{1,59}|[a-z]{2,63}|[\p{L}\p{M}]{2,63})(:[0-9]{1,5})?(/[-\p{L}\p{M}0-9@:%_+,.~#?&/=()'*]*)?",
+    )
+    .case_insensitive(true)
+    .size_limit(64 << 20)
+    .build()
+    .expect("a valid regex")
+});
+
+/// Downloads the list at `url` with `fetcher` (through `proxy_url`, if set), and returns the URLs
+/// in it, as `downloadListOfUrls` of `@crawlee/utils`: the body is decoded with `encoding` (a
+/// Node `Buffer` encoding, `utf8` by default), a leading byte order mark is dropped, and URLs are
+/// what `regex` matches ([`URL_NO_COMMAS_REGEX`] by default).
+pub async fn download_list_of_urls(
+    fetcher: &dyn UrlListFetcher,
+    url: &str,
+    encoding: Option<&str>,
+    regex: Option<&UrlRegex>,
+    proxy_url: Option<&str>,
+) -> Result<Vec<String>, BoxError> {
+    let body = fetcher.fetch(url, proxy_url).await?;
+    let encoding = encoding.unwrap_or("utf8");
+    let text = crate::storage::key_value_store::buffer_to_string(&body, encoding)
+        .ok_or_else(|| format!("Unknown encoding: {encoding}"))?;
+    Ok(extract_urls(text.strip_prefix('\u{feff}').unwrap_or(&text), regex))
+}
+
 /// What the URLs of a remote list look like: a pattern in the syntax of a JS `RegExp`,
 /// look-around and backreferences included (`fancy-regex`, which leaves patterns without them to
 /// the `regex` crate), or a pattern of the `regex` crate.
@@ -706,6 +737,28 @@ impl RequestManager for RequestQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn downloads_a_list_of_urls_as_in_js() {
+        // A byte order mark first, and a Latin-1 body, as `downloadListOfUrls({ encoding })`.
+        let fetcher = FixedFetcher { body: "\u{feff}https://a.com/x,y https://b.com/", ..Default::default() };
+        let urls =
+            download_list_of_urls(&fetcher, "https://list.test/", None, None, Some("http://p.test")).await.unwrap();
+        assert_eq!(urls, ["https://a.com/x", "https://b.com/"]);
+        assert_eq!(*fetcher.proxies.lock(), [Some("http://p.test".to_owned())]);
+
+        let with_commas: UrlRegex = URL_WITH_COMMAS_REGEX.clone().into();
+        let urls = download_list_of_urls(&fetcher, "https://list.test/", None, Some(&with_commas), None).await.unwrap();
+        assert_eq!(urls, ["https://a.com/x,y", "https://b.com/"]);
+
+        // The two UTF-8 bytes of `é` read as Latin-1 are `Ã©`, and `©` ends the URL.
+        let latin1 = FixedFetcher { body: "https://a.com/\u{e9}", ..Default::default() };
+        let urls = download_list_of_urls(&latin1, "https://list.test/", None, None, None).await.unwrap();
+        assert_eq!(urls, ["https://a.com/\u{e9}"]);
+        let urls = download_list_of_urls(&latin1, "https://list.test/", Some("latin1"), None, None).await.unwrap();
+        assert_eq!(urls, ["https://a.com/\u{c3}"]);
+        assert!(download_list_of_urls(&latin1, "https://list.test/", Some("koi8-r"), None, None).await.is_err());
+    }
     use crate::storage::batched_adds::AddRequestsBatchedOptions;
     use crate::storage::memory::MemoryStorageBackend;
 
