@@ -2,7 +2,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use futures::FutureExt as _;
@@ -58,6 +58,17 @@ const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
 /// How often the statistics are logged (`logIntervalSecs`).
 const STATISTICS_LOG_INTERVAL: Duration = Duration::from_secs(60);
 const CRAWLEE_STATE_KEY: &str = "CRAWLEE_STATE";
+
+/// Records that the crawler `id`, which has no explicit id, calls `use_state()`. True the first
+/// time a second such crawler does: they share one state, which JS warns about once.
+fn anonymous_use_state(id: &str) -> bool {
+    static CRAWLERS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    let mut crawlers = CRAWLERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let crawlers = crawlers.get_or_insert_with(std::collections::HashSet::new);
+    crawlers.insert(id.to_owned());
+    crawlers.len() > 1 && !WARNED.swap(true, Ordering::Relaxed)
+}
 
 /// Crawler settings, with the defaults of Crawlee for JS where they exist.
 #[derive(Clone, Debug)]
@@ -733,6 +744,14 @@ where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
         let shared = self.shared().await?;
+        if !self.inner.has_explicit_id && anonymous_use_state(&self.inner.id) {
+            tracing::warn!(
+                "Multiple crawler instances are calling use_state() without an explicit `id` option. \n\
+                 This means they will share the same state object, which is likely unintended. \n\
+                 To fix this, provide a unique `id` option to each crawler instance. \n\
+                 Example: BasicCrawler::builder().id(\"my-crawler-1\")"
+            );
+        }
         Ok(self.inner.services.auto_saved_value(&shared.state_key, default).await?)
     }
 
@@ -2034,5 +2053,18 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
         };
         let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
         Ok(self.0.send_request(request, &options).await?.body.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_crawler_without_an_id_calling_use_state_warns_once() {
+        assert!(!anonymous_use_state("use-state-test-a"));
+        assert!(!anonymous_use_state("use-state-test-a"), "the same crawler again");
+        assert!(anonymous_use_state("use-state-test-b"));
+        assert!(!anonymous_use_state("use-state-test-c"), "only once");
     }
 }
