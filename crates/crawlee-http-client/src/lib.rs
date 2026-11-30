@@ -227,6 +227,19 @@ impl StreamingResponse {
     }
 }
 
+/// What a redirect response does (the `redirect` mode of a fetch `Request`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    /// Follow it, up to [`MAX_REDIRECTS`] times.
+    #[default]
+    Follow,
+    /// Return the redirect response as it is. Unlike the `opaqueredirect` response of `fetch`, it
+    /// keeps its status, headers and body.
+    Manual,
+    /// Fail with [`HttpClientError::UnexpectedRedirect`].
+    Error,
+}
+
 /// Per-request options.
 #[derive(Clone, Debug, Default)]
 pub struct SendOptions {
@@ -242,6 +255,8 @@ pub struct SendOptions {
     /// The fingerprint of the session the request is sent for. Clients that impersonate browsers
     /// use it; others ignore it.
     pub fingerprint: Option<Arc<SessionFingerprint>>,
+    /// What a redirect response does; followed by default.
+    pub redirect: RedirectMode,
 }
 
 /// Options a [`Transport`] receives for one hop.
@@ -262,6 +277,8 @@ pub enum HttpClientError {
     Timeout(Duration),
     #[error("Too many redirects ({max}) while requesting {url}")]
     TooManyRedirects { max: usize, url: Url },
+    #[error("Unexpected redirect while requesting {url}")]
+    UnexpectedRedirect { url: Url },
     #[error("Invalid redirect location '{location}' from {url}")]
     InvalidRedirect { location: String, url: Url },
     #[error("Response body exceeds the limit of {limit} bytes")]
@@ -370,10 +387,17 @@ impl<T: Transport> RedirectingClient<T> {
 
             let location =
                 response.status.is_redirection().then(|| response.header(LOCATION).map(str::to_owned)).flatten();
-            let Some(location) = location else {
-                response.redirects = redirects;
-                response.body.set_max_size(options.max_body_size);
-                return Ok(response);
+            let location = match (location, options.redirect) {
+                (Some(location), RedirectMode::Follow) => location,
+                (Some(_), RedirectMode::Error) => {
+                    drain_redirect_body(response.body).await;
+                    return Err(HttpClientError::UnexpectedRedirect { url: current.url });
+                }
+                (None, _) | (Some(_), RedirectMode::Manual) => {
+                    response.redirects = redirects;
+                    response.body.set_max_size(options.max_body_size);
+                    return Ok(response);
+                }
             };
             drain_redirect_body(response.body).await;
 
@@ -616,5 +640,39 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HttpClientError::TooManyRedirects { max: MAX_REDIRECTS, .. }));
+    }
+
+    /// Like `fetch`: `Manual` returns the redirect response, `Error` fails on it (#4469 of
+    /// Crawlee for JS).
+    #[tokio::test]
+    async fn the_redirect_mode_decides_what_a_redirect_does() {
+        let send = async |redirect| {
+            let transport = Scripted::default();
+            *transport.responses.lock() =
+                vec![(302, vec![("location", "/echo"), ("set-cookie", "sid=1; Path=/")]), (200, vec![])];
+            let client = RedirectingClient::new(transport);
+            let jar = Arc::new(CookieJar::new());
+            let options = SendOptions { redirect, cookie_jar: Some(jar.clone()), ..Default::default() };
+            let result =
+                client.send_request(HttpRequest::get(Url::parse("https://example.com/start").unwrap()), &options).await;
+            (result, client.transport().seen.lock().len(), jar)
+        };
+
+        let (followed, hops, _) = send(RedirectMode::Follow).await;
+        let followed = followed.unwrap();
+        assert_eq!((followed.status, followed.url.as_str(), hops), (StatusCode::OK, "https://example.com/echo", 2));
+
+        let (manual, hops, jar) = send(RedirectMode::Manual).await;
+        let manual = manual.unwrap();
+        assert_eq!((manual.status, hops), (StatusCode::FOUND, 1));
+        assert_eq!(manual.header(LOCATION), Some("/echo"));
+        assert_eq!(manual.url.as_str(), "https://example.com/start");
+        assert_eq!(jar.cookie_header(&Url::parse("https://example.com/").unwrap()).as_deref(), Some("sid=1"));
+
+        let (error, hops, _) = send(RedirectMode::Error).await;
+        let error = error.unwrap_err();
+        assert!(matches!(error, HttpClientError::UnexpectedRedirect { .. }), "{error:?}");
+        assert_eq!(error.to_string(), "Unexpected redirect while requesting https://example.com/start");
+        assert_eq!(hops, 1);
     }
 }

@@ -12,7 +12,7 @@ use serde::Serialize;
 use url::Url;
 
 use crawlee_core::Request;
-use crawlee_http_client::{CookieJar, HttpRequest};
+use crawlee_http_client::{CookieJar, HttpRequest, RedirectMode};
 
 /// The query string of a request (`searchParams`). It replaces the URL's query.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +64,9 @@ pub struct SendRequestOptions {
     pub timeout: Option<Duration>,
     /// Also when the session's proxy does not ask for it.
     pub ignore_tls_errors: bool,
+    /// `Some(false)` returns a redirect response instead of following it (`followRedirect`).
+    /// Followed by default.
+    pub follow_redirect: Option<bool>,
 }
 
 impl SendRequestOptions {
@@ -130,6 +133,16 @@ impl SendRequestOptions {
     pub fn ignore_tls_errors(mut self, ignore: bool) -> Self {
         self.ignore_tls_errors = ignore;
         self
+    }
+
+    pub fn follow_redirect(mut self, follow: bool) -> Self {
+        self.follow_redirect = Some(follow);
+        self
+    }
+
+    /// The redirect mode of the request: [`RedirectMode::Manual`] for `follow_redirect(false)`.
+    pub fn redirect_mode(&self) -> RedirectMode {
+        if self.follow_redirect == Some(false) { RedirectMode::Manual } else { RedirectMode::Follow }
     }
 
     /// The HTTP request for `origin` with these overrides (`processHttpRequestOptions`).

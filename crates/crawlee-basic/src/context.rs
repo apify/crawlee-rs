@@ -581,6 +581,7 @@ impl BasicContext {
             ignore_tls_errors: options.ignore_tls_errors
                 || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            redirect: options.redirect_mode(),
             ..Default::default()
         };
         Ok(self.scope.shared.http_client.send_request(request, &send_options).await?)

@@ -682,6 +682,30 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
     assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));
 }
 
+/// `follow_redirect(false)` gets the redirect response back (#4469 of Crawlee for JS).
+#[tokio::test]
+async fn follow_redirect_sets_the_redirect_mode() {
+    use crawlee_basic::SendRequestOptions;
+    use crawlee_http_client::RedirectMode;
+
+    let client = Arc::new(SendRecorder::default());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .http_client(client.clone())
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.send_request_with(SendRequestOptions::new()).await?;
+            ctx.send_request_with(SendRequestOptions::new().follow_redirect(true)).await?;
+            ctx.send_request_with(SendRequestOptions::new().follow_redirect(false)).await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+
+    let modes: Vec<RedirectMode> = client.0.lock().iter().map(|(_, options)| options.redirect).collect();
+    assert_eq!(modes, [RedirectMode::Follow, RedirectMode::Follow, RedirectMode::Manual]);
+}
+
 #[tokio::test]
 async fn typed_routes_check_user_data_when_requests_are_added() {
     #[derive(serde::Deserialize)]

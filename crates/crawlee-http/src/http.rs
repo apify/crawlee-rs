@@ -25,7 +25,7 @@ use crawlee_basic::{
 };
 use crawlee_core::RequestState;
 use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionError};
-use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
+use crawlee_http_client::{HttpClientError, HttpRequest, RedirectMode, SendOptions, StreamingResponse};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
 
 use crate::body::{Body, encoding_for_label};
@@ -820,6 +820,7 @@ impl Middleware<BasicContext> for HttpPipeline {
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             max_body_size: self.options.max_body_size,
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
+            redirect: RedirectMode::Follow,
         };
 
         // `crawlee.http.makeHttpRequest`, the outbound request.
