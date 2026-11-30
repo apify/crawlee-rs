@@ -134,7 +134,7 @@ storage/
 
 `Services` also holds the `EventManager`, as in JS. It emits:
 - `PersistState` every 60 s and at the end of a run;
-- `SystemInfo` every second: CPU and memory, read from cgroups in a container;
+- `SystemInfo` every second: CPU and memory, limited by the cgroups of the process;
 - `StatusMessage`.
 
 `Migrating` and `Aborting` pause the crawl and save the statistics, and `Migrating` stops the
