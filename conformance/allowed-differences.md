@@ -7,7 +7,7 @@ Crawlee for JS, unless one of these holds:
    These are under [API and design differences](#api-and-design-differences) and
    [Behavior differences](#behavior-differences-not-yet-covered-by-golden-cases).
 2. **It is an extra.** An option or API that JS does not have, with JS's behavior as the default.
-   These are marked "(extra)".
+   These are under [Extras](#extras), or marked "(extra)" in the section they belong to.
 3. **It is an optimization.** A deliberate choice that makes crawls cheaper or faster, even where
    it changes what a run does, such as the defaults of the CPU signal or not writing unchanged
    state. These are under [Optimizations](#optimizations), each with its reason.
@@ -39,6 +39,7 @@ Differences that use less CPU or memory for the same work.
 | Area | Crawlee for JS | crawlee-rs | Why |
 |---|---|---|---|
 | Request queue caches | An LRU of up to 2M request records (id, unique key, handled state, forefront), filled by single adds, the first batch of `addRequestsBatched`, marking and reclaiming; plus a 1M-slot direct-mapped cache of full keys and ids, filled by every add, without the handled state. A single add that misses the LRU asks the backend | One hash table of 64-bit key fingerprints with a handled bit, 8 bytes a key, filled by every add, marking and reclaiming. It starts at 8 KiB on the first add and doubles at 3/4 full, keeping every key up to about 3.1M (32 MiB); past that, a new key replaces the one in its slot. A fingerprint match could report an unseen request as present (about n × 2^-63 a lookup with n keys cached, so about 2^-41 at 3M keys), where JS's full keys never do. A cached add reports the request id computed from the unique key (as the Apify platform computes it), where JS reports the id its cache kept from the backend | Memory: 2 MiB for 100k keys and 32 MiB for 3M, instead of a record, a key string and an id string a request |
+| Connections of released proxies | A client keeps its pooled connections through a proxy until they idle out | `HttpClient::release_proxy` drops the pooled connections (and the cached client) of a proxy whose session was retired, as soon as that happens | A crawl that rotates through many proxy sessions would otherwise keep a connection pool per retired session until it idles out |
 
 ### Fewer API calls
 
@@ -67,6 +68,24 @@ Differences that make runs faster or waits shorter without doing less work.
 | Scaling-only load signals (extra) | Every load signal both holds back request starts (5 s window) and drives scaling (30 s window) | Same by default; a `LoadSignal` whose `gates_task_start()` returns `false` only drives scaling. The current status still lists it, with `LoadSignalInfo::gates_task_start` set to `false`, and the state log marks it `(scaling only)` | Some signals, such as throughput per added concurrency, are only meaningful over the longer window; gating request starts on them makes the crawl stop and go |
 | Final saves of a run | The statistics, then the session pool, then the other `persistState` listeners, one after the other; then the final status message (`Finished! Total ...`) | All at once, with the final status message (from the same final statistics) | They write different records; one after the other, a run's end waited for each write's round trip in turn |
 
+## Extras
+
+APIs and options that Crawlee for JS does not have. Each one keeps JS's behavior unless it is used.
+
+| Extra | crawlee-rs | Default, as in JS |
+|---|---|---|
+| Body size limit | `HttpCrawlerOptions::max_body_size`: a larger body fails the request without retries | No limit |
+| Redirect limit | `RedirectingClient::with_max_redirects` | 10, failing with JS's `Too many redirects (10) while requesting …` |
+| `send_request` timeout | `CrawlerOptions::send_request_timeout`, and `timeout` per call | 30 s, the request timeout of impit, JS's default client (`sendRequest` sets none of its own) |
+| Redirect chain | `HttpContext::redirects()`: the URLs the request was redirected through | JS keeps only `loadedUrl` |
+| Sessions without a pool | `use_session_pool(false)`: every attempt gets a session of its own (a new proxy, no shared cookies). Crawlee for JS 3 had this option; v4 removed it | A pool (`true`) |
+| Concurrency shortcut | `fixed_concurrency(n)` sets `min_concurrency` and `max_concurrency` to `n` | Autoscaled |
+| Skipped requests in the final statistics | `FinalStatistics::requests_skipped` counts the requests the crawler skipped (robots.txt, `trySkipRequest`). It is not saved in the statistics record, so it starts from 0 when a crawl resumes | JS does not count them |
+| JSON Lines export | `export_data` also writes `.jsonl`, one item per line | `.json` and `.csv` |
+| Enqueueing a list of URLs | `BasicContext::enqueue_urls(urls, &EnqueueLinksOptions)`: what `enqueue_links` does with the links of a page (same-hostname strategy, base URL from the request), for URLs the handler found itself | `add_requests_with_options`, as JS's `addRequests(urls, options)`, with the `all` strategy |
+| Key-value shortcuts on the context | `get_value`, `set_value`, `get_value_from` and `set_value_in` on `BasicContext`: reads see the attempt's own writes, and writes are part of its transaction | JS writes through `getKeyValueStore()`, captured by its ambient transaction (see Transaction capture) |
+| Custom events | `Event::Custom` carries an application's own events through the `EventManager` | Only the events of JS |
+
 ## Probable JS bugs
 
 Here crawlee-rs differs on purpose because the JS behavior looks wrong. Each one should be reported
@@ -87,6 +106,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Quoted local parts of email addresses (`EMAIL_REGEX`) | The pattern is a string literal, so its `\x5d` is a `]` before the `RegExp` is built, and closes the character class of the quoted local part early | Addresses such as `"john..doe"@example.com`, valid by RFC 5321 and meant to be matched, never are (golden case `social/text-1/emails`) | The pattern as intended: the class runs up to `\x7f` |
 | `parseHandlesFromHtml` parses the page in XML mode | cheerio's `xml` option: an unclosed `<br>` holds the rest of its parent as children, which `htmlToText` skips; tag and attribute names are case-sensitive; HTML entities such as `&nbsp;` are not decoded; text outside any element is not searched | Phone numbers after a `<br>` are lost, `<A HREF="mailto:…">` links are ignored, and `&nbsp;` ends up in the text (golden cases `social/handles-1`, `social/handles-2`, `social/handles-4`) | Parses the page as HTML, as browsers do |
 | `+` after a positional pseudo-class (cheerio-select) | Before a `+` or `~` that follows a positional pseudo-class, the siblings of the elements it kept are added to them (`prepareContext`), so `li:first + li` matches every `li` that follows another `li` | `li:first + li` means the `li` right after the first `li`, as jQuery reads it; with `~` the added siblings change nothing, which is presumably what the widening is for (golden case `dom_traversal/pos-then-adjacent`) | Only the element right after each kept one |
+| Plain browser names of impit | `new ImpitHttpClient({ browser: Browser.Chrome })`, as in the JS templates, passes impit the plain `chrome` or `firefox`, which impit resolves to an older version (Chrome 124 and Firefox 128, the oldest Firefox, in impit 0.14). The client's own comment calls the plain names "a fingerprint giveaway" and avoids them for session fingerprints | An older browser version is rarer in real traffic, so it stands out to anti-bot checks; the client avoids it in one place and not the other | `Browser::Chrome` and `Browser::Firefox` of `crawlee-impit` are the newest versions that sessions pick from (Chrome 142, Firefox 144). Every other name of impit is there too (`Chrome124`, `Ios18`, `OkHttp4`, …), and `Safari` and `OkHttp` resolve as in impit |
 
 ## API and design differences
 
@@ -138,6 +158,9 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Browser crawlers and their options | `PlaywrightCrawler`, `PuppeteerCrawler` and the browser pool, configured with `headless`, `xvfb`, `chromeExecutablePath`, `launchContext` and so on | None yet, so none of their options | Not ported yet: out of scope until browser crawlers exist |
 | got-scraping client and CLI | `@crawlee/got-scraping-client` (`GotScrapingHttpClient`); `@crawlee/cli` creates projects from the templates (`npx crawlee create`) and runs them (`crawlee run`) | No got-scraping client; the HTTP clients are reqwest and impit. Projects are created with `cargo generate` from `templates/` and run with `cargo run` | got-scraping is a Node library; cargo already creates and runs projects |
 | Templates | `getting-started-ts` uses `PlaywrightCrawler`; each template has a `-js` and a `-ts` variant; they fetch with `ImpitHttpClient` | `getting-started` uses `HtmlCrawler`; one variant per template, plus `json-api`, which JS lacks; they fetch with the reqwest transport. As in JS, the results go to the default dataset, and each template has a `README.md`, a `Dockerfile` and a `.dockerignore` | No browser crawlers yet; one language; impit's patched dependencies would be forced on every new project |
+| `sendRequest` responses | A fetch `Response`, whose body the caller reads or streams | `send_request` returns the whole body (`HttpResponse`, within `max_body_size`); `HttpClient::send_request_streaming` returns a `StreamingResponse` whose body streams, under one deadline with its headers, as JS's signal also covers the body | Most handlers read the whole body, and a Rust struct has no lazy body getters; the streaming form covers the rest |
+| Event manager | An abstract `EventManager`, with `LocalEventManager` and the Apify SDK's platform event manager as subclasses; the latter clears the protected `persistState` interval on a migration | One concrete `EventManager` (`EventManager::new`) that the platform layer feeds; `stop_periodic_persist_state` is public for that | Rust has no subclassing or protected members across crates |
+| Input files of the file-system storage | The Apify SDK subclasses the file-system backend to read `INPUT` files | `FileSystemStorageBackend::with_input_keys` names the records read from such files and kept on purge | Rust has no subclassing; the SDK sets the keys instead |
 
 ## Behavior differences not yet covered by golden cases
 
