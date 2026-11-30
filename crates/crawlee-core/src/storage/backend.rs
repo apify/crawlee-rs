@@ -232,9 +232,13 @@ pub trait RequestQueueBackend: Send + Sync {
     async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>>;
     /// Returns the next pending request and marks it in progress.
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>>;
-    /// Returns `None` when the request is not known to the queue.
+    /// Returns `None` when the request was not in progress (an already handled request is
+    /// reported with `was_already_handled`). Such a request is never added to the queue; a backend
+    /// may leave it alone or still mark it as handled, as the memory backend does.
     async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<Option<QueueOperationInfo>>;
-    /// Returns an in-progress request to the queue. Returns `None` when there was nothing to reclaim.
+    /// Returns an in-progress request to the queue. Returns `None` when the request was not in
+    /// progress; a backend may leave such a request alone or still reorder it (for `forefront`),
+    /// as the memory backend does. It is never added to the queue.
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>>;
     /// No request can be fetched right now (in-progress requests are not counted).
     async fn is_empty(&self) -> StorageResult<bool>;

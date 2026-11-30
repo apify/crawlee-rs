@@ -321,7 +321,15 @@ impl Spilled {
             if let Some(entry) = carried.get(&request.unique_key) {
                 let mut translated = request.clone();
                 translated.id = Some(entry.target_id.clone());
-                let info = finish(&translated).await?;
+                // In progress here, but maybe never handed out by the target, which then reports it
+                // as not in progress although it applied the operation.
+                let info = finish(&translated).await?.or_else(|| {
+                    Some(QueueOperationInfo {
+                        request_id: entry.target_id.clone(),
+                        was_already_present: true,
+                        was_already_handled: false,
+                    })
+                });
                 carried.remove(&request.unique_key);
                 self.carried_count.fetch_sub(1, Ordering::AcqRel);
                 return Ok(info);
