@@ -1554,12 +1554,11 @@ where
     async fn run_task(&self, shared: Arc<CrawlerShared>) -> anyhow::Result<()> {
         let internal_timeout = self.internal_timeout();
         let manager = shared.request_manager.clone();
-        let fetched = timeout_and_retry(
-            internal_timeout,
-            &format!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            || async { Ok(manager.fetch_next_request().await?) },
-        )
-        .await?;
+        // Not retried: a failed fetch may already have claimed a request, which a retry would
+        // leave in progress for good.
+        let fetched = tokio::time::timeout(internal_timeout, manager.fetch_next_request()).await.map_err(|_| {
+            anyhow::anyhow!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64())
+        })??;
         let Some(mut request) = fetched else { return Ok(()) };
         // An old one must not be carried over to a retry.
         request.loaded_url = None;

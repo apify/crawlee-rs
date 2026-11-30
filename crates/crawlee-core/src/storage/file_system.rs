@@ -632,7 +632,29 @@ impl RequestQueueBackend for FsRequestQueue {
     }
 
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        to_request(self.client.fetch_next_request().await?)
+        let Some(mut value) = self.client.fetch_next_request().await? else {
+            return Ok(None);
+        };
+        match serde_json::from_value::<Request>(value.clone()) {
+            Ok(request) => Ok(Some(request)),
+            Err(err) => {
+                // The request is in progress already, and would stay so for good.
+                let message = err.to_string();
+                let url = value.get("url").and_then(Value::as_str).unwrap_or_default().to_owned();
+                tracing::error!(url, "Request {url} could not be loaded and is marked as handled: {message}");
+                if let Some(record) = value.as_object_mut() {
+                    let mut errors = match record.remove("errorMessages") {
+                        Some(Value::Array(errors)) => errors,
+                        _ => Vec::new(),
+                    };
+                    errors.push(Value::String(message));
+                    record.insert("errorMessages".to_owned(), Value::Array(errors));
+                    record.insert("handledAt".to_owned(), Value::String(crate::now_iso()));
+                }
+                self.client.mark_request_as_handled(value).await?;
+                Ok(None)
+            }
+        }
     }
 
     async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<Option<QueueOperationInfo>> {

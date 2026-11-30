@@ -3174,3 +3174,58 @@ async fn a_request_list_beside_a_queue_moving_from_memory() {
     assert_eq!(seen, ["https://a.dev/1", "https://a.dev/2", "https://a.dev/2", "https://a.dev/3", "https://a.dev/new"]);
     assert!(target.get_request("https://a.dev/2").await.unwrap().unwrap().handled_at.is_some());
 }
+
+/// A request queue whose first fetch fails after it took a request from the queue.
+struct FirstFetchFails {
+    queue: RequestQueue,
+    fetches: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RequestManager for FirstFetchFails {
+    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        self.queue.add_requests(requests, forefront).await
+    }
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        if self.fetches.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(StorageError::Backend("Fetching failed".into()));
+        }
+        self.queue.fetch_next_request().await
+    }
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        self.queue.mark_request_as_handled(request).await
+    }
+    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+        self.queue.reclaim_request(request, forefront).await
+    }
+    async fn is_empty(&self) -> StorageResult<bool> {
+        self.queue.is_empty().await
+    }
+    async fn is_finished(&self) -> StorageResult<bool> {
+        self.queue.is_finished().await
+    }
+    async fn handled_count(&self) -> StorageResult<u64> {
+        self.queue.handled_count().await
+    }
+}
+
+/// A failed fetch may already have claimed a request, so it is not tried again (#4305 of
+/// Crawlee for JS).
+#[tokio::test]
+async fn a_failed_fetch_of_the_next_request_is_not_retried() {
+    let services = services();
+    let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    queue.add_request(Request::new("https://a.dev/0"), false).await.unwrap();
+    let manager = Arc::new(FirstFetchFails { queue, fetches: AtomicUsize::new(0) });
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .request_manager(manager.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    let err = crawler.run(Vec::<String>::new()).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("Fetching failed"), "{err:#}");
+    assert_eq!(manager.fetches.load(Ordering::Relaxed), 1);
+}
