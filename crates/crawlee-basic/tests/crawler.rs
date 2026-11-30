@@ -3293,3 +3293,32 @@ async fn the_components_a_crawler_creates_take_its_explicit_id() {
     let anonymous = noop_crawler().build().unwrap();
     assert_ne!(anonymous.statistics().id(), standalone.id());
 }
+
+/// The event manager outlives a run, which saves its state with a `PersistState` of its own
+/// (#4482 of Crawlee for JS).
+#[tokio::test]
+async fn the_event_manager_keeps_running_after_a_run() {
+    use crawlee_core::{EventKind, EventManager, MemoryStorageBackend};
+
+    let configuration = Configuration { persist_state_interval: Duration::from_millis(50), ..Configuration::default() };
+    let events = EventManager::new(configuration.persist_state_interval);
+    let services = Services::from_parts(configuration, Arc::new(MemoryStorageBackend::new()), events.clone());
+    let persisted = Arc::new(AtomicUsize::new(0));
+    let counter = persisted.clone();
+    events.on(EventKind::PersistState, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async {}
+    });
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert!(!events.is_initialized(), "the crawler leaves the lifecycle alone");
+    let after_run = persisted.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(persisted.load(Ordering::SeqCst) > after_run, "periodic events go on");
+    events.close().await;
+}

@@ -1224,8 +1224,9 @@ where
         let _live = LiveRun(&inner.run);
         let concurrency = run.concurrency.clone();
         let owns_concurrency = inner.injected_concurrency.is_none();
+        // The event manager outlives the run: it starts with its first listener, and the run
+        // ends with a `PersistState` of its own rather than by closing it.
         let events = &inner.services.events;
-        let owns_event_manager = !events.is_initialized();
 
         let started = async {
             if inner.has_finished_before.load(Ordering::Acquire) {
@@ -1240,9 +1241,6 @@ where
                 }
             }
             let shared = self.shared().await?.clone();
-            if owns_event_manager {
-                events.init().await;
-            }
             // Loads the state of a previous run, if the crawl is resuming.
             inner.statistics_state.initialize().await?;
             if inner.options.use_session_pool {
@@ -1282,9 +1280,6 @@ where
                 // Cleaned up, so that a failed start does not leave anything running.
                 if owns_concurrency {
                     concurrency.stop();
-                }
-                if owns_event_manager && events.is_initialized() {
-                    events.close().await;
                 }
                 return Err(err);
             }
@@ -1352,12 +1347,8 @@ where
             }
         };
         let others = async {
-            if owns_event_manager {
-                events.close().await;
-            } else {
-                events.emit(Event::PersistState { is_migrating: false });
-                events.wait_for_all_listeners_to_complete().await;
-            }
+            events.emit(Event::PersistState { is_migrating: false });
+            events.wait_for_all_listeners_to_complete().await;
         };
         tokio::join!(biased; inner.statistics_state.teardown(), sessions, others);
 
