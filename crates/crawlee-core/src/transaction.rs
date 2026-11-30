@@ -21,7 +21,7 @@ use serde::de::DeserializeOwned;
 use crate::errors::{AfterCommitError, NonRetryableError, StorageResult};
 use crate::storage::backend::{DatasetItem, KeyValueStoreRecord};
 use crate::storage::dataset::{Dataset, serialize_items};
-use crate::storage::key_value_store::{CONTENT_TYPE_JSON, KeyValueStore, read_typed, serialize_json, validate_key};
+use crate::storage::key_value_store::{KeyValueStore, read_typed, serialize_value, validate_key};
 
 /// A key-value write recorded in a transaction. `value: None` is a deletion.
 #[derive(Clone, Debug)]
@@ -118,8 +118,8 @@ impl StorageTransaction {
 
     pub fn set_value<T: Serialize + ?Sized>(&self, store: &KeyValueStore, key: &str, value: &T) -> StorageResult<()> {
         validate_key(key)?;
-        let bytes = serialize_json(value)?;
-        self.record_write(store, key, Some((bytes, CONTENT_TYPE_JSON.to_owned())));
+        let value = serialize_value(value)?.map(|(bytes, content_type)| (bytes, content_type.to_owned()));
+        self.record_write(store, key, value);
         Ok(())
     }
 
@@ -337,6 +337,11 @@ mod tests {
         assert_eq!(tx.get_value::<serde_json::Value>(&store, "STATE").await.unwrap(), Some(json!({ "n": 1 })));
         tx.set_bytes(&store, "NOTE", Bytes::from_static(b"hi"), "text/plain").unwrap();
         assert_eq!(tx.get_value::<String>(&store, "NOTE").await.unwrap().as_deref(), Some("hi"));
+        tx.set_value(&store, "TEXT", "plain").unwrap();
+        assert_eq!(tx.get_value::<String>(&store, "TEXT").await.unwrap().as_deref(), Some("plain"));
+        tx.set_value(&store, "GONE", &1).unwrap();
+        tx.set_value(&store, "GONE", &None::<u32>).unwrap();
+        assert_eq!(tx.get_value::<u32>(&store, "GONE").await.unwrap(), None, "null is a deletion");
         assert!(store.get_record("STATE").await.unwrap().is_none());
 
         let committed = Arc::new(AtomicBool::new(false));

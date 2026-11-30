@@ -33,6 +33,12 @@ pub use crawlee_http as http;
 pub use crawlee_http_client as http_client;
 pub use crawlee_utils as utils;
 
+/// The static `Dataset` methods of Crawlee for JS (`Dataset.pushData()`, ...), on the global services.
+pub use crawlee_core::global_storages::dataset;
+/// The static `KeyValueStore` methods of Crawlee for JS (`KeyValueStore.getValue()`, ...), on the
+/// global services.
+pub use crawlee_core::global_storages::key_value_store;
+
 pub use crawlee_basic::{
     BasicContext, BasicCrawler, CrawlerOptions, CrawlingContext, EnqueueLinksOptions, EnqueueLinksResult,
     FinalStatistics, ProxyConfiguration, Router, SessionPoolOptions,

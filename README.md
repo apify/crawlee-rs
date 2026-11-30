@@ -36,7 +36,7 @@ async fn main() -> anyhow::Result<()> {
 These templates are ready to run; see [templates/README.md](templates/README.md):
 
 ```sh
-cd templates/getting-started && cargo run   # HtmlCrawler on crawlee.dev → storage/results.json
+cd templates/getting-started && cargo run   # HtmlCrawler on crawlee.dev → storage/datasets/default
 cd templates/html && cargo run              # router with list and detail pages
 cd templates/json-api && cargo run          # typed JSON from the Hacker News API
 ```

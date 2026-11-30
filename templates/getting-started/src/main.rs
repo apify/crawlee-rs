@@ -1,7 +1,7 @@
 //! Getting started with Crawlee for Rust.
 //!
 //! Crawls https://crawlee.dev: logs the title of every page, follows the links that stay on the
-//! same hostname, and saves the results to `storage/results.json`.
+//! same hostname, and saves each title to the default dataset (`storage/datasets/default`).
 //!
 //! Run it with `cargo run` (set `RUST_LOG=debug` for more detail, `START_URL` to crawl another site).
 
@@ -27,9 +27,10 @@ async fn main() -> anyhow::Result<()> {
         .request_handler(|ctx: HtmlContext| async move {
             // The page is parsed on first use, on a background thread.
             let title = ctx.with_html(|doc| doc.title()).await?.unwrap_or_default();
-            tracing::info!("{title} ({})", ctx.url());
+            tracing::info!("Title of {} is '{title}'", ctx.url());
 
-            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title }))?;
+            // Save results as JSON to ./storage/datasets/default
+            ctx.push_data(&serde_json::json!({ "title": title, "url": ctx.url().as_str() }))?;
 
             // Follow the links on the page that stay on the same hostname.
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
@@ -37,13 +38,7 @@ async fn main() -> anyhow::Result<()> {
         })
         .build()?;
 
-    let stats = crawler.run([start_url]).await?;
-    let saved = crawler.export_data("storage/results.json").await?;
-    tracing::info!(
-        "Crawled {} pages ({} failed) in {} ms, saved {saved} items to storage/results.json",
-        stats.requests_succeeded,
-        stats.requests_failed,
-        stats.crawler_runtime_millis
-    );
+    // Add the first URL to the queue and start the crawl.
+    crawler.run([start_url]).await?;
     Ok(())
 }

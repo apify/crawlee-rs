@@ -116,6 +116,18 @@ pub fn serialize_json<T: Serialize + ?Sized>(value: &T) -> StorageResult<Bytes> 
     Ok(Bytes::from(serde_json::to_vec_pretty(value)?))
 }
 
+/// How [`KeyValueStore::set_value`] stores a value (`serializeValue` in JS): a string as
+/// `text/plain`, anything else as pretty-printed JSON. `None` for a value that serializes to
+/// `null` (`None`, `()`), which deletes the record, as `setValue(key, null)` does in JS.
+pub fn serialize_value<T: Serialize + ?Sized>(value: &T) -> StorageResult<Option<(Bytes, &'static str)>> {
+    let bytes = serialize_json(value)?;
+    Ok(match bytes.first() {
+        _ if bytes.as_ref() == b"null" => None,
+        Some(b'"') => Some((Bytes::from(serde_json::from_slice::<String>(&bytes)?), CONTENT_TYPE_TEXT)),
+        _ => Some((bytes, CONTENT_TYPE_JSON)),
+    })
+}
+
 /// How a record's bytes read, by content type (`parseValue` in JS).
 enum Decoded {
     Json(String),
@@ -412,15 +424,21 @@ impl KeyValueStore {
         }
     }
 
-    /// Stores `value` as pretty-printed JSON.
+    /// Stores `value` as JS does: a string as `text/plain; charset=utf-8`, anything else as
+    /// pretty-printed JSON. A value that serializes to `null` (`None`, `()`) deletes the record.
+    ///
+    /// Bytes (`Vec<u8>`, `&[u8]`) serialize as a JSON array, since serde can't tell them from
+    /// other sequences; store them with [`set_bytes`](Self::set_bytes).
     pub async fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> StorageResult<()> {
         validate_key(key)?;
-        let bytes = serialize_json(value)?;
+        let Some((bytes, content_type)) = serialize_value(value)? else {
+            return self.delete_record(key).await;
+        };
         self.update_auto_saved(key, || serde_json::to_value(value).ok());
         self.write_record(KeyValueStoreRecord {
             key: key.to_owned(),
             value: bytes,
-            content_type: Some(CONTENT_TYPE_JSON.to_owned()),
+            content_type: Some(content_type.to_owned()),
         })
         .await
     }
@@ -579,6 +597,29 @@ mod tests {
         assert!(store.set_value("bad key", &1).await.is_err());
         store.delete_value("note").await.unwrap();
         assert!(!store.record_exists("note").await.unwrap());
+    }
+
+    /// `set_value` infers the content type as `setValue` does in JS: a string is text, and `null`
+    /// deletes the record.
+    #[tokio::test]
+    async fn set_value_strings_and_null() {
+        let storage = MemoryStorageBackend::new();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+
+        store.set_value("text", "a \"quoted\" line").await.unwrap();
+        let record = store.get_record("text").await.unwrap().unwrap();
+        assert_eq!(&record.value[..], b"a \"quoted\" line");
+        assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_TEXT));
+        assert_eq!(store.get_value::<String>("text").await.unwrap().as_deref(), Some("a \"quoted\" line"));
+
+        store.set_value("text", &None::<u32>).await.unwrap();
+        assert!(!store.record_exists("text").await.unwrap());
+        // Deleting a missing record is not an error.
+        store.set_value("missing", &()).await.unwrap();
+
+        store.set_value("list", &["a"]).await.unwrap();
+        let record = store.get_record("list").await.unwrap().unwrap();
+        assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_JSON));
     }
 
     #[tokio::test]

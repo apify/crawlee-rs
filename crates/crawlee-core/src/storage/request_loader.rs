@@ -1,6 +1,8 @@
 //! Read-only request sources ([`RequestLoader`]), the [`RequestManagerTandem`] that feeds one into
 //! a request queue, and the [`PacingSignal`]s a crawler sends its request manager.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,12 +113,59 @@ pub trait RequestLoader: Send + Sync {
 /// persistence are therefore the manager's business, as in JS.
 pub struct RequestManagerTandem {
     loader: Arc<dyn RequestLoader>,
-    manager: Arc<dyn RequestManager>,
+    /// The manager, once opened.
+    manager: tokio::sync::OnceCell<Arc<dyn RequestManager>>,
+    /// Opens the manager on first use.
+    factory: RequestManagerFactory,
+    /// The expected processing time set before the manager was opened, set on it when it opens.
+    expected_processing_time: parking_lot::Mutex<Option<Duration>>,
 }
+
+/// Opens a request manager on first use, for a [`RequestManagerTandem`] built with
+/// [`with_manager_factory`](RequestManagerTandem::with_manager_factory).
+pub type RequestManagerFactory =
+    Arc<dyn Fn() -> Pin<Box<dyn Future<Output = StorageResult<Arc<dyn RequestManager>>> + Send>> + Send + Sync>;
 
 impl RequestManagerTandem {
     pub fn new(loader: Arc<dyn RequestLoader>, manager: Arc<dyn RequestManager>) -> Self {
-        RequestManagerTandem { loader, manager }
+        let opened = manager.clone();
+        let tandem = Self::with_manager_factory(
+            loader,
+            Arc::new(move || {
+                let manager = opened.clone();
+                Box::pin(async move { Ok(manager) })
+            }),
+        );
+        // Nothing to open: resolved from the start, so pacing signals reach it right away.
+        let _ = tandem.manager.set(manager);
+        tandem
+    }
+
+    /// The loader in front of the manager `factory` opens on first use (the request manager as a
+    /// factory in Crawlee for JS), so that a tandem nobody fetches from opens no storage.
+    pub fn with_manager_factory(loader: Arc<dyn RequestLoader>, factory: RequestManagerFactory) -> Self {
+        RequestManagerTandem {
+            loader,
+            manager: tokio::sync::OnceCell::new(),
+            factory,
+            expected_processing_time: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// The manager, opened on first use, with the expected processing time set since.
+    async fn manager(&self) -> StorageResult<Arc<dyn RequestManager>> {
+        let manager = self
+            .manager
+            .get_or_try_init(|| async {
+                let manager = (self.factory)().await?;
+                let expected = *self.expected_processing_time.lock();
+                if let Some(duration) = expected {
+                    manager.set_expected_request_processing_time(duration).await?;
+                }
+                Ok::<_, crate::errors::StorageError>(manager)
+            })
+            .await?;
+        Ok(manager.clone())
     }
 
     /// Moves one request from the loader to the front of the manager. A request the manager
@@ -125,7 +174,7 @@ impl RequestManagerTandem {
         let Some(request) = self.loader.fetch_next_request().await? else {
             return Ok(true);
         };
-        let added = self.manager.add_requests(vec![request.clone()], true).await;
+        let added = self.manager().await?.add_requests(vec![request.clone()], true).await;
         // Handled either way, so that it does not stay in progress in the loader.
         self.loader.mark_request_as_handled(&request).await?;
         if let Err(err) = added {
@@ -143,7 +192,7 @@ impl RequestManagerTandem {
 #[async_trait]
 impl RequestManager for RequestManagerTandem {
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.manager.add_requests(requests, forefront).await
+        self.manager().await?.add_requests(requests, forefront).await
     }
 
     async fn add_requests_batched(
@@ -151,7 +200,7 @@ impl RequestManager for RequestManagerTandem {
         requests: Vec<Request>,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
-        self.manager.add_requests_batched(requests, options).await
+        self.manager().await?.add_requests_batched(requests, options).await
     }
 
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
@@ -160,57 +209,51 @@ impl RequestManager for RequestManagerTandem {
         if self.loader.status().await? == LoaderStatus::Ready && !self.transfer_next_request().await? {
             return Ok(None);
         }
-        self.manager.fetch_next_request().await
+        self.manager().await?.fetch_next_request().await
     }
 
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
-        self.manager.mark_request_as_handled(request).await
+        self.manager().await?.mark_request_as_handled(request).await
     }
 
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
-        self.manager.reclaim_request(request, forefront).await
-    }
-
-    async fn is_empty(&self) -> StorageResult<bool> {
-        Ok(self.loader.status().await? != LoaderStatus::Ready && self.manager.is_empty().await?)
-    }
-
-    async fn is_finished(&self) -> StorageResult<bool> {
-        Ok(self.loader.status().await? == LoaderStatus::Finished && self.manager.is_finished().await?)
+        self.manager().await?.reclaim_request(request, forefront).await
     }
 
     /// The loader and the manager read as one source.
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
         let loader = RequestSourceStatus::from(self.loader.status().await?);
-        Ok(loader.join(self.manager.check_readiness().await?))
+        Ok(loader.join(self.manager().await?.check_readiness().await?))
     }
 
     async fn handled_count(&self) -> StorageResult<u64> {
-        self.manager.handled_count().await
+        self.manager().await?.handled_count().await
     }
 
     async fn total_count(&self) -> StorageResult<u64> {
-        Ok(self.manager.total_count().await? + self.loader.pending_count().await?)
+        Ok(self.manager().await?.total_count().await? + self.loader.pending_count().await?)
     }
 
     async fn pending_count(&self) -> StorageResult<u64> {
-        Ok(self.manager.pending_count().await? + self.loader.pending_count().await?)
+        Ok(self.manager().await?.pending_count().await? + self.loader.pending_count().await?)
     }
 
     async fn set_expected_request_processing_time(&self, duration: Duration) -> StorageResult<()> {
-        self.manager.set_expected_request_processing_time(duration).await
+        *self.expected_processing_time.lock() = Some(duration);
+        // Not worth opening the manager for: it is set when it opens.
+        match self.manager.get() {
+            Some(manager) => manager.set_expected_request_processing_time(duration).await,
+            None => Ok(()),
+        }
     }
 
     async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
-        self.manager.extend_request_processing_time(request, by).await
+        self.manager().await?.extend_request_processing_time(request, by).await
     }
 
+    /// Not taken until the manager is open, as in JS.
     fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
-        self.manager.record_pacing_signal(signal)
-    }
-
-    fn ready_at(&self) -> Option<std::time::Instant> {
-        self.manager.ready_at()
+        self.manager.get().is_some_and(|manager| manager.record_pacing_signal(signal))
     }
 }
 
@@ -291,15 +334,45 @@ mod tests {
         async fn reclaim_request(&self, _: &Request, _: bool) -> StorageResult<Option<QueueOperationInfo>> {
             Ok(None)
         }
-        async fn is_empty(&self) -> StorageResult<bool> {
-            Ok(true)
-        }
-        async fn is_finished(&self) -> StorageResult<bool> {
-            Ok(true)
+        async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
+            Ok(RequestSourceStatus::Finished)
         }
         async fn handled_count(&self) -> StorageResult<u64> {
             Ok(0)
         }
+    }
+
+    /// A manager passed as a factory is opened on first use, with the expected processing time
+    /// set before it opened, and a pacing signal is not taken before.
+    #[tokio::test]
+    async fn a_manager_factory_opens_on_first_use() {
+        let services = crate::Services::in_memory();
+        let opened = Arc::new(Mutex::new(0));
+        let factory: RequestManagerFactory = {
+            let (services, opened) = (services.clone(), opened.clone());
+            Arc::new(move || {
+                let (services, opened) = (services.clone(), opened.clone());
+                Box::pin(async move {
+                    *opened.lock() += 1;
+                    let queue = services.open_request_queue(&crate::StorageIdentifier::Default).await?;
+                    Ok(Arc::new(queue) as Arc<dyn RequestManager>)
+                })
+            })
+        };
+        let loader =
+            Arc::new(ListLoader { pending: Mutex::new(vec!["https://a.test/1".into()]), handled: Mutex::new(0) });
+        let tandem = RequestManagerTandem::with_manager_factory(loader, factory);
+
+        tandem.set_expected_request_processing_time(Duration::from_secs(5)).await.unwrap();
+        let signal = PacingSignal::MinIntervalEverywhere { interval: Duration::from_secs(1), scope: None };
+        assert!(!tandem.record_pacing_signal(&signal));
+        assert_eq!(*opened.lock(), 0);
+
+        let mut request = tandem.fetch_next_request().await.unwrap().unwrap();
+        assert_eq!(request.url, "https://a.test/1");
+        tandem.mark_request_as_handled(&mut request).await.unwrap();
+        assert!(tandem.is_finished().await.unwrap());
+        assert_eq!(*opened.lock(), 1, "opened once");
     }
 
     #[tokio::test]

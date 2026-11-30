@@ -551,9 +551,15 @@ impl HttpContext {
         self.navigated("text").body.text()
     }
 
-    /// Deserializes the body straight into `T` (no intermediate JSON tree).
-    pub fn json<T: DeserializeOwned>(&self) -> anyhow::Result<T> {
-        Ok(serde_json::from_str(self.response("json")?.body.text())?)
+    /// The body deserialized into `T` (no intermediate JSON tree), when the response is
+    /// `application/json`; `None` for any other type, as the `json` getter of Crawlee for JS is
+    /// `null` then. Use `serde_json::from_str(ctx.text())` to parse other types.
+    pub fn json<T: DeserializeOwned>(&self) -> anyhow::Result<Option<T>> {
+        let response = self.response("json")?;
+        if response.content_type.mime != MIME_JSON {
+            return Ok(None);
+        }
+        Ok(Some(serde_json::from_str(response.body.text())?))
     }
 }
 
@@ -914,6 +920,7 @@ impl Middleware<BasicContext> for HttpPipeline {
 /// Entry point of the HTTP crawler.
 ///
 /// ```no_run
+/// use anyhow::Context as _;
 /// use crawlee_http::{HttpContext, HttpCrawler};
 ///
 /// #[derive(serde::Deserialize)]
@@ -924,7 +931,7 @@ impl Middleware<BasicContext> for HttpPipeline {
 /// # async fn run() -> anyhow::Result<()> {
 /// let crawler = HttpCrawler::builder()
 ///     .request_handler(|ctx: HttpContext| async move {
-///         let repo: Repo = ctx.json()?;
+///         let repo: Repo = ctx.json()?.context("not JSON")?;
 ///         ctx.push_data(&serde_json::json!({ "stars": repo.stargazers_count }))?;
 ///         Ok(())
 ///     })

@@ -24,7 +24,7 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use parking_lot::Mutex;
@@ -155,14 +155,6 @@ impl RequestManager for RequestListAndQueue {
         }
     }
 
-    async fn is_empty(&self) -> StorageResult<bool> {
-        Ok(self.list.status().await? != LoaderStatus::Ready && self.queue.is_empty().await?)
-    }
-
-    async fn is_finished(&self) -> StorageResult<bool> {
-        Ok(self.list.status().await? == LoaderStatus::Finished && self.queue.is_finished().await?)
-    }
-
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
         let list = RequestSourceStatus::from(self.list.status().await?);
         Ok(list.join(self.queue.check_readiness().await?))
@@ -196,10 +188,6 @@ impl RequestManager for RequestListAndQueue {
 
     fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
         self.queue.record_pacing_signal(signal)
-    }
-
-    fn ready_at(&self) -> Option<Instant> {
-        self.queue.ready_at()
     }
 }
 

@@ -2,10 +2,11 @@
 //!
 //! The first request lists the ids of the top stories; each story is then fetched as its own
 //! request, labeled `ITEM`, and deserialized straight into the `Story` struct (no intermediate
-//! JSON tree). Results are saved to `storage/results.json`.
+//! JSON tree). Results are saved to the default dataset (`storage/datasets/default`).
 //!
 //! Run it with `cargo run` (set `MAX_STORIES` to change how many stories are fetched).
 
+use anyhow::Context as _;
 use crawlee::{HttpContext, HttpCrawler, Request, Router};
 use serde::{Deserialize, Serialize};
 use tracing_subscriber::EnvFilter;
@@ -45,7 +46,7 @@ async fn main() -> anyhow::Result<()> {
 
     // The list of story ids.
     router.add_default_handler(move |ctx: HttpContext| async move {
-        let ids: Vec<u64> = ctx.json()?;
+        let ids: Vec<u64> = ctx.json()?.context("the API did not answer with JSON")?;
         tracing::info!("Found {} top stories, fetching the first {max_stories}", ids.len());
 
         let requests = ids
@@ -66,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
 
     // One story. `add_typed_handler` hands over the request's `user_data` as `ItemData`.
     router.add_typed_handler("ITEM", |ctx: HttpContext, data: ItemData| async move {
-        let story: Story = ctx.json()?;
+        let story: Story = ctx.json()?.context("the API did not answer with JSON")?;
         tracing::info!(
             "#{} {} ({} points)",
             data.rank,
@@ -79,11 +80,6 @@ async fn main() -> anyhow::Result<()> {
 
     let crawler = HttpCrawler::builder().router(router).max_concurrency(10).build()?;
     let stats = crawler.run([format!("{API}/topstories.json")]).await?;
-
-    let saved = crawler.export_data("storage/results.json").await?;
-    tracing::info!(
-        "Fetched {} stories, saved {saved} items to storage/results.json",
-        stats.requests_succeeded.saturating_sub(1)
-    );
+    tracing::info!("Fetched {} stories", stats.requests_succeeded.saturating_sub(1));
     Ok(())
 }

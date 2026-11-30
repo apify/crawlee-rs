@@ -128,11 +128,8 @@ impl RequestManager for LaterBatchesFail {
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn is_empty(&self) -> StorageResult<bool> {
-        self.0.is_empty().await
-    }
-    async fn is_finished(&self) -> StorageResult<bool> {
-        self.0.is_finished().await
+    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
     }
     async fn handled_count(&self) -> StorageResult<u64> {
         self.0.handled_count().await
@@ -1751,11 +1748,8 @@ impl crawlee_core::RequestManager for SlowFetches {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn is_empty(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_empty().await
-    }
-    async fn is_finished(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_finished().await
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
     }
     async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
         self.0.handled_count().await
@@ -1900,11 +1894,8 @@ impl crawlee_core::RequestManager for FlakyMarks {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn is_empty(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_empty().await
-    }
-    async fn is_finished(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_finished().await
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
     }
     async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
         self.0.handled_count().await
@@ -2037,11 +2028,8 @@ impl crawlee_core::RequestManager for ExpectedTime {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn is_empty(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_empty().await
-    }
-    async fn is_finished(&self) -> crawlee_core::StorageResult<bool> {
-        self.0.is_finished().await
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
     }
     async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
         self.0.handled_count().await
