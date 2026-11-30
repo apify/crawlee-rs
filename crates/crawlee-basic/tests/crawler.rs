@@ -2494,7 +2494,7 @@ async fn an_abort_saves_all_state_once_the_running_requests_finished() {
     // it: the list has it handled, not in progress, so a resurrected run does not crawl it again,
     // and the state it changed is saved too.
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-    let saved: RequestListState = store.get_value("CRAWLEE_INPUTS").await.unwrap().unwrap();
+    let saved: RequestListState = store.get_value("INPUTS").await.unwrap().unwrap();
     assert_eq!((saved.next_index, saved.in_progress), (1, Vec::<String>::new()));
     assert_eq!(store.get_value::<Value>("CRAWLEE_STATE_abort").await.unwrap(), Some(json!({ "pages": 1 })));
     run.abort();
@@ -3268,4 +3268,28 @@ async fn a_failed_fetch_of_the_next_request_is_not_retried() {
 
     assert!(format!("{err:#}").contains("Fetching failed"), "{err:#}");
     assert_eq!(manager.fetches.load(Ordering::Relaxed), 1);
+}
+
+/// The id ends up in key-value store keys, so it must be a valid part of one (#4487 of Crawlee
+/// for JS).
+#[test]
+fn the_crawler_id_must_be_a_valid_key() {
+    let built = noop_crawler().id("my crawler").build();
+    let Err(err) = built else { panic!("built") };
+    assert!(matches!(err, crawlee_basic::BuildError::InvalidId(_)), "{err}");
+    assert!(err.to_string().contains("a-zA-Z0-9!-_.'()"), "{err}");
+}
+
+/// The session pool a crawler with an id creates takes the id; without one, the statistics and
+/// the session pool number themselves, apart from standalone ones (#4487 of Crawlee for JS).
+#[tokio::test]
+async fn the_components_a_crawler_creates_take_its_explicit_id() {
+    let crawler = noop_crawler().id("my-crawler").build().unwrap();
+    assert_eq!(crawler.session_pool().persist_state_key(), "CRAWLEE_SESSION_POOL_STATE_my-crawler");
+    assert_eq!(crawler.statistics().persist_state_key(), "CRAWLEE_CRAWLER_STATISTICS_my-crawler");
+
+    let standalone = crawlee_basic::Statistics::new();
+    assert_ne!(crawlee_basic::Statistics::new().id(), standalone.id(), "numbered in creation order");
+    let anonymous = noop_crawler().build().unwrap();
+    assert_ne!(anonymous.statistics().id(), standalone.id());
 }

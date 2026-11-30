@@ -2,7 +2,7 @@
 //! in Crawlee for JS.
 //!
 //! - **Queues.** Requests of throttled domains go to a queue of their own, aliased
-//!   `throttled-<domain>`. Everything else goes to the inner manager.
+//!   `throttled-<id>-<domain>`. Everything else goes to the inner manager.
 //! - **Fetching.** A domain's queue is fetched from only when the domain is not held back. It
 //!   can be held back by a 429 backoff or by its crawl delay.
 //! - **429 backoff.** Starts at `base_delay` (2 s) and doubles with every consecutive 429, up to
@@ -11,7 +11,7 @@
 //! - **Crawl delay.** From robots.txt, `min_crawl_delay`, or the crawler's `same_domain_delay`.
 //!   It is the minimum time between two requests to the domain.
 //! - **Saved domains.** With `domains: All`, the domains discovered so far are saved under
-//!   `CRAWLEE_THROTTLED_DOMAINS`, so a resumed crawl finds their queues.
+//!   `CRAWLEE_THROTTLED_DOMAINS_<id>`, so a resumed crawl finds their queues.
 //! - **Stalling.** A domain that answered 429 to every request for longer than
 //!   `max_domain_stall` (15 min), and still does, makes the manager report itself
 //!   [stalled](RequestSourceStatus::Stalled) once nothing else can be fetched. The crawler then
@@ -22,6 +22,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -74,7 +75,13 @@ pub struct ThrottlingOptions {
     /// With `domains: All`, how many domains get a queue at most; requests of further domains
     /// are refused.
     pub max_throttled_domains: usize,
-    pub persist_state_key: String,
+    /// Identifies the manager in the aliases of its domain queues and in the default
+    /// `persist_state_key`. Without one, managers are numbered in creation order. Explicit ids
+    /// share one namespace with the numbers, so avoid ids such as `"0"` or `"1"`.
+    pub id: Option<String>,
+    /// Where the discovered domains are saved with `domains: All`
+    /// (`CRAWLEE_THROTTLED_DOMAINS_<id>` by default).
+    pub persist_state_key: Option<String>,
     /// How long a domain may rate-limit every request before the manager reports itself stalled
     /// (`maxDomainStallSecs`). 15 min by default.
     pub max_domain_stall: Duration,
@@ -89,7 +96,8 @@ impl Default for ThrottlingOptions {
             max_delay: Duration::from_secs(60),
             min_crawl_delay: Duration::ZERO,
             max_throttled_domains: 100,
-            persist_state_key: STATE_KEY.to_owned(),
+            id: None,
+            persist_state_key: None,
             max_domain_stall: Duration::from_secs(900),
         }
     }
@@ -148,6 +156,8 @@ pub type InnerFactory = Arc<dyn Fn() -> BoxFuture<'static, StorageResult<Arc<dyn
 /// The state of a [`ThrottlingRequestManager`], shared with its background batches.
 struct Shared {
     options: ThrottlingOptions,
+    id: String,
+    persist_state_key: String,
     services: Services,
     /// The wrapped manager, once opened.
     inner_manager: OnceCell<Arc<dyn RequestManager>>,
@@ -211,8 +221,13 @@ impl ThrottlingRequestManager {
                 state.states.insert(key, DomainState::default());
             }
         }
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = options.id.clone().unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string());
+        let persist_state_key = options.persist_state_key.clone().unwrap_or_else(|| format!("{STATE_KEY}_{id}"));
         ThrottlingRequestManager(Arc::new(Shared {
             options,
+            id,
+            persist_state_key,
             services: services.clone(),
             inner_manager: OnceCell::new(),
             inner_factory: factory,
@@ -221,6 +236,17 @@ impl ThrottlingRequestManager {
             expected_processing_time: Mutex::new(None),
             in_progress_batches: InProgressBatches::default(),
         }))
+    }
+
+    /// The id in the aliases of the domain queues and in the default `persist_state_key`; see
+    /// [`ThrottlingOptions::id`].
+    pub fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    /// The key the discovered domains are saved under.
+    pub fn persist_state_key(&self) -> &str {
+        &self.0.persist_state_key
     }
 
     /// The wrapped manager, `None` until one passed as a factory is opened: reading it never
@@ -266,8 +292,7 @@ impl Shared {
             .get_or_try_init(|| async {
                 let store = if self.throttles_every_domain() {
                     let store = self.services.open_key_value_store(&StorageIdentifier::Default).await?;
-                    let saved: Vec<String> =
-                        store.get_value(&self.options.persist_state_key).await?.unwrap_or_default();
+                    let saved: Vec<String> = store.get_value(&self.persist_state_key).await?.unwrap_or_default();
                     self.state.lock().discovered.extend(saved);
                     Some(store)
                 } else {
@@ -290,7 +315,14 @@ impl Shared {
         if let Some(queue) = self.state.lock().queues.get(domain) {
             return Ok(queue.clone());
         }
-        let alias = format!("throttled-{}", encode_uri_component(domain));
+        // Backends use the alias as a directory name, and an IPv6 literal is full of characters
+        // Windows will not accept. The `-` of the id is escaped, so that the first `-` after it
+        // ends it, and the queues of two managers stay apart.
+        let alias = format!(
+            "throttled-{}-{}",
+            encode_uri_component(&self.id).replace('-', "%2D"),
+            encode_uri_component(domain)
+        );
         let queue = Arc::new(self.services.open_request_queue(&StorageIdentifier::Alias(alias)).await?);
         let expected = *self.expected_processing_time.lock();
         if let Some(duration) = expected {
@@ -320,7 +352,7 @@ impl Shared {
         };
         if newly_discovered && let Some(Some(store)) = self.ready.get() {
             let discovered: Vec<String> = self.state.lock().discovered.iter().cloned().collect();
-            store.set_value(&self.options.persist_state_key, &discovered).await?;
+            store.set_value(&self.persist_state_key, &discovered).await?;
         }
         let queue: Arc<dyn RequestManager> = self.queue_for(&domain).await?;
         Ok(Some(queue))
@@ -799,6 +831,26 @@ mod tests {
         let services = Services::in_memory();
         let inner = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await.unwrap());
         ThrottlingRequestManager::new(options, &services, inner)
+    }
+
+    /// Each manager keeps its domains apart, under its id (#4487 of Crawlee for JS).
+    #[tokio::test]
+    async fn the_id_names_the_saved_domains_and_the_domain_queues() {
+        let services = Services::in_memory();
+        let inner = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await.unwrap());
+        let first = ThrottlingRequestManager::new(ThrottlingOptions::default(), &services, inner.clone());
+        let second = ThrottlingRequestManager::new(ThrottlingOptions::default(), &services, inner.clone());
+        assert_ne!(first.id(), second.id(), "numbered in creation order");
+        assert_eq!(first.persist_state_key(), format!("CRAWLEE_THROTTLED_DOMAINS_{}", first.id()));
+
+        let options = ThrottlingOptions { id: Some("my-crawler".into()), ..Default::default() };
+        let named = ThrottlingRequestManager::new(options, &services, inner);
+        assert_eq!(named.persist_state_key(), "CRAWLEE_THROTTLED_DOMAINS_my-crawler");
+        named.add_requests(vec!["https://a.test/1".into()], false).await.unwrap();
+        // The `-` of the id is escaped, so that the first `-` after it ends it.
+        let alias = StorageIdentifier::Alias("throttled-my%2Dcrawler-a.test".into());
+        assert_eq!(services.open_request_queue(&alias).await.unwrap().total_count().await.unwrap(), 1);
+        assert_eq!(first.total_count().await.unwrap(), 0, "another manager's domain queue is not shared");
     }
 
     #[tokio::test]

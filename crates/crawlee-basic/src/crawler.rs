@@ -148,9 +148,11 @@ pub struct CrawlerOptions {
     /// pool, every attempt gets a session of its own: a new proxy and no cookies of other
     /// requests, as residential proxies, which do not keep their IP for long, are often used.
     pub use_session_pool: bool,
-    /// Identifies the crawler in its persisted state (`CRAWLEE_CRAWLER_STATISTICS_{id}`,
-    /// `CRAWLEE_STATE_{id}`) and in status messages. Defaults to the crawler's instantiation
-    /// index in the process: `"0"` for the first one.
+    /// Identifies the crawler in its persisted state (`CRAWLEE_STATE_{id}`, and the keys of the
+    /// statistics, the session pool and the throttled domains it creates) and in status messages.
+    /// Defaults to the crawler's instantiation index in the process: `"0"` for the first one.
+    /// Without an explicit id, the components the crawler creates number themselves. It may only
+    /// contain the characters `a-zA-Z0-9!-_.'()`, as it is part of key-value store keys.
     pub id: Option<String>,
     /// How often the status message is updated (`statusMessageLoggingInterval`).
     pub status_message_interval: Duration,
@@ -293,6 +295,9 @@ pub enum BuildError {
          `SessionPool::new`."
     )]
     SessionPoolWithProxyConfiguration,
+    /// The id ends up in key-value store keys, so it has to be a valid part of one.
+    #[error("Invalid crawler `id`: {0}")]
+    InvalidId(String),
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -654,6 +659,14 @@ where
         if self.session_pool.is_some() && self.proxies.is_some() {
             return Err(BuildError::SessionPoolWithProxyConfiguration);
         }
+        if let Some(id) = &self.options.id {
+            crawlee_core::storage::key_value_store::validate_key(id).map_err(|err| {
+                BuildError::InvalidId(match err {
+                    crawlee_core::StorageError::InvalidArgument(message) => message,
+                    other => other.to_string(),
+                })
+            })?;
+        }
         if self.concurrency_system.is_none() {
             // Validated here; the system itself is built for every run.
             ConcurrencySystem::new(self.options.concurrency.clone())?;
@@ -664,14 +677,24 @@ where
         let id = self.options.id.clone().unwrap_or_else(|| instance_index.to_string());
 
         let services = self.services.unwrap_or_else(|| Services::global().clone());
+        // What the crawler creates takes its id only when it is explicit: the instantiation index
+        // would collide with the numbers those components give themselves.
         let owns_session_pool = self.session_pool.is_none();
-        let session_pool = self
-            .session_pool
-            .unwrap_or_else(|| Arc::new(SessionPool::new(self.options.session_pool.clone(), self.proxies)));
+        let session_pool = self.session_pool.unwrap_or_else(|| {
+            let options = self.options.session_pool.clone();
+            Arc::new(match &self.options.id {
+                Some(id) => SessionPool::with_id(id.clone(), options, self.proxies),
+                None => SessionPool::new(options, self.proxies),
+            })
+        });
         let owns_statistics = self.statistics.is_none();
         let statistics = self.statistics.unwrap_or_else(|| {
             let message = format!("{} request statistics:", crawler_name::<P::Out>());
-            Arc::new(Statistics::with_id(id.clone()).with_log_message(message))
+            let statistics = match &self.options.id {
+                Some(id) => Statistics::with_id(id.clone()),
+                None => Statistics::new(),
+            };
+            Arc::new(statistics.with_log_message(message))
         });
         let statistics_state = RecoverableState::in_store(
             &services,
@@ -761,7 +784,7 @@ where
                             domains: ThrottledDomains::All,
                             throttle_by: ThrottleBy::RegistrableDomain,
                             min_crawl_delay: delay,
-                            persist_state_key: format!("CRAWLEE_THROTTLED_DOMAINS_{}", inner.id),
+                            id: inner.has_explicit_id.then(|| inner.id.clone()),
                             ..ThrottlingOptions::default()
                         };
                         request_manager =
