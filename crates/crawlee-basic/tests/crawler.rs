@@ -2168,6 +2168,22 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
     assert!(conflict.is_err());
 }
 
+/// A supplied session pool ignores `proxy_configuration`, so the two together fail (#4488 of
+/// Crawlee for JS).
+#[tokio::test]
+async fn a_session_pool_and_a_proxy_configuration_together_fail() {
+    use crawlee_basic::{BuildError, ProxyConfiguration, SessionPool};
+
+    let proxies = ProxyConfiguration::new(["http://localhost:1234"]).unwrap();
+    let built = noop_crawler()
+        .session_pool(Arc::new(SessionPool::new(Default::default(), None)))
+        .proxy_configuration(Arc::new(proxies))
+        .build();
+    let Err(err) = built else { panic!("built") };
+    assert!(matches!(err, BuildError::SessionPoolWithProxyConfiguration));
+    assert!(err.to_string().starts_with("Both `session_pool` and `proxy_configuration` were provided"), "{err}");
+}
+
 #[tokio::test]
 async fn stop_lets_running_requests_finish_and_starts_no_more() {
     let slot: Arc<Mutex<Option<BasicCrawler>>> = Arc::default();

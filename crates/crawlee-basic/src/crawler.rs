@@ -287,6 +287,12 @@ pub enum BuildError {
          replaces. Pass them to the ConcurrencySystem instead."
     )]
     ConcurrencyShortcutsWithSystem,
+    #[error(
+        "Both `session_pool` and `proxy_configuration` were provided to the crawler, but a supplied pool ignores \
+         `proxy_configuration`. Configure proxies on the pool instead, e.g. through the `ProxySource` of \
+         `SessionPool::new`."
+    )]
+    SessionPoolWithProxyConfiguration,
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -483,8 +489,8 @@ where
     }
 
     /// A session pool to take sessions from instead of the crawler's own (`sessionPool`). Its
-    /// sessions keep their proxies: [`proxy_configuration`](Self::proxy_configuration) does not
-    /// apply to it. Unlike the crawler's own, it is not reset when the crawler runs again.
+    /// sessions keep their proxies, so it cannot be combined with
+    /// [`proxy_configuration`](Self::proxy_configuration). Unlike the crawler's own, it is not reset when the crawler runs again.
     pub fn session_pool(mut self, pool: Arc<SessionPool>) -> Self {
         self.session_pool = Some(pool);
         self
@@ -645,6 +651,9 @@ where
         if self.concurrency_system.is_some() && self.concurrency_shortcuts {
             return Err(BuildError::ConcurrencyShortcutsWithSystem);
         }
+        if self.session_pool.is_some() && self.proxies.is_some() {
+            return Err(BuildError::SessionPoolWithProxyConfiguration);
+        }
         if self.concurrency_system.is_none() {
             // Validated here; the system itself is built for every run.
             ConcurrencySystem::new(self.options.concurrency.clone())?;
@@ -655,13 +664,6 @@ where
         let id = self.options.id.clone().unwrap_or_else(|| instance_index.to_string());
 
         let services = self.services.unwrap_or_else(|| Services::global().clone());
-        if self.session_pool.is_some() && self.proxies.is_some() {
-            tracing::warn!(
-                "Both `session_pool` and `proxy_configuration` were provided to the crawler. The \
-                 `proxy_configuration` is ignored - sessions from the supplied pool keep whatever proxy they were \
-                 created with. Configure proxies on the pool instead."
-            );
-        }
         let owns_session_pool = self.session_pool.is_none();
         let session_pool = self
             .session_pool
