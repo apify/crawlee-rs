@@ -141,7 +141,6 @@ fn defaults_are_those_of_crawlee_for_js() {
     let options = HttpCrawlerOptions::default();
     assert_eq!(options.navigation_timeout, Duration::from_secs(30));
     assert!(!options.ignore_tls_errors, "TLS certificates are verified by default");
-    assert_eq!(options.max_body_size, None);
     assert!(!options.retry_on_blocked);
 }
 

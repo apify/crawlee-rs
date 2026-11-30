@@ -113,8 +113,6 @@ pub struct HttpCrawlerOptions {
     /// Ignore TLS certificate errors (default `false`: certificates are verified, as in Crawlee
     /// for JS). A proxy whose `ignore_tls_errors` is set turns verification off for its requests.
     pub ignore_tls_errors: bool,
-    /// Larger bodies fail the request (without retries). No limit by default.
-    pub max_body_size: Option<usize>,
     pub pre_navigation_hooks: Vec<PreNavigationHook>,
     pub post_navigation_hooks: Vec<PostNavigationHook>,
 }
@@ -132,7 +130,6 @@ impl Default for HttpCrawlerOptions {
             suggest_response_encoding: None,
             save_response_cookies: true,
             ignore_tls_errors: false,
-            max_body_size: None,
             pre_navigation_hooks: Vec::new(),
             post_navigation_hooks: Vec::new(),
         }
@@ -382,7 +379,6 @@ struct Response {
     status: StatusCode,
     headers: HeaderMap,
     url: Url,
-    redirects: Vec<Url>,
     content_type: ContentType,
     body: Arc<Body>,
 }
@@ -463,11 +459,6 @@ impl HttpContext {
     #[track_caller]
     pub fn url(&self) -> &Url {
         &self.navigated("url").url
-    }
-
-    #[track_caller]
-    pub fn redirects(&self) -> &[Url] {
-        &self.navigated("redirects").redirects
     }
 
     #[track_caller]
@@ -824,7 +815,6 @@ impl Middleware<BasicContext> for HttpPipeline {
             // A man-in-the-middle proxy can only turn verification off.
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            max_body_size: self.options.max_body_size,
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
         };
 
@@ -867,7 +857,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             ctx.statistics().record_status_code(status);
         }
 
-        let StreamingResponse { status: status_code, headers, url, redirects, body } = response;
+        let StreamingResponse { status: status_code, headers, url, body, .. } = response;
         if self.is_error_status(status) {
             let encoding = self.declared_encoding(&request_url, &content_type)?;
             let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
@@ -887,14 +877,8 @@ impl Middleware<BasicContext> for HttpPipeline {
         });
 
         ctx.request_mut().loaded_url = Some(url.to_string());
-        let response = Response {
-            status: status_code,
-            headers,
-            url,
-            redirects,
-            content_type,
-            body: Arc::new(Body::new(body, encoding)),
-        };
+        let response =
+            Response { status: status_code, headers, url, content_type, body: Arc::new(Body::new(body, encoding)) };
         // `context.body` is a string, which error snapshots save, only for HTML and XML in JS.
         if response.content_type.is_html_or_xml() {
             let body = response.body.clone();

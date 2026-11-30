@@ -71,7 +71,6 @@ impl RobotsTxtFile {
             timeout: Some(FETCH_TIMEOUT),
             ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: session.fingerprint_handle().cloned(),
-            ..SendOptions::default()
         };
         Self::find_with_options(url, client, &options).await
     }
@@ -105,7 +104,7 @@ pub(crate) struct RobotsCache {
     user_agent: String,
     files: Mutex<IndexMap<String, Slot>>,
     /// Where the session of a fetch comes from, and whether it is a pooled one.
-    sessions: Option<(Arc<SessionPool>, bool)>,
+    sessions: Option<Arc<SessionPool>>,
 }
 
 impl RobotsCache {
@@ -113,17 +112,16 @@ impl RobotsCache {
         RobotsCache { user_agent, files: Mutex::new(IndexMap::new()), sessions: None }
     }
 
-    /// Fetches with a session of `pool` (a new detached one without `use_session_pool`).
-    pub(crate) fn with_sessions(mut self, pool: Arc<SessionPool>, use_session_pool: bool) -> Self {
-        self.sessions = Some((pool, use_session_pool));
+    /// Fetches with a session of `pool`.
+    pub(crate) fn with_sessions(mut self, pool: Arc<SessionPool>) -> Self {
+        self.sessions = Some(pool);
         self
     }
 
     async fn find(&self, url: &str, client: &dyn HttpClient) -> Result<RobotsTxt, RobotsTxtError> {
         match &self.sessions {
-            Some((pool, use_session_pool)) => {
-                let session = if *use_session_pool { pool.get_session().await } else { pool.detached_session().await };
-                let session = session.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
+            Some(pool) => {
+                let session = pool.get_session().await.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
                 RobotsTxtFile::find_with_session(url, client, &session).await
             }
             None => RobotsTxtFile::find(url, client, None).await,
@@ -240,18 +238,16 @@ mod tests {
     /// (crawlee#4218).
     #[tokio::test]
     async fn robots_txt_is_fetched_with_a_session() {
-        for use_session_pool in [true, false] {
-            let pool = Arc::new(crate::session::SessionPool::new(Default::default(), Some(Arc::new(Mitm))));
-            let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone(), use_session_pool);
-            let client = Recording::default();
-            assert!(cache.get("https://a.test/page", &client).await.is_some());
-            let sent = client.0.lock();
-            assert_eq!(sent[0].proxy_url.as_ref().unwrap().host_str(), Some("mitm.test"));
-            assert!(sent[0].ignore_tls_errors);
-            assert!(sent[0].fingerprint.is_some());
-            assert!(sent[0].cookie_jar.is_some());
-            assert_eq!(sent[0].timeout, Some(FETCH_TIMEOUT));
-            assert_eq!(pool.usable_count(), usize::from(use_session_pool), "a pooled session, or a detached one");
-        }
+        let pool = Arc::new(crate::session::SessionPool::new(Default::default(), Some(Arc::new(Mitm))));
+        let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone());
+        let client = Recording::default();
+        assert!(cache.get("https://a.test/page", &client).await.is_some());
+        let sent = client.0.lock();
+        assert_eq!(sent[0].proxy_url.as_ref().unwrap().host_str(), Some("mitm.test"));
+        assert!(sent[0].ignore_tls_errors);
+        assert!(sent[0].fingerprint.is_some());
+        assert!(sent[0].cookie_jar.is_some());
+        assert_eq!(sent[0].timeout, Some(FETCH_TIMEOUT));
+        assert_eq!(pool.usable_count(), 1, "a pooled session");
     }
 }

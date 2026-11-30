@@ -497,7 +497,6 @@ async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strateg
         .unwrap();
     let stats = crawler.run([request]).await.unwrap();
 
-    assert_eq!(stats.requests_skipped, 0);
     assert_eq!(stats.requests_failed, 1);
     assert_eq!(hits.get("/captcha"), 2, "retried once");
 }
@@ -526,7 +525,7 @@ async fn redirect_outside_the_enqueue_strategy_is_skipped() {
     let stats = crawler.run([request]).await.unwrap();
 
     assert_eq!(handled.load(Ordering::SeqCst), 0);
-    assert_eq!(stats.requests_skipped, 1);
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (0, 0), "skipped");
     assert_eq!(hits.get("/page/elsewhere"), 1, "the redirect itself was followed");
 }
 

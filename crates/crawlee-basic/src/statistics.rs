@@ -43,7 +43,6 @@ pub struct Statistics {
     succeeded: AtomicU64,
     failed: AtomicU64,
     retries: AtomicU64,
-    skipped: AtomicU64,
     succeeded_millis: AtomicU64,
     failed_millis: AtomicU64,
     min_millis: AtomicU64,
@@ -271,7 +270,6 @@ impl Statistics {
             succeeded: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             retries: AtomicU64::new(0),
-            skipped: AtomicU64::new(0),
             succeeded_millis: AtomicU64::new(0),
             failed_millis: AtomicU64::new(0),
             min_millis: AtomicU64::new(u64::MAX),
@@ -441,10 +439,6 @@ impl Statistics {
         self.record_retries(retry_count);
     }
 
-    pub fn record_skipped(&self) {
-        self.skipped.fetch_add(1, Ordering::Relaxed);
-    }
-
     /// Records the error of an attempt that will be retried. `requests_retries` counts finished
     /// requests that needed retries instead (see [`record_success`](Self::record_success)).
     /// Counts the error of a request about to be retried. Returns whether it is the first one of
@@ -545,7 +539,6 @@ impl Statistics {
         FinalStatistics {
             requests_succeeded: succeeded,
             requests_failed: failed,
-            requests_skipped: self.skipped.load(Ordering::Relaxed),
             requests_total: succeeded + failed,
             requests_retries: self.retries.load(Ordering::Relaxed),
             request_avg_succeeded_duration_millis: avg(&self.succeeded_millis, succeeded),
@@ -684,7 +677,6 @@ impl PersistedState for Statistics {
             &self.succeeded,
             &self.failed,
             &self.retries,
-            &self.skipped,
             &self.succeeded_millis,
             &self.failed_millis,
             &self.max_millis,
@@ -707,7 +699,6 @@ impl PersistedState for Statistics {
 pub struct FinalStatistics {
     pub requests_succeeded: u64,
     pub requests_failed: u64,
-    pub requests_skipped: u64,
     pub requests_total: u64,
     pub requests_retries: u64,
     pub request_avg_succeeded_duration_millis: u64,

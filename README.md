@@ -77,7 +77,7 @@ duplicates). Concurrency is pinned (min = max) in both, and storage is in memory
 | `crawlee-utils` | Part of `@crawlee/utils`, `@apify/utilities` | `normalize_url`, enqueue strategies, public-suffix domains, glob/regex URL filters, streaming link extraction (`lol_html`), HTML attribute entity decoding, charset prescan, robots.txt and sitemap parsing, `Retry-After`, emails, phone numbers and social profiles in text (`social`) |
 | `crawlee-core` | `@crawlee/core`, `@crawlee/types`, `@crawlee/fs-storage` | `Request` (with the JS wire format), `Dataset`, `KeyValueStore`, `RequestQueue`, `RequestList`, the 4-trait `StorageBackend` contract, the file-system and in-memory backends, request-scoped `StorageTransaction`, `Configuration` (`CRAWLEE_*` variables, `crawlee.json`), `RequestLoader` / `RequestManagerTandem`, `EventManager`, `RecoverableState`, system info (cgroup-aware), `Services` |
 | `crawlee-http-client` | `@crawlee/http-client` | The `HttpClient` / `Transport` traits, the shared redirect and cookie logic, a reqwest transport |
-| `crawlee-basic` | `@crawlee/basic` | `BasicCrawler`: task loop, retries and error classification, sessions and proxies, router, statistics, `enqueue_urls` filtering, the typed context pipeline, autoscaling (`ConcurrencySystem`, `SystemStatus`, load signals), robots.txt, `Sitemap` / `SitemapRequestLoader`, `ThrottlingRequestManager` |
+| `crawlee-basic` | `@crawlee/basic` | `BasicCrawler`: task loop, retries and error classification, sessions and proxies, router, statistics, `add_requests` filtering, the typed context pipeline, autoscaling (`ConcurrencySystem`, `SystemStatus`, load signals), robots.txt, `Sitemap` / `SitemapRequestLoader`, `ThrottlingRequestManager` |
 | `crawlee-http` | `@crawlee/http`, `@crawlee/cheerio` | `HttpCrawler` (typed JSON via serde), `HtmlCrawler` (lazy DOM, streaming `enqueue_links`), `FileDownload` (the response body streamed to the handler), `DomCrawler` (a DOM parser of your own), body decoding, `html_to_text`, `parse_open_graph`, `extract_microdata` and `parse_handles_from_html` (`extract`) |
 | `crawlee-impit` ([integrations/](integrations/crawlee-impit)) | `@crawlee/impit-client` | A transport with browser TLS and HTTP/2 fingerprints. It is kept outside the workspace because impit needs patched dependencies; see its [README](integrations/crawlee-impit/README.md) |
 
@@ -247,7 +247,7 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
     for JS: 40 % of 5 s). On the Apify platform, a run near its best throughput uses its whole
     CPU share most of the time, which the platform flags. See
     [conformance/allowed-differences.md](conformance/allowed-differences.md).
-  - `fixed_concurrency(n)` pins it, and `max_requests_per_minute` caps the rate.
+  - `min_concurrency` and `max_concurrency` bound it, and `max_requests_per_minute` caps the rate.
   - Custom load signals can be added. Not in Crawlee for JS: a signal whose `gates_task_start()`
     returns `false` only steers scaling and never holds back a request start.
     `ConcurrencySystem::historical_status()` shows the load that scaling is based on.

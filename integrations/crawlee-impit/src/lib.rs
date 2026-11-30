@@ -169,10 +169,6 @@ impl ClientCache {
         }
     }
 
-    fn retain(&mut self, keep: impl Fn(&ClientKey) -> bool) {
-        self.clients.retain(|key, _| keep(key));
-    }
-
     #[cfg(test)]
     fn proxies(&self) -> Vec<Option<String>> {
         self.clients.keys().map(|(proxy, _, _)| proxy.clone()).collect()
@@ -210,8 +206,7 @@ impl VersionsByFingerprint {
 /// A [`Transport`] backed by impit (`ImpitHttpClient`).
 ///
 /// Clients are kept for the 10 most recently used combinations of proxy, TLS verification and
-/// browser (see [`with_max_cached_clients`](Self::with_max_cached_clients)), so connections are
-/// reused.
+/// browser, as in Crawlee for JS, so connections are reused.
 pub struct ImpitTransport {
     browser: Option<Browser>,
     cache_clients: bool,
@@ -264,15 +259,6 @@ impl ImpitTransport {
              crawlers can lead to incompatible session setups."
         );
         ImpitTransport { browser: Some(browser), ..Self::new() }
-    }
-
-    /// How many clients to keep: 10 by default, as in Crawlee for JS. A crawler that gives each
-    /// attempt a proxy session of its own needs about as many as it runs requests at once, or the
-    /// requests of an attempt open new connections when its client was evicted in between.
-    /// [`release_proxy`](Transport::release_proxy) still drops the clients of finished attempts.
-    pub fn with_max_cached_clients(self, max: usize) -> Self {
-        self.clients.lock().capacity = max.max(1);
-        self
     }
 
     /// Whether to keep clients between requests (default `true`). A new client per request cannot
@@ -414,16 +400,8 @@ impl BodyStream for ImpitResponseBody {
 
 #[async_trait]
 impl Transport for ImpitTransport {
-    /// Drops the clients of a proxy nothing will use again.
-    fn release_proxy(&self, proxy_url: &url::Url) {
-        let proxy_url = proxy_url.as_str();
-        self.clients.lock().retain(|(proxy, _, _)| proxy.as_deref() != Some(proxy_url));
-    }
-
     async fn fetch(&self, request: HttpRequest, options: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
-        let mut response = self.fetch_streaming(request, options).await?;
-        response.body.set_max_size(options.max_body_size);
-        response.into_response().await
+        self.fetch_streaming(request, options).await?.into_response().await
     }
 
     async fn fetch_streaming(
@@ -539,21 +517,5 @@ mod tests {
         let a = uncached.client(&proxy(0)).unwrap();
         assert!(!Arc::ptr_eq(&a, &uncached.client(&proxy(0)).unwrap()));
         assert!(uncached.clients.lock().proxies().is_empty());
-    }
-
-    /// A crawler with a proxy session per attempt and high concurrency keeps more clients, so that
-    /// the requests of an attempt reuse their connection.
-    #[test]
-    fn the_cache_can_keep_more_clients() {
-        let transport = ImpitTransport::new().with_max_cached_clients(50);
-        let first = transport.client(&proxy(0)).unwrap();
-        for n in 1..50 {
-            transport.client(&proxy(n)).unwrap();
-        }
-        assert!(Arc::ptr_eq(&first, &transport.client(&proxy(0)).unwrap()));
-        transport.client(&proxy(50)).unwrap();
-        let keys = transport.clients.lock().proxies();
-        assert_eq!(keys.len(), 50);
-        assert!(!keys.contains(&Some("http://p1.example:8000/".to_owned())), "the least recently used is gone");
     }
 }

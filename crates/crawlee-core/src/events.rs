@@ -36,8 +36,6 @@ pub enum EventKind {
     Aborting,
     Exit,
     StatusMessage,
-    /// Every [`Event::Custom`], whatever its name.
-    Custom,
 }
 
 /// Log level of a [`StatusMessage`].
@@ -95,12 +93,6 @@ pub enum Event {
     /// The process is about to exit, as described by the options.
     Exit(ExitOptions),
     StatusMessage(StatusMessage),
-    /// An event crawlee-rs does not model, such as one of the platform events an Apify SDK
-    /// relays. Listeners of [`EventKind::Custom`] get all of them and match on `name`.
-    Custom {
-        name: String,
-        data: serde_json::Value,
-    },
 }
 
 impl Event {
@@ -112,7 +104,6 @@ impl Event {
             Event::Aborting => EventKind::Aborting,
             Event::Exit(_) => EventKind::Exit,
             Event::StatusMessage(_) => EventKind::StatusMessage,
-            Event::Custom { .. } => EventKind::Custom,
         }
     }
 }
@@ -432,14 +423,6 @@ mod tests {
             counter.fetch_add(1, Ordering::SeqCst);
             async {}
         });
-        let custom = Arc::new(parking_lot::Mutex::new(Vec::new()));
-        let log = custom.clone();
-        events.on(EventKind::Custom, move |event| {
-            if let Event::Custom { name, .. } = event {
-                log.lock().push(name);
-            }
-            async {}
-        });
 
         events.init().await;
         tokio::time::sleep(Duration::from_secs(15)).await;
@@ -448,9 +431,6 @@ mod tests {
         tokio::time::sleep(Duration::from_secs(30)).await;
         assert_eq!(persisted.load(Ordering::SeqCst), 2);
 
-        events.emit(Event::Custom { name: "cpuInfo".into(), data: serde_json::json!({ "isCpuOverloaded": false }) });
-        events.wait_for_all_listeners_to_complete().await;
-        assert_eq!(*custom.lock(), ["cpuInfo"]);
         events.close().await;
         assert_eq!(persisted.load(Ordering::SeqCst), 3, "close() still saves once more");
     }

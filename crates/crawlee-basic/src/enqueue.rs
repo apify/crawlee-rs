@@ -621,6 +621,9 @@ impl BasicContext {
     /// Adds the links found on a page, as `enqueueLinks` does: like
     /// [`add_requests_with_options`](Self::add_requests_with_options), filtered by the strategy
     /// against the base URL (by default the request's, see [`resolve_base_url_for_filtering`]).
+    /// The `enqueue_links` of the crawlers that parse pages is built on it; a handler adds URLs
+    /// with `add_requests_with_options`, as JS's `addRequests(urls, options)`.
+    #[doc(hidden)]
     pub async fn enqueue_urls<I>(
         &self,
         urls: I,

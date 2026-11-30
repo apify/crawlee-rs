@@ -97,21 +97,6 @@ async fn capture_error_snapshot(
     }
 }
 
-/// Releases the session-specific proxy of a session nothing will use again, once the attempt
-/// (with its error handlers) is over, however it ends.
-struct ReleaseProxy {
-    client: Arc<dyn HttpClient>,
-    session: Arc<Session>,
-}
-
-impl Drop for ReleaseProxy {
-    fn drop(&mut self) {
-        if let Some(proxy) = self.session.proxy_info().filter(|proxy| proxy.session_specific) {
-            self.client.release_proxy(&proxy.url);
-        }
-    }
-}
-
 /// How long a migration or abort waits for running requests (`SAFE_MIGRATION_WAIT_MILLIS`).
 const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
 const CRAWLEE_STATE_KEY: &str = "CRAWLEE_STATE";
@@ -141,13 +126,7 @@ pub struct CrawlerOptions {
     pub max_crawl_depth: Option<u32>,
     /// Timeout of the request handler alone (`requestHandlerTimeoutSecs`).
     pub request_handler_timeout: Duration,
-    /// Timeout of `send_request` calls made from handlers.
-    pub send_request_timeout: Duration,
     pub session_pool: SessionPoolOptions,
-    /// Keep sessions and reuse them across requests (`useSessionPool`, default `true`). Without a
-    /// pool, every attempt gets a session of its own: a new proxy and no cookies of other
-    /// requests, as residential proxies, which do not keep their IP for long, are often used.
-    pub use_session_pool: bool,
     /// Identifies the crawler in its persisted state (`CRAWLEE_CRAWLER_STATISTICS_{id}`,
     /// `CRAWLEE_STATE_{id}`) and in status messages. Defaults to the crawler's instantiation
     /// index in the process: `"0"` for the first one.
@@ -218,9 +197,7 @@ impl Default for CrawlerOptions {
             max_requests_per_crawl: None,
             max_crawl_depth: None,
             request_handler_timeout: Duration::from_secs(60),
-            send_request_timeout: Duration::from_secs(30),
             session_pool: SessionPoolOptions::default(),
-            use_session_pool: true,
             id: None,
             status_message_interval: Duration::from_secs(10),
             respect_robots_txt: None,
@@ -525,14 +502,6 @@ where
         self
     }
 
-    /// A fixed concurrency: `min_concurrency = max_concurrency = concurrency`.
-    pub fn fixed_concurrency(mut self, concurrency: usize) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.min_concurrency = concurrency;
-        self.options.concurrency.max_concurrency = concurrency;
-        self
-    }
-
     /// Starts at most this many requests per minute (`maxRequestsPerMinute`).
     pub fn max_requests_per_minute(mut self, max: u64) -> Self {
         self.concurrency_shortcuts = true;
@@ -593,12 +562,6 @@ where
 
     pub fn session_pool_options(mut self, options: SessionPoolOptions) -> Self {
         self.options.session_pool = options;
-        self
-    }
-
-    /// See [`CrawlerOptions::use_session_pool`].
-    pub fn use_session_pool(mut self, use_session_pool: bool) -> Self {
-        self.options.use_session_pool = use_session_pool;
         self
     }
 
@@ -791,7 +754,6 @@ where
                     on_skipped_request: inner.on_skipped_request.clone(),
                     user_data_validator: inner.handler.user_data_validator(),
                     transactional_storage: inner.options.transactional_storage,
-                    send_request_timeout: inner.options.send_request_timeout,
                     requests_added: Notify::new(),
                     state_key: if inner.has_explicit_id {
                         format!("{CRAWLEE_STATE_KEY}_{}", inner.id)
@@ -802,10 +764,11 @@ where
                     resumed: Notify::new(),
                     in_flight: AtomicUsize::new(0),
                     drained: Notify::new(),
-                    robots: inner.options.respect_robots_txt.clone().map(|user_agent| {
-                        RobotsCache::new(user_agent)
-                            .with_sessions(inner.session_pool.clone(), inner.options.use_session_pool)
-                    }),
+                    robots: inner
+                        .options
+                        .respect_robots_txt
+                        .clone()
+                        .map(|user_agent| RobotsCache::new(user_agent).with_sessions(inner.session_pool.clone())),
                     warned: Default::default(),
                 }))
             })
@@ -1079,8 +1042,7 @@ where
 
     /// Writes the default dataset to a file, like `crawler.exportData()` in Crawlee for JS, in
     /// the format of the extension (any case): a JSON array (indented by 4 spaces, as JS writes
-    /// it) for `.json`, CSV for `.csv`, and one object per line for `.jsonl`. Returns the number
-    /// of items.
+    /// it) for `.json` and CSV for `.csv`. Returns the number of items.
     pub async fn export_data(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<usize> {
         self.export_data_with_options(path, DatasetExportOptions::default()).await
     }
@@ -1094,11 +1056,8 @@ where
     ) -> anyhow::Result<usize> {
         let path = path.as_ref();
         let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        if !matches!(extension.as_deref(), Some("json" | "csv" | "jsonl")) {
-            anyhow::bail!(
-                "Failed to infer format from the path: '{}'. Supported formats: json, csv, jsonl",
-                path.display()
-            );
+        if !matches!(extension.as_deref(), Some("json" | "csv")) {
+            anyhow::bail!("Failed to infer format from the path: '{}'. Supported formats: json, csv", path.display());
         }
         let items: Vec<serde_json::Value> = self.dataset().await?.export(&options).await?;
 
@@ -1111,15 +1070,7 @@ where
                 out.push(b'\n');
                 String::from_utf8(out)?
             }
-            Some("csv") => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
-            _ => {
-                let mut text = String::new();
-                for item in &items {
-                    text.push_str(&serde_json::to_string(item)?);
-                    text.push('\n');
-                }
-                text
-            }
+            _ => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
         };
 
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -1220,9 +1171,7 @@ where
             }
             // Loads the state of a previous run, if the crawl is resuming.
             inner.statistics_state.initialize().await?;
-            if inner.options.use_session_pool {
-                inner.session_pool_state.initialize().await?;
-            }
+            inner.session_pool_state.initialize().await?;
             let added = self.add_requests_with_options(requests, options).await?;
             if let Some(rest) = added.wait_for_all_requests_to_be_added {
                 // The requests of a failed batch, and of the batches after it, are not crawled:
@@ -1321,11 +1270,7 @@ where
         // `PersistState` (such as `use_state`), all at once; JS saves them one after the other.
         // Polled in order (`biased`): each teardown stops listening before its first `await`, so
         // `PersistState`, emitted last, does not save the statistics or the sessions a second time.
-        let sessions = async {
-            if inner.options.use_session_pool {
-                inner.session_pool_state.teardown().await;
-            }
-        };
+        let sessions = inner.session_pool_state.teardown();
         let others = async {
             if owns_event_manager {
                 events.close().await;
@@ -1606,9 +1551,6 @@ where
     /// A pinned session the pool does not have (or that is no longer usable) is an error, and so
     /// is a session that could not be created.
     async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<Session>> {
-        if !self.inner.options.use_session_pool {
-            return self.inner.session_pool.detached_session().await;
-        }
         match request.session_id() {
             Some(id) => Ok(self
                 .inner
@@ -1650,9 +1592,6 @@ where
             Ok(session) => session,
             Err(err) => return self.handle_request_failure(&shared, None, request, err, started).await,
         };
-        // Without a session pool, nothing uses the session's proxy after this attempt.
-        let _release_proxy = (!self.inner.options.use_session_pool)
-            .then(|| ReleaseProxy { client: shared.http_client.clone(), session: session.clone() });
         let scope = RequestScope::new(shared.clone(), Some(session.clone()));
         scope.transaction.set_commit_timeout(internal_timeout);
         // Fallback in case the handler leaks its context into a task that outlives it.
@@ -1838,10 +1777,7 @@ where
         )
         .await;
         match marked {
-            Ok(()) => {
-                shared.statistics.record_skipped();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(err) => Err(Box::new((request, err))),
         }
     }

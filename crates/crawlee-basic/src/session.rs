@@ -544,12 +544,6 @@ impl SessionPool {
         Ok(Arc::new(session))
     }
 
-    /// A new session, with a new proxy, that the pool does not keep: for crawlers without a
-    /// session pool.
-    pub async fn detached_session(&self) -> anyhow::Result<Arc<Session>> {
-        self.create_session().await
-    }
-
     fn has_space_for_session(&self, state: &PoolState) -> bool {
         state.sessions.len() < self.options.max_pool_size.max(1)
     }
@@ -827,7 +821,6 @@ mod tests {
         };
         let pool = SessionPool::with_id("p", options, None);
         assert_eq!(pool.get_session().await.unwrap_err().to_string(), "cannot log in");
-        assert!(pool.detached_session().await.is_err());
     }
 
     #[tokio::test]
