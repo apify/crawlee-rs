@@ -614,13 +614,18 @@ impl RequestQueueBackend for MemoryRequestQueue {
         if let Some(order_no) = previous_order_no {
             state.pending.remove(&order_no);
         }
-        state.in_progress.remove(&id);
+        let was_in_progress = state.in_progress.remove(&id);
         if !was_already_handled {
             state.handled_count += 1;
         }
         state.requests.insert(id.clone(), StoredRequest { order_no: None, request: updated });
         state.timestamps.touch(true);
 
+        // Marking a request that is not in progress is still applied, so that it cannot be handed
+        // out again; the result follows the contract.
+        if !was_in_progress && !was_already_handled {
+            return Ok(None);
+        }
         Ok(Some(QueueOperationInfo { request_id: id, was_already_present: true, was_already_handled }))
     }
 
@@ -635,10 +640,15 @@ impl RequestQueueBackend for MemoryRequestQueue {
         let order_no = next_order_no(forefront);
         state.pending.remove(&previous_order_no);
         state.pending.insert(order_no, id.clone());
-        state.in_progress.remove(&id);
+        let was_in_progress = state.in_progress.remove(&id);
         state.requests.insert(id.clone(), StoredRequest { order_no: Some(order_no), request: updated });
         state.timestamps.touch(true);
 
+        // Applied (a `forefront` reorder too) although the request was not in progress; the result
+        // follows the contract.
+        if !was_in_progress {
+            return Ok(None);
+        }
         Ok(Some(QueueOperationInfo { request_id: id, was_already_present: true, was_already_handled: false }))
     }
 
@@ -733,6 +743,38 @@ mod tests {
 
         let again = queue.add_batch_of_requests(vec![Request::new("https://a.dev/x")], false).await.unwrap();
         assert!(again.processed_requests[0].was_already_handled);
+    }
+
+    /// The operation is applied, so a released request is not handed out again, but the result
+    /// follows the contract (#4470 of Crawlee for JS).
+    #[tokio::test]
+    async fn marking_a_request_that_is_not_in_progress_applies_but_returns_none() {
+        let queue = queue().await;
+        queue.add_batch_of_requests(vec![Request::new("https://a.dev/1")], false).await.unwrap();
+        let pending = queue.get_request("https://a.dev/1").await.unwrap().unwrap();
+
+        assert!(queue.mark_request_as_handled(&pending).await.unwrap().is_none());
+        let metadata = queue.get_metadata().await.unwrap();
+        assert_eq!((metadata.handled_request_count, metadata.pending_request_count), (1, 0));
+        assert!(queue.is_finished().await.unwrap());
+
+        // An already handled request is the documented exception: it is reported.
+        let info = queue.mark_request_as_handled(&pending).await.unwrap().unwrap();
+        assert!(info.was_already_handled);
+    }
+
+    #[tokio::test]
+    async fn reclaiming_a_request_that_is_not_in_progress_applies_but_returns_none() {
+        let queue = queue().await;
+        queue
+            .add_batch_of_requests(vec![Request::new("https://a.dev/1"), Request::new("https://a.dev/2")], false)
+            .await
+            .unwrap();
+        let second = queue.get_request("https://a.dev/2").await.unwrap().unwrap();
+
+        assert!(queue.reclaim_request(&second, true).await.unwrap().is_none());
+        // The forefront reorder was applied although the request was never fetched.
+        assert_eq!(queue.fetch_next_request().await.unwrap().unwrap().url, "https://a.dev/2");
     }
 
     #[tokio::test]

@@ -109,6 +109,38 @@ async fn request_queue_survives_a_restart() {
     assert!(second["handledAt"].is_string());
 }
 
+/// A request the queue hands out but that cannot be read is marked as handled, with the error,
+/// instead of staying in progress for good (#4305 of Crawlee for JS).
+#[tokio::test]
+async fn a_request_that_cannot_be_read_is_marked_as_handled() {
+    let dir = tempfile::tempdir().unwrap();
+    let queue_dir = dir.path().join("request_queues/default");
+    {
+        let backend = FileSystemStorageBackend::new(dir.path());
+        let queue = RequestQueue::open(&backend, &StorageIdentifier::Default).await.unwrap();
+        queue.add_requests(vec!["https://a.test/a".into()], false).await.unwrap();
+        backend.teardown().await.unwrap();
+    }
+    let request_file = std::fs::read_dir(&queue_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| !path.ends_with("__metadata__.json"))
+        .unwrap();
+    let mut stored = read_json(&request_file);
+    stored["payload"] = json!(42);
+    std::fs::write(&request_file, serde_json::to_string(&stored).unwrap()).unwrap();
+
+    let backend = FileSystemStorageBackend::new(dir.path());
+    let queue = RequestQueue::open(&backend, &StorageIdentifier::Default).await.unwrap();
+    assert!(queue.fetch_next_request().await.unwrap().is_none());
+    assert!(queue.is_finished().await.unwrap());
+    backend.teardown().await.unwrap();
+
+    let stored = read_json(&request_file);
+    assert_eq!(stored["errorMessages"].as_array().map(Vec::len), Some(1), "{stored}");
+    assert!(stored["handledAt"].is_string());
+}
+
 #[tokio::test]
 async fn purge_empties_run_scoped_storages_only() {
     let dir = tempfile::tempdir().unwrap();

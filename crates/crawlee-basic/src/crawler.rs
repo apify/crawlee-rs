@@ -148,9 +148,11 @@ pub struct CrawlerOptions {
     /// pool, every attempt gets a session of its own: a new proxy and no cookies of other
     /// requests, as residential proxies, which do not keep their IP for long, are often used.
     pub use_session_pool: bool,
-    /// Identifies the crawler in its persisted state (`CRAWLEE_CRAWLER_STATISTICS_{id}`,
-    /// `CRAWLEE_STATE_{id}`) and in status messages. Defaults to the crawler's instantiation
-    /// index in the process: `"0"` for the first one.
+    /// Identifies the crawler in its persisted state (`CRAWLEE_STATE_{id}`, and the keys of the
+    /// statistics, the session pool and the throttled domains it creates) and in status messages.
+    /// Defaults to the crawler's instantiation index in the process: `"0"` for the first one.
+    /// Without an explicit id, the components the crawler creates number themselves. It may only
+    /// contain the characters `a-zA-Z0-9!-_.'()`, as it is part of key-value store keys.
     pub id: Option<String>,
     /// How often the status message is updated (`statusMessageLoggingInterval`).
     pub status_message_interval: Duration,
@@ -287,6 +289,15 @@ pub enum BuildError {
          replaces. Pass them to the ConcurrencySystem instead."
     )]
     ConcurrencyShortcutsWithSystem,
+    #[error(
+        "Both `session_pool` and `proxy_configuration` were provided to the crawler, but a supplied pool ignores \
+         `proxy_configuration`. Configure proxies on the pool instead, e.g. through the `ProxySource` of \
+         `SessionPool::new`."
+    )]
+    SessionPoolWithProxyConfiguration,
+    /// The id ends up in key-value store keys, so it has to be a valid part of one.
+    #[error("Invalid crawler `id`: {0}")]
+    InvalidId(String),
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -483,8 +494,8 @@ where
     }
 
     /// A session pool to take sessions from instead of the crawler's own (`sessionPool`). Its
-    /// sessions keep their proxies: [`proxy_configuration`](Self::proxy_configuration) does not
-    /// apply to it. Unlike the crawler's own, it is not reset when the crawler runs again.
+    /// sessions keep their proxies, so it cannot be combined with
+    /// [`proxy_configuration`](Self::proxy_configuration). Unlike the crawler's own, it is not reset when the crawler runs again.
     pub fn session_pool(mut self, pool: Arc<SessionPool>) -> Self {
         self.session_pool = Some(pool);
         self
@@ -645,6 +656,17 @@ where
         if self.concurrency_system.is_some() && self.concurrency_shortcuts {
             return Err(BuildError::ConcurrencyShortcutsWithSystem);
         }
+        if self.session_pool.is_some() && self.proxies.is_some() {
+            return Err(BuildError::SessionPoolWithProxyConfiguration);
+        }
+        if let Some(id) = &self.options.id {
+            crawlee_core::storage::key_value_store::validate_key(id).map_err(|err| {
+                BuildError::InvalidId(match err {
+                    crawlee_core::StorageError::InvalidArgument(message) => message,
+                    other => other.to_string(),
+                })
+            })?;
+        }
         if self.concurrency_system.is_none() {
             // Validated here; the system itself is built for every run.
             ConcurrencySystem::new(self.options.concurrency.clone())?;
@@ -655,21 +677,24 @@ where
         let id = self.options.id.clone().unwrap_or_else(|| instance_index.to_string());
 
         let services = self.services.unwrap_or_else(|| Services::global().clone());
-        if self.session_pool.is_some() && self.proxies.is_some() {
-            tracing::warn!(
-                "Both `session_pool` and `proxy_configuration` were provided to the crawler. The \
-                 `proxy_configuration` is ignored - sessions from the supplied pool keep whatever proxy they were \
-                 created with. Configure proxies on the pool instead."
-            );
-        }
+        // What the crawler creates takes its id only when it is explicit: the instantiation index
+        // would collide with the numbers those components give themselves.
         let owns_session_pool = self.session_pool.is_none();
-        let session_pool = self
-            .session_pool
-            .unwrap_or_else(|| Arc::new(SessionPool::new(self.options.session_pool.clone(), self.proxies)));
+        let session_pool = self.session_pool.unwrap_or_else(|| {
+            let options = self.options.session_pool.clone();
+            Arc::new(match &self.options.id {
+                Some(id) => SessionPool::with_id(id.clone(), options, self.proxies),
+                None => SessionPool::new(options, self.proxies),
+            })
+        });
         let owns_statistics = self.statistics.is_none();
         let statistics = self.statistics.unwrap_or_else(|| {
             let message = format!("{} request statistics:", crawler_name::<P::Out>());
-            Arc::new(Statistics::with_id(id.clone()).with_log_message(message))
+            let statistics = match &self.options.id {
+                Some(id) => Statistics::with_id(id.clone()),
+                None => Statistics::new(),
+            };
+            Arc::new(statistics.with_log_message(message))
         });
         let statistics_state = RecoverableState::in_store(
             &services,
@@ -759,7 +784,7 @@ where
                             domains: ThrottledDomains::All,
                             throttle_by: ThrottleBy::RegistrableDomain,
                             min_crawl_delay: delay,
-                            persist_state_key: format!("CRAWLEE_THROTTLED_DOMAINS_{}", inner.id),
+                            id: inner.has_explicit_id.then(|| inner.id.clone()),
                             ..ThrottlingOptions::default()
                         };
                         request_manager =
@@ -1199,8 +1224,9 @@ where
         let _live = LiveRun(&inner.run);
         let concurrency = run.concurrency.clone();
         let owns_concurrency = inner.injected_concurrency.is_none();
+        // The event manager outlives the run: it starts with its first listener, and the run
+        // ends with a `PersistState` of its own rather than by closing it.
         let events = &inner.services.events;
-        let owns_event_manager = !events.is_initialized();
 
         let started = async {
             if inner.has_finished_before.load(Ordering::Acquire) {
@@ -1215,9 +1241,6 @@ where
                 }
             }
             let shared = self.shared().await?.clone();
-            if owns_event_manager {
-                events.init().await;
-            }
             // Loads the state of a previous run, if the crawl is resuming.
             inner.statistics_state.initialize().await?;
             if inner.options.use_session_pool {
@@ -1257,9 +1280,6 @@ where
                 // Cleaned up, so that a failed start does not leave anything running.
                 if owns_concurrency {
                     concurrency.stop();
-                }
-                if owns_event_manager && events.is_initialized() {
-                    events.close().await;
                 }
                 return Err(err);
             }
@@ -1327,12 +1347,8 @@ where
             }
         };
         let others = async {
-            if owns_event_manager {
-                events.close().await;
-            } else {
-                events.emit(Event::PersistState { is_migrating: false });
-                events.wait_for_all_listeners_to_complete().await;
-            }
+            events.emit(Event::PersistState { is_migrating: false });
+            events.wait_for_all_listeners_to_complete().await;
         };
         tokio::join!(biased; inner.statistics_state.teardown(), sessions, others);
 
@@ -1554,12 +1570,11 @@ where
     async fn run_task(&self, shared: Arc<CrawlerShared>) -> anyhow::Result<()> {
         let internal_timeout = self.internal_timeout();
         let manager = shared.request_manager.clone();
-        let fetched = timeout_and_retry(
-            internal_timeout,
-            &format!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            || async { Ok(manager.fetch_next_request().await?) },
-        )
-        .await?;
+        // Not retried: a failed fetch may already have claimed a request, which a retry would
+        // leave in progress for good.
+        let fetched = tokio::time::timeout(internal_timeout, manager.fetch_next_request()).await.map_err(|_| {
+            anyhow::anyhow!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64())
+        })??;
         let Some(mut request) = fetched else { return Ok(()) };
         // An old one must not be carried over to a retry.
         request.loaded_url = None;

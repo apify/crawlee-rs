@@ -682,6 +682,30 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
     assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));
 }
 
+/// `follow_redirect(false)` gets the redirect response back (#4469 of Crawlee for JS).
+#[tokio::test]
+async fn follow_redirect_sets_the_redirect_mode() {
+    use crawlee_basic::SendRequestOptions;
+    use crawlee_http_client::RedirectMode;
+
+    let client = Arc::new(SendRecorder::default());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .http_client(client.clone())
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.send_request_with(SendRequestOptions::new()).await?;
+            ctx.send_request_with(SendRequestOptions::new().follow_redirect(true)).await?;
+            ctx.send_request_with(SendRequestOptions::new().follow_redirect(false)).await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+
+    let modes: Vec<RedirectMode> = client.0.lock().iter().map(|(_, options)| options.redirect).collect();
+    assert_eq!(modes, [RedirectMode::Follow, RedirectMode::Follow, RedirectMode::Manual]);
+}
+
 #[tokio::test]
 async fn typed_routes_check_user_data_when_requests_are_added() {
     #[derive(serde::Deserialize)]
@@ -2144,6 +2168,22 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
     assert!(conflict.is_err());
 }
 
+/// A supplied session pool ignores `proxy_configuration`, so the two together fail (#4488 of
+/// Crawlee for JS).
+#[tokio::test]
+async fn a_session_pool_and_a_proxy_configuration_together_fail() {
+    use crawlee_basic::{BuildError, ProxyConfiguration, SessionPool};
+
+    let proxies = ProxyConfiguration::new(["http://localhost:1234"]).unwrap();
+    let built = noop_crawler()
+        .session_pool(Arc::new(SessionPool::new(Default::default(), None)))
+        .proxy_configuration(Arc::new(proxies))
+        .build();
+    let Err(err) = built else { panic!("built") };
+    assert!(matches!(err, BuildError::SessionPoolWithProxyConfiguration));
+    assert!(err.to_string().starts_with("Both `session_pool` and `proxy_configuration` were provided"), "{err}");
+}
+
 #[tokio::test]
 async fn stop_lets_running_requests_finish_and_starts_no_more() {
     let slot: Arc<Mutex<Option<BasicCrawler>>> = Arc::default();
@@ -2454,7 +2494,7 @@ async fn an_abort_saves_all_state_once_the_running_requests_finished() {
     // it: the list has it handled, not in progress, so a resurrected run does not crawl it again,
     // and the state it changed is saved too.
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-    let saved: RequestListState = store.get_value("CRAWLEE_INPUTS").await.unwrap().unwrap();
+    let saved: RequestListState = store.get_value("INPUTS").await.unwrap().unwrap();
     assert_eq!((saved.next_index, saved.in_progress), (1, Vec::<String>::new()));
     assert_eq!(store.get_value::<Value>("CRAWLEE_STATE_abort").await.unwrap(), Some(json!({ "pages": 1 })));
     run.abort();
@@ -3173,4 +3213,112 @@ async fn a_request_list_beside_a_queue_moving_from_memory() {
     seen.sort();
     assert_eq!(seen, ["https://a.dev/1", "https://a.dev/2", "https://a.dev/2", "https://a.dev/3", "https://a.dev/new"]);
     assert!(target.get_request("https://a.dev/2").await.unwrap().unwrap().handled_at.is_some());
+}
+
+/// A request queue whose first fetch fails after it took a request from the queue.
+struct FirstFetchFails {
+    queue: RequestQueue,
+    fetches: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl RequestManager for FirstFetchFails {
+    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        self.queue.add_requests(requests, forefront).await
+    }
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        if self.fetches.fetch_add(1, Ordering::Relaxed) == 0 {
+            return Err(StorageError::Backend("Fetching failed".into()));
+        }
+        self.queue.fetch_next_request().await
+    }
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        self.queue.mark_request_as_handled(request).await
+    }
+    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+        self.queue.reclaim_request(request, forefront).await
+    }
+    async fn is_empty(&self) -> StorageResult<bool> {
+        self.queue.is_empty().await
+    }
+    async fn is_finished(&self) -> StorageResult<bool> {
+        self.queue.is_finished().await
+    }
+    async fn handled_count(&self) -> StorageResult<u64> {
+        self.queue.handled_count().await
+    }
+}
+
+/// A failed fetch may already have claimed a request, so it is not tried again (#4305 of
+/// Crawlee for JS).
+#[tokio::test]
+async fn a_failed_fetch_of_the_next_request_is_not_retried() {
+    let services = services();
+    let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    queue.add_request(Request::new("https://a.dev/0"), false).await.unwrap();
+    let manager = Arc::new(FirstFetchFails { queue, fetches: AtomicUsize::new(0) });
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .request_manager(manager.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    let err = crawler.run(Vec::<String>::new()).await.unwrap_err();
+
+    assert!(format!("{err:#}").contains("Fetching failed"), "{err:#}");
+    assert_eq!(manager.fetches.load(Ordering::Relaxed), 1);
+}
+
+/// The id ends up in key-value store keys, so it must be a valid part of one (#4487 of Crawlee
+/// for JS).
+#[test]
+fn the_crawler_id_must_be_a_valid_key() {
+    let built = noop_crawler().id("my crawler").build();
+    let Err(err) = built else { panic!("built") };
+    assert!(matches!(err, crawlee_basic::BuildError::InvalidId(_)), "{err}");
+    assert!(err.to_string().contains("a-zA-Z0-9!-_.'()"), "{err}");
+}
+
+/// The session pool a crawler with an id creates takes the id; without one, the statistics and
+/// the session pool number themselves, apart from standalone ones (#4487 of Crawlee for JS).
+#[tokio::test]
+async fn the_components_a_crawler_creates_take_its_explicit_id() {
+    let crawler = noop_crawler().id("my-crawler").build().unwrap();
+    assert_eq!(crawler.session_pool().persist_state_key(), "CRAWLEE_SESSION_POOL_STATE_my-crawler");
+    assert_eq!(crawler.statistics().persist_state_key(), "CRAWLEE_CRAWLER_STATISTICS_my-crawler");
+
+    let standalone = crawlee_basic::Statistics::new();
+    assert_ne!(crawlee_basic::Statistics::new().id(), standalone.id(), "numbered in creation order");
+    let anonymous = noop_crawler().build().unwrap();
+    assert_ne!(anonymous.statistics().id(), standalone.id());
+}
+
+/// The event manager outlives a run, which saves its state with a `PersistState` of its own
+/// (#4482 of Crawlee for JS).
+#[tokio::test]
+async fn the_event_manager_keeps_running_after_a_run() {
+    use crawlee_core::{EventKind, EventManager, MemoryStorageBackend};
+
+    let configuration = Configuration { persist_state_interval: Duration::from_millis(50), ..Configuration::default() };
+    let events = EventManager::new(configuration.persist_state_interval);
+    let services = Services::from_parts(configuration, Arc::new(MemoryStorageBackend::new()), events.clone());
+    let persisted = Arc::new(AtomicUsize::new(0));
+    let counter = persisted.clone();
+    events.on(EventKind::PersistState, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async {}
+    });
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert!(!events.is_initialized(), "the crawler leaves the lifecycle alone");
+    let after_run = persisted.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(persisted.load(Ordering::SeqCst) > after_run, "periodic events go on");
+    events.close().await;
 }

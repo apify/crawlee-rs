@@ -7,7 +7,7 @@
 //! - **Filtering.** `include` / `exclude` patterns and the enqueue strategy decide which pages
 //!   are kept.
 //! - **Saved state.** The loading progress and the buffered pages are saved under
-//!   `SITEMAP_REQUEST_LOADER_STATE` on every `PersistState`, so a resumed crawl continues where
+//!   `CRAWLEE_SITEMAP_REQUEST_LOADER_STATE` on every `PersistState`, so a resumed crawl continues where
 //!   it stopped.
 //!
 //! Crawl it through a [`RequestManagerTandem`](crawlee_core::RequestManagerTandem) with a request
@@ -51,7 +51,7 @@ use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern};
 
 use crate::sitemap::{SitemapOptions, fetch_sitemap};
 
-const STATE_KEY: &str = "SITEMAP_REQUEST_LOADER_STATE";
+const STATE_KEY: &str = "CRAWLEE_SITEMAP_REQUEST_LOADER_STATE";
 
 #[derive(Clone, Debug)]
 pub struct SitemapRequestLoaderOptions {
@@ -469,6 +469,14 @@ impl RequestLoader for SitemapRequestLoader {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_state_is_saved_under_a_crawlee_key() {
+        assert_eq!(
+            SitemapRequestLoaderOptions::new(["https://a.test/sitemap.xml"]).persist_state_key,
+            "CRAWLEE_SITEMAP_REQUEST_LOADER_STATE"
+        );
+    }
 
     #[test]
     fn loaded_sitemaps_are_compared_as_written_as_in_js() {

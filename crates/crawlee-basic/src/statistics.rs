@@ -73,8 +73,10 @@ struct Detail {
 }
 
 impl Default for Statistics {
+    /// Statistics with the next process-wide id: `"0"` for the first ones, as in JS.
     fn default() -> Self {
-        Statistics::with_id("0")
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        Statistics::with_id(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string())
     }
 }
 
@@ -251,6 +253,7 @@ fn parse_time(value: Option<&str>) -> Result<Option<DateTime<Utc>>, BoxError> {
 }
 
 impl Statistics {
+    /// Statistics with the next process-wide id (see [`Default`]).
     pub fn new() -> Self {
         Self::default()
     }

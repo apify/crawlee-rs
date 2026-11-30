@@ -16,7 +16,7 @@ use url::Url;
 
 use crawlee_basic::send_request::SendRequestOptions;
 use crawlee_basic::{BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware};
-use crawlee_http_client::{HttpClientError, ResponseBody, SendOptions, StreamingResponse};
+use crawlee_http_client::{HttpClientError, RedirectMode, ResponseBody, SendOptions, StreamingResponse};
 
 use crate::http::ContentType;
 
@@ -120,6 +120,7 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             max_body_size: None,
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
+            redirect: RedirectMode::Follow,
         };
         let StreamingResponse { status, headers, url, body, .. } =
             ctx.http_client().send_request_streaming(request, &send_options).await?;
