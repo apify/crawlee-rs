@@ -7,7 +7,7 @@ use parking_lot::Mutex;
 
 use crawlee_basic::{BasicContext, BasicCrawler, BasicCrawlerBuilder, Middleware};
 use crawlee_core::storage::backend::{BatchAddRequestsResult, QueueOperationInfo};
-use crawlee_core::{Request, RequestManager, RequestQueue, Services, StorageIdentifier, StorageResult};
+use crawlee_core::{Request, RequestLoader, RequestManager, RequestQueue, Services, StorageIdentifier, StorageResult};
 
 /// A pipeline step that navigates: it takes `delay`, within a navigation timeout of `timeout`.
 struct Navigating {
@@ -49,25 +49,38 @@ async fn the_request_timeout_covers_the_navigation_timeout() {
 struct LockExtensions(RequestQueue, Mutex<Vec<(String, Duration)>>);
 
 #[async_trait::async_trait]
+impl RequestLoader for LockExtensions {
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        self.0.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        self.0.mark_request_as_handled(request).await
+    }
+
+    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
 impl RequestManager for LockExtensions {
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         self.0.add_requests(requests, forefront).await
     }
-    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        self.0.fetch_next_request().await
-    }
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
-        self.0.mark_request_as_handled(request).await
-    }
+
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
-        self.0.check_readiness().await
-    }
-    async fn handled_count(&self) -> StorageResult<u64> {
-        self.0.handled_count().await
-    }
+
     async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
         self.1.lock().push((request.url.clone(), by));
         Ok(true)

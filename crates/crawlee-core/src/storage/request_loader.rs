@@ -73,34 +73,33 @@ impl RequestSourceStatus {
     }
 }
 
-impl From<LoaderStatus> for RequestSourceStatus {
-    fn from(status: LoaderStatus) -> Self {
-        match status {
-            LoaderStatus::Ready => RequestSourceStatus::Ready,
-            LoaderStatus::Waiting => RequestSourceStatus::Waiting { ready_at: None },
-            LoaderStatus::Finished => RequestSourceStatus::Finished,
-        }
-    }
-}
-
-/// Whether a [`RequestLoader`] has a request now, may have one later, or is done.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LoaderStatus {
-    Ready,
-    Waiting,
-    Finished,
-}
-
-/// A read-only source of requests, like a sitemap (`IRequestLoader` in JS). Crawlers use it
+/// A read-only source of requests, like a list or a sitemap (`IRequestLoader`). Crawlers use one
 /// through a [`RequestManagerTandem`], which moves its requests into a queue so they can be
-/// retried.
+/// retried. Every [`RequestManager`] is one as well.
 #[async_trait]
 pub trait RequestLoader: Send + Sync {
+    /// The next request to process, now in progress until it is marked as handled; `None` when
+    /// there is none right now.
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>>;
-    async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<()>;
-    async fn status(&self) -> StorageResult<LoaderStatus>;
+    /// Ends the processing of a fetched request (`markRequestAsHandled`).
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>>;
+    /// Whether a request can be fetched now, later, never, or all work is done
+    /// (`checkReadiness`). A source that holds requests back says when they are ready in
+    /// [`Waiting`](RequestSourceStatus::Waiting), and one that can stall says so here.
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus>;
+    /// No request can be fetched right now: [`check_readiness`](Self::check_readiness) is not
+    /// `Ready` (extra).
+    async fn is_empty(&self) -> StorageResult<bool> {
+        Ok(self.check_readiness().await? != RequestSourceStatus::Ready)
+    }
+    /// All work is done, nothing pending and nothing in progress:
+    /// [`check_readiness`](Self::check_readiness) is `Finished` (extra).
+    async fn is_finished(&self) -> StorageResult<bool> {
+        Ok(self.check_readiness().await? == RequestSourceStatus::Finished)
+    }
+    /// Requests handled (`getHandledCount`).
     async fn handled_count(&self) -> StorageResult<u64>;
-    /// Requests not handled yet (buffered or in progress).
+    /// Requests not handled yet, in progress included (`getPendingCount`).
     async fn pending_count(&self) -> StorageResult<u64>;
     /// Requests handled or not (`getTotalCount`).
     async fn total_count(&self) -> StorageResult<u64> {
@@ -171,12 +170,12 @@ impl RequestManagerTandem {
     /// Moves one request from the loader to the front of the manager. A request the manager
     /// refuses is dropped, and `false` returned: nothing is fetched from the manager then.
     async fn transfer_next_request(&self) -> StorageResult<bool> {
-        let Some(request) = self.loader.fetch_next_request().await? else {
+        let Some(mut request) = self.loader.fetch_next_request().await? else {
             return Ok(true);
         };
         let added = self.manager().await?.add_requests(vec![request.clone()], true).await;
         // Handled either way, so that it does not stay in progress in the loader.
-        self.loader.mark_request_as_handled(&request).await?;
+        self.loader.mark_request_as_handled(&mut request).await?;
         if let Err(err) = added {
             tracing::error!(
                 url = %request.url,
@@ -190,23 +189,11 @@ impl RequestManagerTandem {
 }
 
 #[async_trait]
-impl RequestManager for RequestManagerTandem {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.manager().await?.add_requests(requests, forefront).await
-    }
-
-    async fn add_requests_batched(
-        &self,
-        requests: Vec<Request>,
-        options: AddRequestsBatchedOptions,
-    ) -> StorageResult<AddRequestsBatchedResult> {
-        self.manager().await?.add_requests_batched(requests, options).await
-    }
-
+impl RequestLoader for RequestManagerTandem {
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
         // Only the loader's state decides: a manager waiting out a backoff must not hold back
         // the loader's requests.
-        if self.loader.status().await? == LoaderStatus::Ready && !self.transfer_next_request().await? {
+        if self.loader.check_readiness().await? == RequestSourceStatus::Ready && !self.transfer_next_request().await? {
             return Ok(None);
         }
         self.manager().await?.fetch_next_request().await
@@ -216,13 +203,9 @@ impl RequestManager for RequestManagerTandem {
         self.manager().await?.mark_request_as_handled(request).await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
-        self.manager().await?.reclaim_request(request, forefront).await
-    }
-
     /// The loader and the manager read as one source.
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        let loader = RequestSourceStatus::from(self.loader.status().await?);
+        let loader = self.loader.check_readiness().await?;
         Ok(loader.join(self.manager().await?.check_readiness().await?))
     }
 
@@ -236,6 +219,30 @@ impl RequestManager for RequestManagerTandem {
 
     async fn pending_count(&self) -> StorageResult<u64> {
         Ok(self.manager().await?.pending_count().await? + self.loader.pending_count().await?)
+    }
+}
+
+#[async_trait]
+impl RequestManager for RequestManagerTandem {
+    /// Purges the manager; the loader is read-only (`purge` of the tandem in JS).
+    async fn purge(&self) -> StorageResult<()> {
+        self.manager().await?.purge().await
+    }
+
+    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        self.manager().await?.add_requests(requests, forefront).await
+    }
+
+    async fn add_requests_batched(
+        &self,
+        requests: Vec<Request>,
+        options: AddRequestsBatchedOptions,
+    ) -> StorageResult<AddRequestsBatchedResult> {
+        self.manager().await?.add_requests_batched(requests, options).await
+    }
+
+    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+        self.manager().await?.reclaim_request(request, forefront).await
     }
 
     async fn set_expected_request_processing_time(&self, duration: Duration) -> StorageResult<()> {
@@ -275,12 +282,12 @@ mod tests {
         async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
             Ok(self.pending.lock().pop())
         }
-        async fn mark_request_as_handled(&self, _: &Request) -> StorageResult<()> {
+        async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
             *self.handled.lock() += 1;
-            Ok(())
+            Ok(None)
         }
-        async fn status(&self) -> StorageResult<LoaderStatus> {
-            Ok(if self.pending.lock().is_empty() { LoaderStatus::Finished } else { LoaderStatus::Ready })
+        async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
+            Ok(if self.pending.lock().is_empty() { RequestSourceStatus::Finished } else { RequestSourceStatus::Ready })
         }
         async fn handled_count(&self) -> StorageResult<u64> {
             Ok(*self.handled.lock())
@@ -320,25 +327,37 @@ mod tests {
     }
 
     #[async_trait]
-    impl RequestManager for RefusingManager {
-        async fn add_requests(&self, _: Vec<Request>, _: bool) -> StorageResult<BatchAddRequestsResult> {
-            Err(crate::StorageError::Backend("Add failed".into()))
-        }
+    impl RequestLoader for RefusingManager {
         async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
             *self.fetches.lock() += 1;
             Ok(None)
         }
+
         async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
             Ok(None)
         }
-        async fn reclaim_request(&self, _: &Request, _: bool) -> StorageResult<Option<QueueOperationInfo>> {
-            Ok(None)
-        }
+
         async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
             Ok(RequestSourceStatus::Finished)
         }
+
         async fn handled_count(&self) -> StorageResult<u64> {
             Ok(0)
+        }
+
+        async fn pending_count(&self) -> StorageResult<u64> {
+            Ok(0)
+        }
+    }
+
+    #[async_trait]
+    impl RequestManager for RefusingManager {
+        async fn add_requests(&self, _: Vec<Request>, _: bool) -> StorageResult<BatchAddRequestsResult> {
+            Err(crate::StorageError::Backend("Add failed".into()))
+        }
+
+        async fn reclaim_request(&self, _: &Request, _: bool) -> StorageResult<Option<QueueOperationInfo>> {
+            Ok(None)
         }
     }
 

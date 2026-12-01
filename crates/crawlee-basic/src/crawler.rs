@@ -22,7 +22,7 @@ use crawlee_http_client::HttpClient;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::autoscaling::{ConcurrencyError, ConcurrencyOptions, ConcurrencySystem};
+use crate::autoscaling::{ConcurrencyError, ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem};
 use crate::context::{BasicContext, CrawlerShared, CrawlingContext, InFlight, RequestScope};
 use crate::enqueue::{
     CrawlerAddRequestsOptions, SkipReason, SkippedRequest, SkippedRequestCallback, skipped_request_callback,
@@ -303,12 +303,12 @@ struct Inner<P: Middleware<BasicContext>> {
     statistics: Arc<Statistics>,
     owns_statistics: bool,
     /// A supplied concurrency system; otherwise one is built for every run.
-    injected_concurrency: Option<Arc<ConcurrencySystem>>,
+    injected_concurrency: Option<Arc<dyn ConcurrencyGovernor>>,
     /// What the crawler's own concurrency system is built from: the pipeline's default with the
     /// shortcuts applied (`createDefaultConcurrencySystem`).
     concurrency_options: ConcurrencyOptions,
     /// The concurrency system of the last run.
-    concurrency: parking_lot::Mutex<Option<Arc<ConcurrencySystem>>>,
+    concurrency: parking_lot::Mutex<Option<Arc<dyn ConcurrencyGovernor>>>,
     /// The run in progress.
     run: parking_lot::Mutex<Option<Arc<RunState>>>,
     has_finished_before: std::sync::atomic::AtomicBool,
@@ -370,7 +370,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     proxies: Option<Arc<dyn ProxySource>>,
     statistics: Option<Arc<Statistics>>,
     session_pool: Option<SuppliedSessions>,
-    concurrency_system: Option<Arc<ConcurrencySystem>>,
+    concurrency_system: Option<Arc<dyn ConcurrencyGovernor>>,
 }
 
 impl<P> BasicCrawlerBuilder<P>
@@ -482,10 +482,10 @@ where
         self
     }
 
-    /// A concurrency system to book requests against instead of one the crawler builds for every
-    /// run (`concurrencySystem`), for example one shared by several crawlers. The caller starts it
-    /// before running the crawler and stops it after.
-    pub fn concurrency_system(mut self, system: Arc<ConcurrencySystem>) -> Self {
+    /// What to book requests against instead of a concurrency system the crawler builds for every
+    /// run (`concurrencySystem`): a [`ConcurrencySystem`] shared by several crawlers, or any
+    /// [`ConcurrencyGovernor`]. The caller starts it before running the crawler and stops it after.
+    pub fn concurrency_system<C: ConcurrencyGovernor>(mut self, system: Arc<C>) -> Self {
         self.concurrency_system = Some(system);
         self
     }
@@ -957,7 +957,7 @@ where
     fn spawn_status_logger(
         &self,
         shared: Arc<CrawlerShared>,
-        concurrency: Arc<ConcurrencySystem>,
+        concurrency: Arc<dyn ConcurrencyGovernor>,
     ) -> tokio::task::JoinHandle<()> {
         let crawler = self.clone();
         let interval = self.inner.options.status_message_interval;
@@ -1157,19 +1157,22 @@ where
             }
             // A crawler-built concurrency system is built for every run, so that it starts from a
             // clean slate; a supplied one belongs to the caller.
-            let concurrency = match &inner.injected_concurrency {
-                Some(system) => system.clone(),
-                None => Arc::new(ConcurrencySystem::new(inner.concurrency_options.clone())?),
+            let (concurrency, owned): (Arc<dyn ConcurrencyGovernor>, _) = match &inner.injected_concurrency {
+                Some(system) => (system.clone(), None),
+                None => {
+                    let system = Arc::new(ConcurrencySystem::new(inner.concurrency_options.clone())?);
+                    (system.clone(), Some(system))
+                }
             };
             *inner.concurrency.lock() = Some(concurrency.clone());
-            let run = Arc::new(RunState::new(concurrency));
+            let run = Arc::new(RunState::new(concurrency, owned));
             *live = Some(run.clone());
             run
         };
         // Lets the crawler run again however this run ends.
         let _live = LiveRun(&inner.run);
         let concurrency = run.concurrency.clone();
-        let owns_concurrency = inner.injected_concurrency.is_none();
+        let owned_concurrency = run.owned_concurrency.clone();
         let events = &inner.services.events;
         let owns_event_manager = !events.is_initialized();
 
@@ -1214,8 +1217,8 @@ where
                     );
                 });
             }
-            if owns_concurrency {
-                concurrency.start(&inner.services);
+            if let Some(system) = &owned_concurrency {
+                system.start(&inner.services);
             } else if !concurrency.is_running() {
                 return Err(anyhow::Error::from(CriticalError::new(
                     "The ConcurrencySystem this crawler borrows has not been started, so system load would not be \
@@ -1230,8 +1233,8 @@ where
             Ok(shared) => shared,
             Err(err) => {
                 // Cleaned up, so that a failed start does not leave anything running.
-                if owns_concurrency {
-                    concurrency.stop();
+                if let Some(system) = &owned_concurrency {
+                    system.stop();
                 }
                 if capturing.load(Ordering::Acquire) {
                     inner.statistics.stop_capturing().await;
@@ -1244,8 +1247,8 @@ where
         };
 
         tracing::info!(
-            min_concurrency = concurrency.min_concurrency(),
-            max_concurrency = concurrency.max_concurrency(),
+            min_concurrency = owned_concurrency.as_ref().map(|system| system.min_concurrency()),
+            max_concurrency = owned_concurrency.as_ref().map(|system| system.max_concurrency()),
             desired_concurrency = concurrency.desired_concurrency(),
             "Starting the crawler."
         );
@@ -1359,8 +1362,8 @@ where
             result = result.and(Err(err.into()));
         }
 
-        if owns_concurrency {
-            concurrency.stop();
+        if let Some(system) = &owned_concurrency {
+            system.stop();
         }
         inner.has_finished_before.store(true, Ordering::Release);
 
@@ -1396,12 +1399,17 @@ where
 
             // `maybeRunTask`; a paused crawler starts nothing and does not finish.
             if !shared.paused.load(Ordering::Acquire) {
-                let ready =
-                    concurrency.can_start_task() && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await?;
-                if ready && concurrency.try_register_task_start() {
+                // The capacity first, without the per-minute cap, then a ready request, then the
+                // booking, which applies the cap (`maybeRunTask`).
+                let consumer = self.inner.id.as_str();
+                let ready = concurrency.has_capacity_for_task(consumer)
+                    && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await?;
+                let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
+                if ready && concurrency.try_register_task_start(consumer, &task_id) {
                     let crawler = self.clone();
                     let shared = shared.clone();
-                    let slot = ConcurrencySlot(concurrency.clone());
+                    let slot =
+                        ConcurrencySlot { governor: concurrency.clone(), consumer: consumer.to_owned(), task_id };
                     let in_flight = InFlight::new(shared.clone());
                     tasks.spawn(
                         async move {
@@ -1559,7 +1567,7 @@ where
 
     /// The concurrency system of the run in progress, or of the last run; `None` before the
     /// first. A crawler-built one is built for every run, so do not keep it across runs.
-    pub fn concurrency_system(&self) -> Option<Arc<ConcurrencySystem>> {
+    pub fn concurrency_system(&self) -> Option<Arc<dyn ConcurrencyGovernor>> {
         self.inner.concurrency.lock().clone()
     }
 
@@ -2097,7 +2105,13 @@ where
 
 /// What one `run()` keeps (`CrawlerRun`).
 struct RunState {
-    concurrency: Arc<ConcurrencySystem>,
+    /// What the run books its tasks against.
+    concurrency: Arc<dyn ConcurrencyGovernor>,
+    /// The concurrency system the crawler built for the run, which it starts and stops; `None`
+    /// for a supplied one.
+    owned_concurrency: Option<Arc<ConcurrencySystem>>,
+    /// Numbers the run's tasks (`taskId` of the bookings).
+    next_task_id: AtomicU64,
     stop_requested: std::sync::atomic::AtomicBool,
     /// Set by a SIGINT: the run ends without waiting for the running requests.
     aborted: std::sync::atomic::AtomicBool,
@@ -2110,9 +2124,11 @@ struct RunState {
 }
 
 impl RunState {
-    fn new(concurrency: Arc<ConcurrencySystem>) -> Self {
+    fn new(concurrency: Arc<dyn ConcurrencyGovernor>, owned_concurrency: Option<Arc<ConcurrencySystem>>) -> Self {
         RunState {
             concurrency,
+            owned_concurrency,
+            next_task_id: AtomicU64::new(0),
             stop_requested: Default::default(),
             aborted: Default::default(),
             nudge: Notify::new(),
@@ -2283,11 +2299,15 @@ fn panic_error(panic: Box<dyn std::any::Any + Send>) -> anyhow::Error {
 
 /// A running task as counted by the concurrency system; the end is registered on drop, so a
 /// panicking or aborted task frees its slot too.
-struct ConcurrencySlot(Arc<ConcurrencySystem>);
+struct ConcurrencySlot {
+    governor: Arc<dyn ConcurrencyGovernor>,
+    consumer: String,
+    task_id: String,
+}
 
 impl Drop for ConcurrencySlot {
     fn drop(&mut self) {
-        self.0.register_task_end();
+        self.governor.register_task_end(&self.consumer, &self.task_id);
     }
 }
 

@@ -19,7 +19,9 @@ pub mod telemetry;
 pub mod throttling;
 pub mod timeout;
 
-pub use crate::autoscaling::{ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalsOptions};
+pub use crate::autoscaling::{
+    ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalsOptions,
+};
 pub use crate::context::{BasicContext, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, HttpUrlListFetcher, StatusMessageCallback,

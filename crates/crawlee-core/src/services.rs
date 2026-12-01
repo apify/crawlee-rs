@@ -351,7 +351,7 @@ mod tests {
 
     use super::*;
     use crate::storage::backend::{DatasetBackend, KeyValueStoreBackend, RequestQueueBackend};
-    use crate::storage::request_queue::RequestManager;
+    use crate::storage::request_loader::RequestLoader;
 
     /// Counts how often each kind of storage is opened on the backend.
     #[derive(Default)]

@@ -21,12 +21,13 @@ use crate::events::{EventKind, EventManager};
 use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
-use crate::storage::request_loader::RequestSourceStatus;
+use crate::storage::request_loader::{RequestLoader, RequestSourceStatus};
 
-/// Source and sink of requests for a crawler. [`RequestQueue`] is the default implementation;
-/// other request sources (lists, sitemaps, per-domain throttling) implement it as well.
+/// Source and sink of requests for a crawler (`IRequestManager`): a [`RequestLoader`] that also
+/// takes new requests and retries. [`RequestQueue`] is the default implementation; per-domain
+/// throttling and a list in front of a queue implement it as well.
 #[async_trait]
-pub trait RequestManager: Send + Sync {
+pub trait RequestManager: RequestLoader {
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult>;
     /// Adds the requests in batches: the first before returning, the rest in the background
     /// (`addRequestsBatched`). A manager that does not batch in the background adds every batch
@@ -48,34 +49,11 @@ pub trait RequestManager: Send + Sync {
         .await?;
         Ok(AddRequestsBatchedResult { added_requests, wait_for_all_requests_to_be_added: None, requests_over_limit })
     }
-    async fn fetch_next_request(&self) -> StorageResult<Option<Request>>;
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>>;
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>>;
-    /// Whether a request can be fetched now, later, never, or all work is done
-    /// (`checkReadiness`, the one readiness method of `IRequestManager` in JS). A manager that
-    /// holds requests back reports when they are ready in [`Waiting`](RequestSourceStatus::Waiting),
-    /// and one that can stall reports it here.
-    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus>;
-    /// No request can be fetched right now: [`check_readiness`](Self::check_readiness) is not
-    /// `Ready`.
-    async fn is_empty(&self) -> StorageResult<bool> {
-        Ok(self.check_readiness().await? != RequestSourceStatus::Ready)
-    }
-    /// All work is done, nothing pending and nothing in progress:
-    /// [`check_readiness`](Self::check_readiness) is `Finished`.
-    async fn is_finished(&self) -> StorageResult<bool> {
-        Ok(self.check_readiness().await? == RequestSourceStatus::Finished)
-    }
-    async fn handled_count(&self) -> StorageResult<u64>;
-    /// Requests ever added, handled ones included (`getTotalCount`). A manager that cannot tell
-    /// returns 0.
-    async fn total_count(&self) -> StorageResult<u64> {
-        Ok(0)
-    }
-    /// Requests not handled yet, in progress included (`getPendingCount`). A manager that cannot
-    /// tell returns 0.
-    async fn pending_count(&self) -> StorageResult<u64> {
-        Ok(0)
+    /// Empties the manager, so that the same requests can be crawled again (`purge`). A manager
+    /// that cannot does nothing, as a call of the optional `purge?.()` on one in JS.
+    async fn purge(&self) -> StorageResult<()> {
+        Ok(())
     }
     async fn set_expected_request_processing_time(&self, _duration: Duration) -> StorageResult<()> {
         Ok(())
@@ -583,7 +561,72 @@ impl RequestQueue {
 }
 
 #[async_trait]
+impl RequestLoader for RequestQueue {
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        if self.paused_for_migration.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        self.counters.head_item_read.fetch_add(1, Ordering::Relaxed);
+        self.backend.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        let previous = request.handled_at.clone();
+        if request.handled_at.is_none() {
+            request.handled_at = Some(crate::now_iso());
+        }
+        self.count_write();
+        let info = self.backend.mark_request_as_handled(request).await?;
+        match &info {
+            // The request was not in progress: nothing changed, the request included.
+            None => request.handled_at = previous,
+            Some(info) => self.cache_request(&request.unique_key, info.was_already_handled),
+        }
+        Ok(info)
+    }
+
+    async fn is_empty(&self) -> StorageResult<bool> {
+        self.backend.is_empty().await
+    }
+
+    async fn is_finished(&self) -> StorageResult<bool> {
+        // Not finished while requests are still being added in the background.
+        if self.in_progress_batches.any() {
+            return Ok(false);
+        }
+        self.backend.is_finished().await
+    }
+
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
+        if !self.is_empty().await? {
+            return Ok(RequestSourceStatus::Ready);
+        }
+        if self.is_finished().await? {
+            return Ok(RequestSourceStatus::Finished);
+        }
+        Ok(RequestSourceStatus::Waiting { ready_at: None })
+    }
+
+    async fn handled_count(&self) -> StorageResult<u64> {
+        Ok(self.backend.get_metadata().await?.handled_request_count)
+    }
+
+    async fn total_count(&self) -> StorageResult<u64> {
+        Ok(self.backend.get_metadata().await?.total_request_count)
+    }
+
+    async fn pending_count(&self) -> StorageResult<u64> {
+        let info = self.backend.get_metadata().await?;
+        Ok(info.total_request_count.saturating_sub(info.handled_request_count))
+    }
+}
+
+#[async_trait]
 impl RequestManager for RequestQueue {
+    async fn purge(&self) -> StorageResult<()> {
+        RequestQueue::purge(self).await
+    }
+
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         let mut result = BatchAddRequestsResult::default();
         let mut to_add = Vec::with_capacity(requests.len());
@@ -650,29 +693,6 @@ impl RequestManager for RequestQueue {
         .await
     }
 
-    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        if self.paused_for_migration.load(Ordering::Acquire) {
-            return Ok(None);
-        }
-        self.counters.head_item_read.fetch_add(1, Ordering::Relaxed);
-        self.backend.fetch_next_request().await
-    }
-
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
-        let previous = request.handled_at.clone();
-        if request.handled_at.is_none() {
-            request.handled_at = Some(crate::now_iso());
-        }
-        self.count_write();
-        let info = self.backend.mark_request_as_handled(request).await?;
-        match &info {
-            // The request was not in progress: nothing changed, the request included.
-            None => request.handled_at = previous,
-            Some(info) => self.cache_request(&request.unique_key, info.was_already_handled),
-        }
-        Ok(info)
-    }
-
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.count_write();
         let info = self.backend.reclaim_request(request, forefront).await?;
@@ -680,41 +700,6 @@ impl RequestManager for RequestQueue {
             self.cache_request(&request.unique_key, info.was_already_handled);
         }
         Ok(info)
-    }
-
-    async fn is_empty(&self) -> StorageResult<bool> {
-        self.backend.is_empty().await
-    }
-
-    async fn is_finished(&self) -> StorageResult<bool> {
-        // Not finished while requests are still being added in the background.
-        if self.in_progress_batches.any() {
-            return Ok(false);
-        }
-        self.backend.is_finished().await
-    }
-
-    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        if !self.is_empty().await? {
-            return Ok(RequestSourceStatus::Ready);
-        }
-        if self.is_finished().await? {
-            return Ok(RequestSourceStatus::Finished);
-        }
-        Ok(RequestSourceStatus::Waiting { ready_at: None })
-    }
-
-    async fn handled_count(&self) -> StorageResult<u64> {
-        Ok(self.backend.get_metadata().await?.handled_request_count)
-    }
-
-    async fn total_count(&self) -> StorageResult<u64> {
-        Ok(self.backend.get_metadata().await?.total_request_count)
-    }
-
-    async fn pending_count(&self) -> StorageResult<u64> {
-        let info = self.backend.get_metadata().await?;
-        Ok(info.total_request_count.saturating_sub(info.handled_request_count))
     }
 
     /// Passed on to the backend only when it raises the highest time so far.

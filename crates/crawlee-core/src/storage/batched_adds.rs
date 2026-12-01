@@ -226,6 +226,7 @@ mod tests {
     use super::*;
     use crate::storage::backend::StorageIdentifier;
     use crate::storage::memory::MemoryStorageBackend;
+    use crate::storage::request_loader::RequestLoader;
     use crate::storage::request_queue::{RequestManager, RequestQueue};
 
     fn requests(paths: &[&str]) -> Vec<Request> {

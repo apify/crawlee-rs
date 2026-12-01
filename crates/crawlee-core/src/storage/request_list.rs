@@ -25,9 +25,9 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::backend::StorageIdentifier;
+use super::backend::{QueueOperationInfo, StorageIdentifier};
 use super::list_and_queue::RequestListAndQueue;
-use super::request_loader::{LoaderStatus, RequestLoader, RequestManagerTandem};
+use super::request_loader::{RequestLoader, RequestManagerTandem, RequestSourceStatus};
 use super::request_queue::{RequestManager, RequestsFromUrl, UrlListFetcher};
 use crate::errors::{StateValidationError, StorageError, StorageResult};
 use crate::recoverable_state::{BoxError, PersistedState, RecoverableState};
@@ -679,7 +679,7 @@ impl RequestLoader for RequestList {
         Ok(Some(request.clone()))
     }
 
-    async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<()> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
         ensure_unique_key_valid(&request.unique_key)?;
         let mut position = self.state.state().position.lock();
         if !position.in_progress.shift_remove(&request.unique_key) {
@@ -689,17 +689,21 @@ impl RequestLoader for RequestList {
             )));
         }
         position.retries.remove(&request.unique_key);
-        Ok(())
+        Ok(None)
     }
 
-    async fn status(&self) -> StorageResult<LoaderStatus> {
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
         let list = self.state.state();
         let position = list.position.lock();
         if !self.requests_to_retry.lock().is_empty() || position.next_index < list.requests.len() {
-            return Ok(LoaderStatus::Ready);
+            return Ok(RequestSourceStatus::Ready);
         }
         // The requests to retry are in progress, so nothing in progress means nothing left.
-        Ok(if position.in_progress.is_empty() { LoaderStatus::Finished } else { LoaderStatus::Waiting })
+        Ok(if position.in_progress.is_empty() {
+            RequestSourceStatus::Finished
+        } else {
+            RequestSourceStatus::Waiting { ready_at: None }
+        })
     }
 
     async fn handled_count(&self) -> StorageResult<u64> {
@@ -732,8 +736,8 @@ mod tests {
         let list = RequestList::open(&services, None, urls(&["1", "2", "3", "1"])).await.unwrap();
         assert_eq!(list.total_count().await.unwrap(), 3, "deduplicated by unique key");
 
-        let first = list.fetch_next_request().await.unwrap().unwrap();
-        let second = list.fetch_next_request().await.unwrap().unwrap();
+        let mut first = list.fetch_next_request().await.unwrap().unwrap();
+        let mut second = list.fetch_next_request().await.unwrap().unwrap();
         assert_eq!((first.url.as_str(), second.url.as_str()), ("https://example.com/1", "https://example.com/2"));
         assert_eq!(
             list.get_state(),
@@ -744,21 +748,21 @@ mod tests {
                 retries: Default::default(),
             }
         );
-        assert_eq!(list.status().await.unwrap(), LoaderStatus::Ready);
+        assert_eq!(list.check_readiness().await.unwrap(), RequestSourceStatus::Ready);
         assert_eq!(list.handled_count().await.unwrap(), 0);
 
-        list.mark_request_as_handled(&second).await.unwrap();
-        list.mark_request_as_handled(&first).await.unwrap();
+        list.mark_request_as_handled(&mut second).await.unwrap();
+        list.mark_request_as_handled(&mut first).await.unwrap();
         assert_eq!(list.handled_count().await.unwrap(), 2);
-        let err = list.mark_request_as_handled(&first).await.unwrap_err();
+        let err = list.mark_request_as_handled(&mut first).await.unwrap_err();
         assert!(err.to_string().contains("The request is not being processed"), "{err}");
 
-        let third = list.fetch_next_request().await.unwrap().unwrap();
+        let mut third = list.fetch_next_request().await.unwrap().unwrap();
         assert!(list.fetch_next_request().await.unwrap().is_none());
-        assert_eq!(list.status().await.unwrap(), LoaderStatus::Waiting);
+        assert_eq!(list.check_readiness().await.unwrap(), RequestSourceStatus::Waiting { ready_at: None });
         assert_eq!(list.pending_count().await.unwrap(), 1);
-        list.mark_request_as_handled(&third).await.unwrap();
-        assert_eq!(list.status().await.unwrap(), LoaderStatus::Finished);
+        list.mark_request_as_handled(&mut third).await.unwrap();
+        assert_eq!(list.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(list.get_state().next_unique_key, None);
     }
 
@@ -772,8 +776,8 @@ mod tests {
         };
         let list = RequestList::open_with_options(&services, options()).await.unwrap();
         let first = list.fetch_next_request().await.unwrap().unwrap();
-        let second = list.fetch_next_request().await.unwrap().unwrap();
-        list.mark_request_as_handled(&second).await.unwrap();
+        let mut second = list.fetch_next_request().await.unwrap().unwrap();
+        list.mark_request_as_handled(&mut second).await.unwrap();
 
         services.events.emit(crate::Event::PersistState { is_migrating: false });
         services.events.wait_for_all_listeners_to_complete().await;
@@ -869,10 +873,10 @@ mod tests {
         }
         let fetched_urls: Vec<&str> = fetched.iter().map(|request| request.url.as_str()).collect();
         assert_eq!(fetched_urls, urls(&["a", "b", "c", "d"]));
-        for request in fetched.iter().rev() {
+        for request in fetched.iter_mut().rev() {
             list.mark_request_as_handled(request).await.unwrap();
         }
-        assert_eq!(list.status().await.unwrap(), LoaderStatus::Finished);
+        assert_eq!(list.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
     }
 
     /// Serves one list body and records what it fetched, and through which proxy.
