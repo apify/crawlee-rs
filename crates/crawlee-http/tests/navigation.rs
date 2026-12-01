@@ -251,7 +251,7 @@ impl HttpClient for Recording {
 struct MitmProxy;
 
 impl ProxySource for MitmProxy {
-    fn new_proxy_info(&self, _session_id: &str) -> Option<ProxyInfo> {
+    fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
         let url = url::Url::parse("http://mitm.example:8000").unwrap();
         Some(ProxyInfo { ignore_tls_errors: true, ..ProxyInfo::from_url(url) })
     }
@@ -289,15 +289,15 @@ async fn tls_certificates_are_verified_by_default() {
     assert!(!client.0.lock()[0].ignore_tls_errors);
 }
 
-/// A proxy nothing listens on, which records the sessions it is asked for.
+/// A proxy nothing listens on, which counts the proxies it is asked for.
 struct DeadProxy {
     url: url::Url,
-    sessions: parking_lot::Mutex<Vec<String>>,
+    proxies: std::sync::atomic::AtomicUsize,
 }
 
 impl ProxySource for DeadProxy {
-    fn new_proxy_info(&self, session_id: &str) -> Option<ProxyInfo> {
-        self.sessions.lock().push(session_id.to_owned());
+    fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
+        self.proxies.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Some(ProxyInfo::from_url(self.url.clone()))
     }
 }
@@ -309,7 +309,7 @@ async fn an_unreachable_proxy_retires_the_session_of_each_attempt() {
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let proxy = Arc::new(DeadProxy {
         url: url::Url::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
-        sessions: Default::default(),
+        proxies: Default::default(),
     });
     // The session of each failed attempt, whether it failed with a session error, and whether
     // the session was still usable.
@@ -339,8 +339,10 @@ async fn an_unreachable_proxy_retires_the_session_of_each_attempt() {
     let attempts = attempts.lock();
     assert_eq!(attempts.len(), 3, "{attempts:?}");
     assert!(attempts.iter().all(|(_, is_session_error, _)| *is_session_error), "{attempts:?}");
-    let sessions: Vec<_> = attempts.iter().map(|(id, ..)| id.clone()).collect();
-    assert_eq!(*proxy.sessions.lock(), sessions, "a new session, and a new proxy, for each attempt");
+    let mut sessions: Vec<_> = attempts.iter().map(|(id, ..)| id.clone()).collect();
+    sessions.dedup();
+    assert_eq!(sessions.len(), 3, "a new session for each attempt");
+    assert_eq!(proxy.proxies.load(std::sync::atomic::Ordering::SeqCst), 3, "and a new proxy");
     // The error handler runs before the session is retired; the failed request handler after.
     let usable: Vec<_> = attempts.iter().map(|(.., usable)| *usable).collect();
     assert_eq!(usable, [true, true, false]);

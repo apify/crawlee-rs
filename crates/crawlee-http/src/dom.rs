@@ -13,7 +13,7 @@ use url::Url;
 
 use crawlee_basic::enqueue::EnqueueError;
 use crawlee_basic::{
-    BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, EnqueueLinksResult, Middleware,
+    AddRequestsBatchedResult, BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, Middleware,
     NavigationSkippedError, Then,
 };
 use crawlee_utils::links::DEFAULT_LINK_SELECTOR;
@@ -215,7 +215,7 @@ impl<P: DomParser> DomContext<P> {
 
     /// Finds links with the parser and enqueues those that pass `options` (by default: same
     /// hostname), as `enqueueLinks` does.
-    pub async fn enqueue_links(&self, options: EnqueueLinksOptions) -> Result<EnqueueLinksResult, EnqueueError> {
+    pub async fn enqueue_links(&self, options: EnqueueLinksOptions) -> Result<AddRequestsBatchedResult, EnqueueError> {
         let links = self.extract_links(options.selector.as_deref(), options.base_url.as_ref()).await?;
         self.enqueue_urls(links, &options).await
     }

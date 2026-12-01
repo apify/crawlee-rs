@@ -615,7 +615,7 @@ impl SessionPool {
             overrides.id.unwrap_or_else(|| format!("session_{}", crawlee_core::request::crypto_random_object_id(10)));
         let proxy_info = match (overrides.proxy_info, &self.proxies) {
             (Some(proxy_info), _) => Some(proxy_info),
-            (None, Some(proxies)) => proxies.new_proxy_info_async(&id).await?,
+            (None, Some(proxies)) => proxies.new_proxy_info_async(None).await?,
             (None, None) => None,
         };
         let mut session_options = overrides.session_options.unwrap_or_else(|| self.options.session_options.clone());
@@ -742,10 +742,7 @@ impl PersistedState for SessionPool {
         if let Some(proxies) = &self.proxies {
             // As `createSessionFunction` does in JS: the proxy source decides what a restored proxy becomes.
             for session in &mut sessions {
-                session.proxy_info = match session.proxy_info.take() {
-                    Some(restored) => proxies.restored_proxy_info(&session.id, restored),
-                    None => proxies.new_proxy_info(&session.id),
-                };
+                session.proxy_info = proxies.new_proxy_info(session.proxy_info.take());
             }
         }
         let usable: Vec<Arc<Session>> =
@@ -1100,11 +1097,13 @@ mod tests {
     fn restored_sessions_get_their_proxy_refreshed() {
         struct Refresh;
         impl ProxySource for Refresh {
-            fn new_proxy_info(&self, _: &str) -> Option<ProxyInfo> {
-                Some(ProxyInfo::from_url(Url::parse("http://fresh:1").unwrap()))
-            }
-            fn restored_proxy_info(&self, _: &str, restored: ProxyInfo) -> Option<ProxyInfo> {
-                Some(ProxyInfo::from_url(Url::parse(&restored.url.as_str().replace("old", "new")).unwrap()))
+            fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
+                Some(match restored {
+                    Some(restored) => {
+                        ProxyInfo::from_url(Url::parse(&restored.url.as_str().replace("old", "new")).unwrap())
+                    }
+                    None => ProxyInfo::from_url(Url::parse("http://fresh:1").unwrap()),
+                })
             }
         }
         let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);

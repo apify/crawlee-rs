@@ -21,7 +21,7 @@ use crate::events::{EventKind, EventManager};
 use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
-use crate::storage::request_loader::{RequestLoader, RequestSourceStatus};
+use crate::storage::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
 
 /// Source and sink of requests for a crawler (`IRequestManager`): a [`RequestLoader`] that also
 /// takes new requests and retries. [`RequestQueue`] is the default implementation; per-domain
@@ -63,11 +63,11 @@ pub trait RequestManager: RequestLoader {
     async fn extend_request_processing_time(&self, _request: &Request, _by: Duration) -> StorageResult<bool> {
         Ok(false)
     }
-    /// Offers a pacing signal (a 429, a crawl delay). Returns `true` when the manager paces the
-    /// requests it covers; a plain queue does not, and returns `false`.
-    fn record_pacing_signal(&self, _signal: &super::request_loader::PacingSignal) -> bool {
-        false
-    }
+    /// Offers a pacing signal (a 429, a crawl delay) (`recordPacingSignal`). Returns `true` when
+    /// the manager paces the requests it covers; a plain queue does not, and returns `false`.
+    /// Required, as in JS, so that a manager wrapping another one cannot drop the signals by
+    /// forgetting to pass them on.
+    fn record_pacing_signal(&self, signal: &super::request_loader::PacingSignal) -> bool;
 }
 
 /// Downloads a URL list for [`RequestQueue::add_requests_from_url`] (the `httpClient` of
@@ -623,6 +623,11 @@ impl RequestLoader for RequestQueue {
 
 #[async_trait]
 impl RequestManager for RequestQueue {
+    /// A plain queue paces nothing.
+    fn record_pacing_signal(&self, _signal: &PacingSignal) -> bool {
+        false
+    }
+
     async fn purge(&self) -> StorageResult<()> {
         RequestQueue::purge(self).await
     }

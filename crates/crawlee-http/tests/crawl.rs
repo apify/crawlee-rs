@@ -217,14 +217,17 @@ async fn links_resolve_against_the_given_base_url() {
             let (base, out) = (base.clone(), out.clone());
             async move {
                 let extracted = ctx.extract_links_with_base_url(None, &base).await?;
-                // Dropped by the transform, so nothing is crawled.
-                let enqueued = ctx
-                    .enqueue_links(EnqueueLinksOptions::new().base_url(base).transform(|_| None))
-                    .await?
-                    .skipped
-                    .into_iter()
-                    .map(|(url, _)| url)
-                    .collect::<Vec<_>>();
+                // Dropped by the transform, so nothing is crawled; the dropped links are reported.
+                let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
+                let log = skipped.clone();
+                ctx.enqueue_links(EnqueueLinksOptions::new().base_url(base).transform(|_| None).on_skipped_request(
+                    move |skipped: crawlee_basic::SkippedRequest| {
+                        log.lock().push(url::Url::parse(&skipped.request.url).unwrap());
+                        std::future::ready(())
+                    },
+                ))
+                .await?;
+                let enqueued = skipped.lock().clone();
                 *out.lock() = Some((extracted, enqueued));
                 Ok(())
             }
@@ -353,15 +356,20 @@ async fn enqueue_options_filter_and_label() {
 
     let mut router = crawlee_basic::Router::<HtmlContext>::new();
     router.add_default_handler(|ctx: HtmlContext| async move {
-        let result = ctx
-            .enqueue_links(
-                EnqueueLinksOptions::new()
-                    .strategy(crawlee_core::EnqueueStrategy::All)
-                    .exclude(["**/page/error"])
-                    .label("DETAIL"),
-            )
-            .await?;
-        assert!(result.skipped.iter().any(|(url, _)| url.scheme() == "mailto"));
+        let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let log = skipped.clone();
+        ctx.enqueue_links(
+            EnqueueLinksOptions::new()
+                .strategy(crawlee_core::EnqueueStrategy::All)
+                .exclude(["**/page/error"])
+                .label("DETAIL")
+                .on_skipped_request(move |skipped: crawlee_basic::SkippedRequest| {
+                    log.lock().push(skipped.request.url);
+                    std::future::ready(())
+                }),
+        )
+        .await?;
+        assert!(skipped.lock().iter().any(|url| url.starts_with("mailto:")), "{:?}", skipped.lock());
         Ok(())
     });
     router.add_handler("DETAIL", move |ctx: HtmlContext| {

@@ -15,7 +15,7 @@ use url::Url;
 
 use crawlee_basic::enqueue::EnqueueError;
 use crawlee_basic::{
-    BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, EnqueueLinksResult, Middleware,
+    AddRequestsBatchedResult, BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, Middleware,
     NavigationSkippedError, Then,
 };
 use crawlee_utils::links::{DEFAULT_LINK_SELECTOR, LinkExtractionError, extract_links, is_streaming_selector};
@@ -633,7 +633,7 @@ impl HtmlContext {
     }
 
     /// Finds links on the page and enqueues those that pass `options` (by default: same hostname).
-    pub async fn enqueue_links(&self, options: EnqueueLinksOptions) -> Result<EnqueueLinksResult, EnqueueError> {
+    pub async fn enqueue_links(&self, options: EnqueueLinksOptions) -> Result<AddRequestsBatchedResult, EnqueueError> {
         let links = self.links("enqueue_links", options.selector.as_deref(), options.base_url.as_ref()).await?;
         self.enqueue_urls(links, &options).await
     }

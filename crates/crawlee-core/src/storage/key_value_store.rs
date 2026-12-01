@@ -214,8 +214,8 @@ fn is_textual(content_type: &str) -> bool {
 }
 
 impl KeyValueStore {
-    /// Opens a new handle on `storage`, outside the instance cache of [`Services`](crate::Services);
-    /// [`Services::open_key_value_store`](crate::Services::open_key_value_store)
+    /// Opens a new handle on `storage`, outside the instance cache of [`Services`];
+    /// [`Services::open_key_value_store`]
     /// returns the same instance on every call.
     pub async fn open(storage: &dyn StorageBackend, id: &StorageIdentifier) -> StorageResult<Self> {
         Ok(KeyValueStore::from_backend(storage.create_key_value_store_backend(id).await?))

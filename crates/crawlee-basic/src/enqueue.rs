@@ -355,22 +355,6 @@ pub enum SkipReason {
     Manual,
 }
 
-/// Result of `enqueue_links`.
-#[derive(Clone, Debug, Default)]
-pub struct EnqueueLinksResult {
-    /// The requests added before returning; see
-    /// [`EnqueueLinksOptions::wait_for_all_requests_to_be_added`].
-    pub processed_requests: Vec<ProcessedRequest>,
-    pub skipped: Vec<(Url, SkipReason)>,
-}
-
-impl EnqueueLinksResult {
-    /// Requests that were new to the queue.
-    pub fn newly_added(&self) -> usize {
-        self.processed_requests.iter().filter(|p| !p.was_already_present).count()
-    }
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum EnqueueError {
     #[error(transparent)]
@@ -628,7 +612,7 @@ impl BasicContext {
         &self,
         urls: I,
         options: &EnqueueLinksOptions,
-    ) -> Result<EnqueueLinksResult, EnqueueError>
+    ) -> Result<AddRequestsBatchedResult, EnqueueError>
     where
         I: IntoIterator<Item = Url>,
     {
@@ -656,13 +640,8 @@ impl BasicContext {
             ..CrawlerAddRequestsOptions::default()
         };
         let requests = urls.into_iter().map(|url| Request::new(url.as_str()));
-        let (added, skipped) = self.add_requests_filtered(requests, &add_options).await?;
-        Ok(EnqueueLinksResult {
-            processed_requests: added.added_requests,
-            skipped: skipped
-                .into_iter()
-                .filter_map(|(request, reason)| Some((Url::parse(&request.url).ok()?, reason)))
-                .collect(),
-        })
+        // The links left out are reported to `on_skipped_request`, as in JS.
+        let (added, _skipped) = self.add_requests_filtered(requests, &add_options).await?;
+        Ok(added)
     }
 }

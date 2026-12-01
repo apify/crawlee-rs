@@ -1205,7 +1205,7 @@ where
                 });
             }
             if let Some(system) = &owned_concurrency {
-                system.start(&inner.services);
+                system.start(&inner.services)?;
             } else if !concurrency.is_running() {
                 return Err(anyhow::Error::from(CriticalError::new(
                     "The ConcurrencySystem this crawler borrows has not been started, so system load would not be \

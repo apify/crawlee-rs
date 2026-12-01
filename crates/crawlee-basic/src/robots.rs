@@ -233,7 +233,7 @@ mod tests {
     struct Mitm;
 
     impl crate::proxy::ProxySource for Mitm {
-        fn new_proxy_info(&self, _: &str) -> Option<crate::proxy::ProxyInfo> {
+        fn new_proxy_info(&self, _: Option<crate::proxy::ProxyInfo>) -> Option<crate::proxy::ProxyInfo> {
             let url = Url::parse("http://mitm.test:8000").unwrap();
             Some(crate::proxy::ProxyInfo { ignore_tls_errors: true, ..crate::proxy::ProxyInfo::from_url(url) })
         }

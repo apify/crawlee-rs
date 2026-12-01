@@ -10,6 +10,7 @@ use chrono::{DateTime, Utc};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
+use crawlee_core::recoverable_state::BoxError;
 use crawlee_core::{Event, EventKind, EventManager, Services, SystemInfo};
 
 /// Whether a resource was overloaded at `created_at`.
@@ -39,6 +40,16 @@ impl Default for LoadSignalInfo {
     }
 }
 
+/// What a load signal is told when its concurrency system starts (`LoadSignalStartContext`).
+#[derive(Clone, Copy)]
+pub struct LoadSignalStartContext<'a> {
+    /// Where the system runs: its event manager, configuration and storage.
+    pub services: &'a Services,
+    /// The longest window the signal will be sampled over (`maxSampleWindowMillis`); older
+    /// snapshots can be dropped.
+    pub max_sample_window: Duration,
+}
+
 /// A source of [`LoadSnapshot`]s. The built-in ones measure memory, CPU, runtime responsiveness
 /// and storage rate limiting; custom ones can be added through
 /// [`LoadSignalsOptions::custom`](super::LoadSignalsOptions::custom).
@@ -47,9 +58,9 @@ pub trait LoadSignal: Send + Sync + 'static {
     fn name(&self) -> &str;
     /// Overloaded when more than this share of the sampled time was overloaded.
     fn overloaded_ratio(&self) -> f64;
-    /// Starts collecting snapshots. `max_sample_window` is the longest window that will be
-    /// sampled; older snapshots can be dropped.
-    fn start(&self, services: &Services, max_sample_window: Duration);
+    /// Starts collecting snapshots (`start(ctx)`). A signal that cannot start fails the start of
+    /// its concurrency system.
+    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError>;
     fn stop(&self);
     /// Snapshots of the last `duration` before the newest one (all of them for `None`), oldest first.
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot>;
@@ -238,7 +249,9 @@ impl LoadSignal for MemoryLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, services: &Services, max_sample_window: Duration) {
+    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        let (services, max_sample_window) = (context.services, context.max_sample_window);
+
         {
             let mut store = self.store.lock();
             store.use_sample_window(max_sample_window);
@@ -286,6 +299,7 @@ impl LoadSignal for MemoryLoadSignal {
                 *last_warning = Some(info.created_at);
             }
         });
+        Ok(())
     }
 
     fn stop(&self) {
@@ -334,7 +348,9 @@ impl LoadSignal for CpuLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, services: &Services, max_sample_window: Duration) {
+    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        let (services, max_sample_window) = (context.services, context.max_sample_window);
+
         {
             let mut store = self.store.lock();
             store.use_sample_window(max_sample_window);
@@ -344,6 +360,7 @@ impl LoadSignal for CpuLoadSignal {
         self.subscription.subscribe(&services.events, move |info| {
             store.lock().push(LoadSnapshot { created_at: info.created_at, is_overloaded: info.is_cpu_overloaded });
         });
+        Ok(())
     }
 
     fn stop(&self) {
@@ -397,7 +414,9 @@ impl LoadSignal for EventLoopLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, _services: &Services, max_sample_window: Duration) {
+    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        let max_sample_window = context.max_sample_window;
+
         {
             let mut store = self.store.lock();
             store.use_sample_window(max_sample_window);
@@ -415,6 +434,7 @@ impl LoadSignal for EventLoopLoadSignal {
                 is_overloaded: late.is_some_and(|late| late > max_blocked),
             });
         });
+        Ok(())
     }
 
     fn stop(&self) {
@@ -427,7 +447,7 @@ impl LoadSignal for EventLoopLoadSignal {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct StorageLoadSignalOptions {
+pub struct StorageBackendLoadSignalOptions {
     pub snapshot_interval: Duration,
     /// A snapshot is overloaded when the storage hit more rate-limit errors than this since
     /// the previous one.
@@ -435,28 +455,32 @@ pub struct StorageLoadSignalOptions {
     pub overloaded_ratio: f64,
 }
 
-impl Default for StorageLoadSignalOptions {
+impl Default for StorageBackendLoadSignalOptions {
     fn default() -> Self {
-        StorageLoadSignalOptions { snapshot_interval: Duration::from_secs(1), max_errors: 3, overloaded_ratio: 0.3 }
+        StorageBackendLoadSignalOptions {
+            snapshot_interval: Duration::from_secs(1),
+            max_errors: 3,
+            overloaded_ratio: 0.3,
+        }
     }
 }
 
 /// Rate-limit errors of the storage backend (from
 /// [`StorageBackend::rate_limit_errors`](crawlee_core::StorageBackend::rate_limit_errors)). Local
 /// storages never report any; a platform storage does.
-pub struct StorageLoadSignal {
-    options: StorageLoadSignalOptions,
+pub struct StorageBackendLoadSignal {
+    options: StorageBackendLoadSignalOptions,
     store: Arc<Mutex<SnapshotStore>>,
     ticker: Ticker,
 }
 
-impl StorageLoadSignal {
-    pub fn new(options: StorageLoadSignalOptions) -> Self {
-        StorageLoadSignal { options, store: Arc::default(), ticker: Ticker::default() }
+impl StorageBackendLoadSignal {
+    pub fn new(options: StorageBackendLoadSignalOptions) -> Self {
+        StorageBackendLoadSignal { options, store: Arc::default(), ticker: Ticker::default() }
     }
 }
 
-impl LoadSignal for StorageLoadSignal {
+impl LoadSignal for StorageBackendLoadSignal {
     fn name(&self) -> &str {
         "storageBackendInfo"
     }
@@ -465,7 +489,9 @@ impl LoadSignal for StorageLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, services: &Services, max_sample_window: Duration) {
+    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        let (services, max_sample_window) = (context.services, context.max_sample_window);
+
         {
             let mut store = self.store.lock();
             store.use_sample_window(max_sample_window);
@@ -484,6 +510,7 @@ impl LoadSignal for StorageLoadSignal {
                 is_overloaded: delta.is_some_and(|delta| delta > max_errors),
             });
         });
+        Ok(())
     }
 
     fn stop(&self) {
@@ -538,7 +565,9 @@ mod tests {
         let services = Services::in_memory();
         let signal = CpuLoadSignal::new(CpuLoadSignalOptions::default());
         assert_eq!(signal.overloaded_ratio(), 0.95);
-        signal.start(&services, Duration::from_secs(60));
+        signal
+            .start(&LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) })
+            .unwrap();
         let info = |second: i64, flagged: bool| {
             Event::SystemInfo(SystemInfo {
                 created_at: DateTime::from_timestamp_millis(1_000_000 + second * 1000).unwrap(),
@@ -570,7 +599,9 @@ mod tests {
     async fn memory_without_a_total_falls_back_to_the_local_total() {
         let services = Services::in_memory();
         let signal = MemoryLoadSignal::new(MemoryLoadSignalOptions::default());
-        signal.start(&services, Duration::from_secs(60));
+        signal
+            .start(&LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) })
+            .unwrap();
         let info = |millis: i64, used: Option<u64>| {
             Event::SystemInfo(SystemInfo {
                 created_at: DateTime::from_timestamp_millis(1_000_000 + millis).unwrap(),

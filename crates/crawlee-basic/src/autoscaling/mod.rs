@@ -35,8 +35,8 @@ use crawlee_core::Services;
 
 pub use self::signals::{
     CpuLoadSignal, CpuLoadSignalOptions, EventLoopLoadSignal, EventLoopLoadSignalOptions, LoadSignal, LoadSignalInfo,
-    LoadSnapshot, MemoryLoadSignal, MemoryLoadSignalOptions, SnapshotStore, StorageLoadSignal,
-    StorageLoadSignalOptions, evaluate_sample,
+    LoadSignalStartContext, LoadSnapshot, MemoryLoadSignal, MemoryLoadSignalOptions, SnapshotStore,
+    StorageBackendLoadSignal, StorageBackendLoadSignalOptions, evaluate_sample,
 };
 
 /// The built-in load signals (`None` switches one off) and custom ones.
@@ -45,7 +45,8 @@ pub struct LoadSignalsOptions {
     pub memory: Option<MemoryLoadSignalOptions>,
     pub event_loop: Option<EventLoopLoadSignalOptions>,
     pub cpu: Option<CpuLoadSignalOptions>,
-    pub storage: Option<StorageLoadSignalOptions>,
+    /// `storageBackend`.
+    pub storage_backend: Option<StorageBackendLoadSignalOptions>,
     pub custom: Vec<Arc<dyn LoadSignal>>,
 }
 
@@ -55,7 +56,7 @@ impl Default for LoadSignalsOptions {
             memory: Some(MemoryLoadSignalOptions::default()),
             event_loop: Some(EventLoopLoadSignalOptions::default()),
             cpu: Some(CpuLoadSignalOptions::default()),
-            storage: Some(StorageLoadSignalOptions::default()),
+            storage_backend: Some(StorageBackendLoadSignalOptions::default()),
             custom: Vec::new(),
         }
     }
@@ -67,7 +68,7 @@ impl std::fmt::Debug for LoadSignalsOptions {
             .field("memory", &self.memory)
             .field("event_loop", &self.event_loop)
             .field("cpu", &self.cpu)
-            .field("storage", &self.storage)
+            .field("storage_backend", &self.storage_backend)
             .field("custom", &self.custom.iter().map(|signal| signal.name().to_owned()).collect::<Vec<_>>())
             .finish()
     }
@@ -331,8 +332,8 @@ impl ConcurrencySystem {
         if let Some(cpu) = signal_options.cpu {
             signals.push(Arc::new(CpuLoadSignal::new(cpu)));
         }
-        if let Some(storage) = signal_options.storage {
-            signals.push(Arc::new(StorageLoadSignal::new(storage)));
+        if let Some(storage) = signal_options.storage_backend {
+            signals.push(Arc::new(StorageBackendLoadSignal::new(storage)));
         }
         signals.extend(signal_options.custom.iter().cloned());
         let status = SystemStatus::new(signals.clone(), options.current_history, options.snapshot_history)?;
@@ -397,18 +398,27 @@ impl ConcurrencySystem {
         self.running.load(Ordering::Acquire)
     }
 
-    /// Starts the load signals and the autoscaling. Does nothing when already running.
-    pub fn start(self: &Arc<Self>, services: &Services) {
+    /// Starts the load signals and the autoscaling. Does nothing when already running. A signal
+    /// that fails to start fails it, with the signals started before it stopped again, so that a
+    /// later call can retry (as in JS).
+    pub fn start(self: &Arc<Self>, services: &Services) -> anyhow::Result<()> {
         if self.running.swap(true, Ordering::AcqRel) {
-            return;
+            return Ok(());
         }
         {
             let mut state = self.state.lock();
             state.tasks_per_minute = VecDeque::from(vec![0; 60]);
             state.last_logged = None;
         }
-        for signal in &self.signals {
-            signal.start(services, self.status.max_sample_window());
+        let context = LoadSignalStartContext { services, max_sample_window: self.status.max_sample_window() };
+        for (started, signal) in self.signals.iter().enumerate() {
+            if let Err(err) = signal.start(&context) {
+                for signal in &self.signals[..started] {
+                    signal.stop();
+                }
+                self.running.store(false, Ordering::Release);
+                return Err(anyhow::anyhow!("Load signal '{}' failed to start: {err}", signal.name()));
+            }
         }
 
         let mut tasks = self.tasks.lock();
@@ -437,6 +447,7 @@ impl ConcurrencySystem {
                 }
             }));
         }
+        Ok(())
     }
 
     pub fn stop(&self) {
@@ -577,6 +588,7 @@ impl ConcurrencySystem {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
+    use crawlee_core::recoverable_state::BoxError;
 
     use super::*;
 
@@ -593,7 +605,9 @@ mod tests {
         fn overloaded_ratio(&self) -> f64 {
             0.5
         }
-        fn start(&self, _: &Services, _: Duration) {}
+        fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+            Ok(())
+        }
         fn stop(&self) {}
         fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
             vec![LoadSnapshot { created_at: Utc::now(), is_overloaded: self.overloaded.load(Ordering::SeqCst) }]
@@ -611,7 +625,9 @@ mod tests {
         fn overloaded_ratio(&self) -> f64 {
             self.0.overloaded_ratio()
         }
-        fn start(&self, _: &Services, _: Duration) {}
+        fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+            Ok(())
+        }
         fn stop(&self) {}
         fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
             self.0.sample(duration)
@@ -628,7 +644,13 @@ mod tests {
 
     fn system_with(options: ConcurrencyOptions, custom: Vec<Arc<dyn LoadSignal>>) -> ConcurrencySystem {
         ConcurrencySystem::new(ConcurrencyOptions {
-            load_signals: LoadSignalsOptions { memory: None, event_loop: None, cpu: None, storage: None, custom },
+            load_signals: LoadSignalsOptions {
+                memory: None,
+                event_loop: None,
+                cpu: None,
+                storage_backend: None,
+                custom,
+            },
             ..options
         })
         .unwrap()
@@ -828,5 +850,48 @@ mod tests {
         assert!(
             matches!(ConcurrencySystem::new(options), Err(ConcurrencyError::DuplicateSignal(name)) if name == "switch")
         );
+    }
+
+    /// Fails to start, and records whether it was stopped.
+    #[derive(Default)]
+    struct Recording {
+        fail: bool,
+        started: AtomicBool,
+    }
+
+    impl LoadSignal for Recording {
+        fn name(&self) -> &str {
+            if self.fail { "failing" } else { "fine" }
+        }
+        fn overloaded_ratio(&self) -> f64 {
+            0.5
+        }
+        fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+            assert!(context.max_sample_window > Duration::ZERO);
+            if self.fail {
+                return Err("no data source".into());
+            }
+            self.started.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop(&self) {
+            self.started.store(false, Ordering::SeqCst);
+        }
+        fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
+            Vec::new()
+        }
+    }
+
+    /// As in JS, a signal that cannot start fails the start of its system; the ones already
+    /// started are stopped again.
+    #[tokio::test]
+    async fn a_signal_that_cannot_start_fails_the_start_of_the_system() {
+        let fine = Arc::new(Recording::default());
+        let failing = Arc::new(Recording { fail: true, ..Default::default() });
+        let system = Arc::new(system_with(ConcurrencyOptions::default(), vec![fine.clone(), failing]));
+        let err = system.start(&Services::in_memory()).unwrap_err();
+        assert!(err.to_string().contains("failing") && err.to_string().contains("no data source"), "{err}");
+        assert!(!fine.started.load(Ordering::SeqCst), "stopped again");
+        assert!(!system.is_running());
     }
 }
