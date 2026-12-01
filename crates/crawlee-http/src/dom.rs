@@ -13,8 +13,8 @@ use url::Url;
 
 use crawlee_basic::enqueue::EnqueueError;
 use crawlee_basic::{
-    BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, EnqueueLinksOptions, EnqueueLinksResult,
-    Middleware, NavigationSkippedError, Then,
+    BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, EnqueueLinksResult, Middleware,
+    NavigationSkippedError, Then,
 };
 use crawlee_utils::links::DEFAULT_LINK_SELECTOR;
 
@@ -313,6 +313,5 @@ impl DomCrawler {
         options: HttpCrawlerOptions,
     ) -> BasicCrawlerBuilder<DomPipeline<P>> {
         BasicCrawlerBuilder::with_pipeline(Then(HttpPipeline::new(options), DomLayer { parser: Arc::new(parser) }))
-            .concurrency_options(ConcurrencyOptions::http_optimized())
     }
 }

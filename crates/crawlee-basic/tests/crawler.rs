@@ -1200,9 +1200,10 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
     let custom: Arc<dyn crawlee_basic::LoadSignal> = signal;
     let (running, peak) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let (running_in, peak_in) = (running.clone(), peak.clone());
-    let crawler = BasicCrawler::builder()
-        .services(services())
-        .concurrency_options(ConcurrencyOptions {
+    // Custom load signals come with a concurrency system of one's own, as in JS.
+    let services = services();
+    let system = Arc::new(
+        crawlee_basic::ConcurrencySystem::new(ConcurrencyOptions {
             min_concurrency: 1,
             max_concurrency: 8,
             scale_up_step_ratio: 0.5,
@@ -1216,6 +1217,12 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
             },
             ..ConcurrencyOptions::default()
         })
+        .unwrap(),
+    );
+    system.start(&services);
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .concurrency_system(system.clone())
         .request_handler(move |_ctx: BasicContext| {
             let (running, peak) = (running_in.clone(), peak_in.clone());
             async move {
@@ -1230,7 +1237,9 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
         .unwrap();
     let urls: Vec<String> = (0..80).map(|i| format!("https://a.dev/{i}")).collect();
     assert_eq!(crawler.run(urls).await.unwrap().requests_succeeded, 80);
-    (peak.load(Ordering::SeqCst), crawler.concurrency_system().unwrap().desired_concurrency())
+    let desired = system.desired_concurrency();
+    system.stop();
+    (peak.load(Ordering::SeqCst), desired)
 }
 
 #[tokio::test]
@@ -2030,7 +2039,7 @@ async fn teardown_from_a_handler_ends_the_run_without_waiting_for_the_running_re
     let crawler_slot = slot.clone();
     let crawler = BasicCrawler::builder()
         .services(services())
-        .desired_concurrency(3)
+        .initial_concurrency(3)
         .request_handler(move |ctx: BasicContext| {
             let crawler_slot = crawler_slot.clone();
             async move {
@@ -3087,4 +3096,67 @@ async fn a_session_the_source_does_not_have_fails_the_request() {
     let request = crawlee_core::Request::builder("https://a.dev/pinned").session_id("gone").build().unwrap();
     let stats = crawler.run([request]).await.unwrap();
     assert_eq!(stats.requests_failed, 1);
+}
+
+/// A session pool shared by two crawlers is set up once: the second crawler does not restore the
+/// record the first one saved over the sessions in use, and neither crawler tears down a pool it
+/// did not build, as in JS.
+#[tokio::test]
+async fn a_shared_session_pool_is_restored_once_and_kept_by_its_owner() {
+    use crawlee_basic::{Session, SessionOptions, SessionPool, SessionPoolOptions};
+
+    let services = services();
+    let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), None));
+    let crawler = |services: Services| {
+        BasicCrawler::builder()
+            .services(services)
+            .session_pool(pool.clone())
+            .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+            .build()
+            .unwrap()
+    };
+
+    crawler(services.clone()).run(["https://a.dev/1"]).await.unwrap();
+    // Added between the runs; a restore of the first crawler's record would drop it.
+    pool.add_session(Session::new("added".into(), None, SessionOptions::default())).unwrap();
+    crawler(services.clone()).run(["https://a.dev/2"]).await.unwrap();
+    assert!(pool.get_session_by_id("added").is_some(), "the live sessions are kept");
+
+    // Still saved on events: a supplied pool is its owner's to tear down.
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    pool.add_session(Session::new("later".into(), None, SessionOptions::default())).unwrap();
+    services.events.emit(crawlee_core::Event::PersistState { is_migrating: false });
+    services.events.wait_for_all_listeners_to_complete().await;
+    let saved: Value = store.get_value(&pool.persist_state_key()).await.unwrap().unwrap();
+    assert!(saved["sessions"].as_array().unwrap().iter().any(|session| session["id"] == "later"));
+    pool.teardown().await;
+}
+
+/// A pool used without a crawler saves itself once initialized.
+#[tokio::test]
+async fn a_session_pool_saves_itself_without_a_crawler() {
+    use crawlee_basic::{Session, SessionOptions, SessionPool, SessionPoolOptions};
+
+    let services = services();
+    let pool = Arc::new(SessionPool::with_id("standalone", SessionPoolOptions::default(), None));
+    pool.initialize(&services).await.unwrap();
+    pool.add_session(Session::new("mine".into(), None, SessionOptions::default())).unwrap();
+    pool.persist_state().await.unwrap();
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let saved: Value = store.get_value("CRAWLEE_SESSION_POOL_STATE_standalone").await.unwrap().unwrap();
+    assert_eq!(saved["sessions"][0]["id"], "mine");
+    pool.teardown().await;
+}
+
+/// One statistics instance cannot capture for two runs at once, as in JS.
+#[tokio::test]
+async fn statistics_capture_one_run_at_a_time() {
+    let services = services();
+    let statistics = Arc::new(crawlee_basic::Statistics::with_id("shared"));
+    statistics.start_capturing(&services).await.unwrap();
+    let err = statistics.start_capturing(&services).await.unwrap_err();
+    assert!(err.to_string().contains("already capturing"), "{err}");
+    statistics.stop_capturing().await;
+    statistics.start_capturing(&services).await.unwrap();
+    statistics.stop_capturing().await;
 }

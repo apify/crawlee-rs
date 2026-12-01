@@ -230,13 +230,15 @@ impl RobotsTxt {
         self.group(user_agent)?.crawl_delay
     }
 
-    /// Every `Sitemap:` URL, in file order.
-    pub fn sitemaps(&self) -> &[String] {
-        &self.sitemaps
+    /// The `Sitemap:` URLs on the robots.txt's hostname, in file order (`getSitemaps()`, whose
+    /// default strategy is `same-hostname`); the others are logged and left out. See
+    /// [`sitemaps_matching`](Self::sitemaps_matching) for another strategy, such as `All`.
+    pub fn sitemaps(&self) -> Vec<String> {
+        self.sitemaps_matching(EnqueueStrategy::SameHostname)
     }
 
-    /// The `Sitemap:` URLs that match `strategy` relative to the robots.txt URL (JS uses
-    /// `same-hostname` by default); the others are logged and left out.
+    /// The `Sitemap:` URLs that match `strategy` relative to the robots.txt URL
+    /// (`getSitemaps({ enqueueStrategy })`); the others are logged and left out.
     pub fn sitemaps_matching(&self, strategy: EnqueueStrategy) -> Vec<String> {
         self.sitemaps
             .iter()
@@ -284,6 +286,12 @@ Sitemap: https://example.com/sitemap.xml
         assert_eq!(robots.check("http://example.com/private/x", "*"), None, "other scheme");
         assert_eq!(robots.check("https://example.com:8443/private/x", "*"), None, "other port");
         assert_eq!(robots.sitemaps(), ["https://example.com/sitemap.xml"]);
+        let mixed = RobotsTxt::parse(
+            "https://example.com/robots.txt",
+            "Sitemap: https://example.com/a.xml\nSitemap: https://cdn.other.com/b.xml\n",
+        );
+        assert_eq!(mixed.sitemaps(), ["https://example.com/a.xml"], "same hostname by default, as in JS");
+        assert_eq!(mixed.sitemaps_matching(EnqueueStrategy::All).len(), 2);
     }
 
     #[test]

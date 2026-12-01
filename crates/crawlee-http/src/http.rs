@@ -785,6 +785,11 @@ impl Middleware<BasicContext> for HttpPipeline {
         self.options.navigation_timeout
     }
 
+    /// `HTTP_OPTIMIZED_CONCURRENCY_SYSTEM_OPTIONS`.
+    fn default_concurrency(&self) -> Option<ConcurrencyOptions> {
+        Some(ConcurrencyOptions::http_optimized())
+    }
+
     async fn run(&self, mut ctx: BasicContext) -> anyhow::Result<HttpContext> {
         // Nothing is fetched: the hooks and the navigation are skipped, and the handler gets a
         // context without a response (`skipNavigation`).
@@ -932,7 +937,6 @@ impl HttpCrawler {
 
     pub fn builder_with_options(options: HttpCrawlerOptions) -> BasicCrawlerBuilder<HttpPipeline> {
         BasicCrawlerBuilder::with_pipeline(HttpPipeline::new(options))
-            .concurrency_options(ConcurrencyOptions::http_optimized())
     }
 }
 

@@ -6,11 +6,14 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use crawlee_core::recoverable_state::{BoxError, PersistedState};
+use crawlee_core::Services;
+use crawlee_core::errors::StorageResult;
+use crawlee_core::recoverable_state::{BoxError, PersistedState, RecoverableState, WeakState};
 use crawlee_core::storage::backend::StorageIdentifier;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::de::DeserializeOwned;
@@ -48,6 +51,11 @@ pub struct Statistics {
     min_millis: AtomicU64,
     max_millis: AtomicU64,
     detail: Mutex<Detail>,
+    /// Saves and restores the statistics, from the first [`start_capturing`](Self::start_capturing).
+    persistence: Mutex<Option<RecoverableState<WeakState<Statistics>>>>,
+    /// Between [`start_capturing`](Self::start_capturing) and
+    /// [`stop_capturing`](Self::stop_capturing).
+    capturing: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -275,6 +283,69 @@ impl Statistics {
             min_millis: AtomicU64::new(u64::MAX),
             max_millis: AtomicU64::new(0),
             detail: Mutex::new(Detail::default()),
+            persistence: Mutex::new(None),
+            capturing: AtomicBool::new(false),
+        }
+    }
+
+    /// Starts a run's capture (`startCapturing`): restores the saved record the first time, saves
+    /// the statistics on every `PersistState` event of `services`, and marks the start. Fails
+    /// while the instance is already capturing, such as for another crawler running at once,
+    /// whose capture this one would orphan, as in JS.
+    pub async fn start_capturing(self: &Arc<Self>, services: &Services) -> anyhow::Result<()> {
+        if self.capturing.swap(true, Ordering::AcqRel) {
+            anyhow::bail!("Statistics::start_capturing() was already called - this instance is already capturing.");
+        }
+        let state = self
+            .persistence
+            .lock()
+            .get_or_insert_with(|| {
+                RecoverableState::in_store(
+                    services,
+                    self.key_value_store.clone(),
+                    self.persist_state_key(),
+                    Arc::new(WeakState::new(self)),
+                    self.persistence_enabled,
+                )
+            })
+            .clone();
+        if let Err(err) = state.initialize().await {
+            self.capturing.store(false, Ordering::Release);
+            return Err(err.into());
+        }
+        // After the load, so that a restored record keeps the start of the run it belongs to.
+        self.start();
+        Ok(())
+    }
+
+    /// Ends the capture (`stopCapturing`): marks the end, unless it was marked already, stops
+    /// saving on events and saves one last time.
+    pub async fn stop_capturing(&self) {
+        if self.times.lock().finished_at.is_none() {
+            self.finish();
+        }
+        let state = self.persistence.lock().clone();
+        if let Some(state) = state {
+            state.teardown().await;
+        }
+        self.capturing.store(false, Ordering::Release);
+    }
+
+    /// Saves the statistics now (`persistState`); nothing to do before the first capture.
+    pub async fn persist_state(&self) -> StorageResult<()> {
+        let state = self.persistence.lock().clone();
+        match state {
+            Some(state) => state.persist().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Deletes the saved record (`resetStore`). Fails while capturing.
+    pub async fn reset_store(&self) -> StorageResult<()> {
+        let state = self.persistence.lock().clone();
+        match state {
+            Some(state) => state.reset_store().await,
+            None => Ok(()),
         }
     }
 
@@ -507,7 +578,8 @@ impl Statistics {
     }
 
     /// Requests that succeeded or failed; skipped ones are not counted (`handledRequestsCount`).
-    pub fn requests_finished(&self) -> u64 {
+    /// Not `requests_finished`: Crawlee for JS 3 used that name for the successes alone.
+    pub fn requests_handled(&self) -> u64 {
         self.requests_succeeded() + self.requests_failed()
     }
 

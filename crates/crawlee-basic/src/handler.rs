@@ -1,5 +1,6 @@
 //! Request handlers, error handlers and the context pipeline.
 
+use crate::autoscaling::ConcurrencyOptions;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -83,6 +84,12 @@ pub trait Middleware<In: Send + 'static>: Send + Sync + 'static {
     fn navigation_timeout(&self) -> Duration {
         Duration::ZERO
     }
+
+    /// The concurrency the crawler's own `ConcurrencySystem` starts from, before the crawler's
+    /// shortcuts (`createDefaultConcurrencySystem`): `None` for the defaults of a `BasicCrawler`.
+    fn default_concurrency(&self) -> Option<ConcurrencyOptions> {
+        None
+    }
 }
 
 /// The empty pipeline.
@@ -116,6 +123,11 @@ where
 
     fn navigation_timeout(&self) -> Duration {
         self.0.navigation_timeout() + self.1.navigation_timeout()
+    }
+
+    /// The later step's, else the earlier step's.
+    fn default_concurrency(&self) -> Option<ConcurrencyOptions> {
+        self.1.default_concurrency().or_else(|| self.0.default_concurrency())
     }
 }
 
