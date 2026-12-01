@@ -45,5 +45,5 @@ pub use crate::session::{
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};
-pub use crate::statistics::{FinalStatistics, Statistics};
+pub use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
 pub use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};

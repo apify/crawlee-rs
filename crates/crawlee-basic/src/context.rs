@@ -29,7 +29,7 @@ use crate::proxy::ProxyInfo;
 use crate::robots::RobotsCache;
 use crate::send_request::SendRequestOptions;
 use crate::session::Session;
-use crate::statistics::Statistics;
+use crate::statistics::StatisticsRecorder;
 use crate::timeout::{TimeoutExtensions, TimeoutWindow};
 
 /// Timeout of `send_request` from handlers, unless a call sets its own (`timeoutMillis`): 30 s,
@@ -43,7 +43,7 @@ pub struct CrawlerShared {
     pub dataset: Dataset,
     pub key_value_store: KeyValueStore,
     pub http_client: Arc<dyn HttpClient>,
-    pub statistics: Arc<Statistics>,
+    pub statistics: Arc<dyn StatisticsRecorder>,
     pub max_crawl_depth: Option<u32>,
     /// Caps what is added too (`maxRequestsPerCrawl`).
     pub max_requests_per_crawl: Option<u64>,
@@ -395,7 +395,7 @@ impl BasicContext {
         &self.scope.shared.services
     }
 
-    pub fn statistics(&self) -> &Statistics {
+    pub fn statistics(&self) -> &Arc<dyn StatisticsRecorder> {
         &self.scope.shared.statistics
     }
 

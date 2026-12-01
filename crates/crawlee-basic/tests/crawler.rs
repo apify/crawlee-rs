@@ -561,14 +561,6 @@ async fn statistics_are_saved_where_and_if_their_options_say() {
     crawler.run(["https://a.dev/"]).await.unwrap();
     let default_store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     assert!(default_store.get_value::<Value>(&statistics.persist_state_key()).await.unwrap().is_none());
-
-    // The crawler's own statistics are logged as JS logs them.
-    let crawler = BasicCrawler::builder()
-        .services(self::services())
-        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
-        .build()
-        .unwrap();
-    assert_eq!(crawler.statistics().log_message(), "BasicCrawler request statistics:");
 }
 
 #[tokio::test]
@@ -2142,7 +2134,7 @@ async fn keep_alive_waits_for_more_requests_until_stopped() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(!run.is_finished(), "an empty queue does not end the run");
     crawler.add_requests(["https://a.dev/late"]).await.unwrap();
-    while crawler.statistics().requests_succeeded() == 0 {
+    while crawler.statistics().snapshot().requests_succeeded == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     crawler.stop(Some("done"));
@@ -3322,4 +3314,86 @@ async fn a_concurrency_governor_of_ones_own_is_booked_against() {
         let id = pair[0].strip_prefix("start governed/").expect("booked for the crawler's id");
         assert_eq!(pair[1], format!("end governed/{id}"), "each start is ended");
     }
+}
+
+/// Records what the crawler tells its statistics: a recorder of one's own (`IStatistics`).
+#[derive(Default)]
+struct RecordingStatistics {
+    events: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl crawlee_basic::StatisticsRecorder for RecordingStatistics {
+    fn record_request_start(&self, id: &str) {
+        self.events.lock().push(format!("start {id}"));
+    }
+    fn record_request_success(&self, id: &str, retry_count: u32) {
+        self.events.lock().push(format!("success {id} {retry_count}"));
+    }
+    fn record_request_failure(&self, id: &str, retry_count: u32) {
+        self.events.lock().push(format!("failure {id} {retry_count}"));
+    }
+    fn discard_request_record(&self, id: &str) {
+        self.events.lock().push(format!("discard {id}"));
+    }
+    fn register_status_code(&self, _status: u16) {}
+    fn add_error(&self, message: &str) -> bool {
+        self.events.lock().push(format!("error {message}"));
+        true
+    }
+    fn add_retry_error(&self, message: &str) -> bool {
+        self.events.lock().push(format!("retry error {message}"));
+        true
+    }
+    fn snapshot(&self) -> crawlee_basic::FinalStatistics {
+        crawlee_basic::FinalStatistics::default()
+    }
+    fn requests_handled(&self) -> u64 {
+        0
+    }
+    async fn start_capturing(self: Arc<Self>, _services: &Services) -> anyhow::Result<()> {
+        self.events.lock().push("capture".into());
+        Ok(())
+    }
+    async fn stop_capturing(&self) {
+        self.events.lock().push("stop".into());
+    }
+}
+
+#[tokio::test]
+async fn a_statistics_recorder_of_ones_own_is_told_about_every_request() {
+    let statistics = Arc::new(RecordingStatistics::default());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .statistics(statistics.clone())
+        .max_concurrency(1)
+        .max_request_retries(1)
+        .request_handler(|ctx: BasicContext| async move {
+            match ctx.request().url.as_str() {
+                "https://a.dev/skip" => Err(ctx.skip_request(None)),
+                "https://a.dev/fail" => anyhow::bail!("boom"),
+                _ => Ok(()),
+            }
+        })
+        .build()
+        .unwrap();
+    let ok = Request::builder("https://a.dev/ok").unique_key("ok").build().unwrap();
+    let skip = Request::builder("https://a.dev/skip").unique_key("skip").build().unwrap();
+    let fail = Request::builder("https://a.dev/fail").unique_key("fail").build().unwrap();
+    crawler.run([ok, skip, fail]).await.unwrap();
+
+    let events = statistics.events.lock().clone();
+    assert_eq!(events.first().map(String::as_str), Some("capture"));
+    assert_eq!(events.last().map(String::as_str), Some("stop"));
+    let id = |unique_key: &str| crawlee_core::request::unique_key_to_request_id(unique_key);
+    for expected in [
+        format!("success {} 0", id("ok")),
+        format!("discard {}", id("skip")),
+        "retry error boom".to_owned(),
+        "error boom".to_owned(),
+        format!("failure {} 1", id("fail")),
+    ] {
+        assert!(events.contains(&expected), "{expected} in {events:?}");
+    }
+    assert_eq!(events.iter().filter(|event| event.starts_with("start ")).count(), 4, "{events:?}");
 }

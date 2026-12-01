@@ -3,7 +3,7 @@
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use futures::FutureExt as _;
 use tokio::sync::{Notify, OnceCell};
@@ -35,7 +35,7 @@ use crate::handler::{BoxFuture, ErrorHandler, Identity, Middleware, RequestHandl
 use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
 use crate::session::{Session, SessionPool, SessionPoolOptions, SessionSource};
-use crate::statistics::{FinalStatistics, Statistics};
+use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
@@ -95,6 +95,11 @@ async fn capture_error_snapshot(
     if let Ok(Some(url)) = store.get_public_url(&key).await {
         shared.statistics.set_error_snapshot(retry, message, url);
     }
+}
+
+/// The id a request is recorded under in the statistics (`request.id || request.uniqueKey`).
+fn statistics_id(request: &Request) -> &str {
+    request.id.as_deref().unwrap_or(&request.unique_key)
 }
 
 /// A session source given to the builder, with the `SessionPool` it is, if it is one.
@@ -300,8 +305,11 @@ struct Inner<P: Middleware<BasicContext>> {
     session_pool: Option<Arc<SessionPool>>,
     /// The session pool was built by the crawler, not supplied.
     owns_session_pool: bool,
-    statistics: Arc<Statistics>,
-    owns_statistics: bool,
+    /// What the crawler records its requests in: its own statistics, or the recorder supplied.
+    statistics: Arc<dyn StatisticsRecorder>,
+    /// The statistics the crawler built, which it resets when it runs again; `None` for supplied
+    /// ones.
+    owned_statistics: Option<Arc<Statistics>>,
     /// A supplied concurrency system; otherwise one is built for every run.
     injected_concurrency: Option<Arc<dyn ConcurrencyGovernor>>,
     /// What the crawler's own concurrency system is built from: the pipeline's default with the
@@ -368,7 +376,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Option<Arc<dyn HttpClient>>,
     proxies: Option<Arc<dyn ProxySource>>,
-    statistics: Option<Arc<Statistics>>,
+    statistics: Option<Arc<dyn StatisticsRecorder>>,
     session_pool: Option<SuppliedSessions>,
     concurrency_system: Option<Arc<dyn ConcurrencyGovernor>>,
 }
@@ -464,9 +472,10 @@ where
         self
     }
 
-    /// Statistics to record into instead of the crawler's own (`statistics`). Unlike the crawler's
-    /// own, they are not reset when the crawler runs again.
-    pub fn statistics(mut self, statistics: Arc<Statistics>) -> Self {
+    /// What to record the requests in instead of statistics of the crawler's own (`statistics`):
+    /// a [`Statistics`], or any [`StatisticsRecorder`]. Unlike the crawler's own, they are not
+    /// reset when the crawler runs again.
+    pub fn statistics<S: StatisticsRecorder>(mut self, statistics: Arc<S>) -> Self {
         self.statistics = Some(statistics);
         self
     }
@@ -656,11 +665,14 @@ where
             let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), self.proxies));
             (pool.clone(), Some(pool))
         });
-        let owns_statistics = self.statistics.is_none();
-        let statistics = self.statistics.unwrap_or_else(|| {
-            let message = format!("{} request statistics:", crawler_name::<P::Out>());
-            Arc::new(Statistics::with_id(id.clone()).with_log_message(message))
-        });
+        let (statistics, owned_statistics): (Arc<dyn StatisticsRecorder>, _) = match self.statistics {
+            Some(statistics) => (statistics, None),
+            None => {
+                let message = format!("{} request statistics:", crawler_name::<P::Out>());
+                let statistics = Arc::new(Statistics::with_id(id.clone()).with_log_message(message));
+                (statistics.clone(), Some(statistics))
+            }
+        };
         Ok(BasicCrawler {
             inner: Arc::new(Inner {
                 pipeline: self.pipeline,
@@ -682,7 +694,7 @@ where
                 session_pool,
                 owns_session_pool,
                 statistics,
-                owns_statistics,
+                owned_statistics,
                 injected_concurrency: self.concurrency_system,
                 concurrency_options,
                 concurrency: parking_lot::Mutex::new(None),
@@ -819,7 +831,8 @@ where
         Ok(result)
     }
 
-    pub fn statistics(&self) -> &Statistics {
+    /// What the crawler records its requests in (`statistics`).
+    pub fn statistics(&self) -> &Arc<dyn StatisticsRecorder> {
         &self.inner.statistics
     }
 
@@ -994,32 +1007,6 @@ where
         })
     }
 
-    /// Logs the statistics on their log interval until the returned task is aborted
-    /// (`logIntervalSecs`), with their log message.
-    fn spawn_statistics_logger(&self) -> tokio::task::JoinHandle<()> {
-        let statistics = self.inner.statistics.clone();
-        let message = statistics.log_message().to_owned();
-        tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(statistics.log_interval().max(Duration::from_millis(1)));
-            ticker.tick().await;
-            loop {
-                ticker.tick().await;
-                let stats = statistics.snapshot();
-                tracing::info!(
-                    request_avg_failed_duration_millis = stats.request_avg_failed_duration_millis,
-                    request_avg_succeeded_duration_millis = stats.request_avg_succeeded_duration_millis,
-                    requests_succeeded_per_minute = stats.requests_succeeded_per_minute,
-                    requests_failed_per_minute = stats.requests_failed_per_minute,
-                    request_total_duration_millis = stats.request_total_duration_millis,
-                    requests_total = stats.requests_total,
-                    crawler_runtime_millis = stats.crawler_runtime_millis,
-                    retry_histogram = ?stats.retry_histogram,
-                    "{message}"
-                );
-            }
-        })
-    }
-
     pub async fn dataset(&self) -> anyhow::Result<Dataset> {
         Ok(self.shared().await?.dataset.clone())
     }
@@ -1181,9 +1168,9 @@ where
         let started = async {
             if inner.has_finished_before.load(Ordering::Acquire) {
                 // Only what the crawler built starts over; what was supplied keeps its state.
-                if inner.owns_statistics {
-                    PersistedState::reset(&*inner.statistics);
-                    inner.statistics.reset_store().await?;
+                if let Some(statistics) = &inner.owned_statistics {
+                    PersistedState::reset(&**statistics);
+                    statistics.reset_store().await?;
                 }
                 if let Some(pool) = inner.session_pool.as_ref().filter(|_| inner.owns_session_pool) {
                     PersistedState::reset(&**pool);
@@ -1197,7 +1184,7 @@ where
             // Loads the state of a previous run, if the crawl is resuming. A pool or statistics
             // another crawler uses as well are set up once (a second capture of the same
             // statistics at once fails, as in JS).
-            inner.statistics.start_capturing(&inner.services).await?;
+            inner.statistics.clone().start_capturing(&inner.services).await?;
             capturing.store(true, Ordering::Release);
             if let Some(pool) = &inner.session_pool {
                 pool.initialize(&inner.services).await?;
@@ -1253,7 +1240,6 @@ where
             "Starting the crawler."
         );
         let status_logger = self.spawn_status_logger(shared.clone(), concurrency.clone());
-        let statistics_logger = self.spawn_statistics_logger();
         self.set_status_message("Starting the crawler.", StatusLevel::Info, false);
 
         let pause_listeners = [EventKind::Migrating, EventKind::Aborting].map(|kind| {
@@ -1279,8 +1265,6 @@ where
 
         let mut result = self.task_loop(&shared, &run).await;
         sigint_handler.abort();
-        statistics_logger.abort();
-        inner.statistics.finish();
         for id in pause_listeners {
             events.off(id);
         }
@@ -1601,7 +1585,7 @@ where
 
     /// Processes one request. Returns `Err` only for errors that must stop the crawl.
     async fn process_request(&self, shared: Arc<CrawlerShared>, request: Request) -> anyhow::Result<()> {
-        let started = Instant::now();
+        shared.statistics.record_request_start(statistics_id(&request));
         let internal_timeout = self.internal_timeout();
 
         if !shared.is_allowed_by_robots(&request.url).await {
@@ -1615,7 +1599,7 @@ where
                 Ok(()) => Ok(()),
                 Err(failed) => {
                     let (request, err) = *failed;
-                    self.handle_request_failure(&shared, None, request, err, started).await
+                    self.handle_request_failure(&shared, None, request, err).await
                 }
             };
         }
@@ -1628,7 +1612,7 @@ where
         .await
         {
             Ok(session) => session,
-            Err(err) => return self.handle_request_failure(&shared, None, request, err, started).await,
+            Err(err) => return self.handle_request_failure(&shared, None, request, err).await,
         };
         let scope = RequestScope::new(shared.clone(), Some(session.clone()));
         scope.transaction.set_commit_timeout(internal_timeout);
@@ -1701,10 +1685,10 @@ where
         let outcome = match result {
             Ok(()) => {
                 session.mark_good();
-                shared.statistics.record_success(started.elapsed(), request.retry_count);
+                shared.statistics.record_request_success(statistics_id(&request), request.retry_count);
                 Ok(())
             }
-            Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err, started).await,
+            Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err).await,
         };
         // After the error handlers have seen the context, as the cleanups of the context
         // pipeline in Crawlee for JS.
@@ -1764,7 +1748,6 @@ where
         attempt: Option<&RequestScope>,
         request: Request,
         err: anyhow::Error,
-        started: Instant,
     ) -> anyhow::Result<()> {
         let (request, err) = match skip_of(&err) {
             Some((reason, message)) => {
@@ -1776,7 +1759,7 @@ where
             }
             None => (request, err),
         };
-        self.run_error_handler(shared, attempt, request, err, started).await
+        self.run_error_handler(shared, attempt, request, err).await
     }
 
     /// Settles a skipped request: reports it, then marks it as handled (`trySkipRequest`).
@@ -1788,6 +1771,8 @@ where
     ) -> Result<(), Box<(Request, anyhow::Error)>> {
         let internal_timeout = self.internal_timeout();
         let mut request = skipped.request.clone();
+        // Neither succeeded nor failed (`discardRequestRecord`).
+        shared.statistics.discard_request_record(statistics_id(&request));
         let description = format!("{} ({})", request.url, request.id.as_deref().unwrap_or_default());
         if tokio::time::timeout(internal_timeout, shared.handle_skipped_request(skipped)).await.is_err() {
             let message = format!(
@@ -1829,7 +1814,6 @@ where
         attempt: Option<&RequestScope>,
         mut request: Request,
         err: anyhow::Error,
-        started: Instant,
     ) -> anyhow::Result<()> {
         let internal_timeout = self.internal_timeout();
         let kind = ErrorKind::of(&err);
@@ -1839,7 +1823,7 @@ where
         request.set_state(RequestState::ErrorHandler);
         let handled = tokio::time::timeout(
             internal_timeout,
-            self.request_function_error_handler(shared, attempt, &mut request, err, kind, started),
+            self.request_function_error_handler(shared, attempt, &mut request, err, kind),
         )
         .await;
         let timed_out = handled.is_err();
@@ -1902,7 +1886,6 @@ where
         request: &mut Request,
         error: anyhow::Error,
         kind: ErrorKind,
-        started: Instant,
     ) -> anyhow::Result<()> {
         let manager = &shared.request_manager;
         let session = attempt.and_then(|attempt| attempt.session.as_ref());
@@ -1924,7 +1907,7 @@ where
         let error = Arc::new(error);
 
         if self.can_be_retried(request, kind) {
-            if shared.statistics.record_retry(&message) {
+            if shared.statistics.add_retry_error(&message) {
                 capture_error_snapshot(shared, attempt, &error, &message, true).await;
             }
             if let Some(handler) = &self.inner.error_handler
@@ -1974,11 +1957,11 @@ where
         {
             session.retire();
         }
-        if shared.statistics.record_error(&message) {
+        if shared.statistics.add_error(&message) {
             capture_error_snapshot(shared, attempt, &error, &message, false).await;
         }
         manager.mark_request_as_handled(request).await?;
-        shared.statistics.record_failure(started.elapsed(), request.retry_count);
+        shared.statistics.record_request_failure(statistics_id(request), request.retry_count);
         tracing::error!("Request failed and reached maximum retries. {message}");
 
         if let Some(handler) = &self.inner.failed_request_handler
@@ -2344,6 +2327,18 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The crawler's own statistics are logged as JS logs them.
+    #[test]
+    fn its_own_statistics_have_the_log_message_of_js() {
+        let crawler = BasicCrawler::builder()
+            .services(crawlee_core::Services::in_memory())
+            .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+            .build()
+            .unwrap();
+        let statistics = crawler.inner.owned_statistics.as_ref().unwrap();
+        assert_eq!(statistics.log_message(), "BasicCrawler request statistics:");
+    }
 
     #[test]
     fn error_snapshot_keys_have_the_format_of_js() {
