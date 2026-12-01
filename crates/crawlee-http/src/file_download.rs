@@ -118,7 +118,6 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
             timeout: None,
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            max_body_size: None,
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
         };
         let StreamingResponse { status, headers, url, body, .. } =

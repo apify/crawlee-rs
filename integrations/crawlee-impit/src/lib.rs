@@ -42,12 +42,21 @@ use crawlee_http_client::{
     StreamingResponse, Transport, TransportOptions,
 };
 
-/// The browser impit impersonates: a family (its newest version) or a version.
+/// The browser impit impersonates: a family or a version, with the names of impit's `Browser`.
+///
+/// `Chrome` and `Firefox` are the newest versions a session's fingerprint picks from (Chrome 142,
+/// Firefox 144), where impit's own plain names are older ones (see allowed-differences.md).
+/// `Safari` is `Ios18`, and `OkHttp` is `OkHttp4`, as in impit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Browser {
     Chrome,
     Firefox,
     Safari,
+    Ios18,
+    OkHttp,
+    OkHttp3,
+    OkHttp4,
+    OkHttp5,
     Chrome100,
     Chrome101,
     Chrome104,
@@ -59,6 +68,7 @@ pub enum Browser {
     Chrome131,
     Chrome136,
     Chrome142,
+    Chrome151,
     Firefox128,
     Firefox133,
     Firefox135,
@@ -87,7 +97,11 @@ impl Browser {
         match self {
             Browser::Chrome | Browser::Chrome142 => fingerprints::chrome_142::fingerprint(),
             Browser::Firefox | Browser::Firefox144 => fingerprints::firefox_144::fingerprint(),
-            Browser::Safari => fingerprints::ios_18::fingerprint(),
+            Browser::Safari | Browser::Ios18 => fingerprints::ios_18::fingerprint(),
+            Browser::OkHttp | Browser::OkHttp4 => fingerprints::okhttp4::fingerprint(),
+            Browser::OkHttp3 => fingerprints::okhttp3::fingerprint(),
+            Browser::OkHttp5 => fingerprints::okhttp5::fingerprint(),
+            Browser::Chrome151 => fingerprints::chrome_151::fingerprint(),
             Browser::Chrome100 => fingerprints::chrome_100::fingerprint(),
             Browser::Chrome101 => fingerprints::chrome_101::fingerprint(),
             Browser::Chrome104 => fingerprints::chrome_104::fingerprint(),
@@ -252,10 +266,11 @@ impl ImpitTransport {
         ImpitTransport { browser: Some(browser), ..Self::new() }
     }
 
-    /// How many clients to keep: 10 by default, as in Crawlee for JS. A crawler that gives each
-    /// attempt a proxy session of its own needs about as many as it runs requests at once, or the
-    /// requests of an attempt open new connections when its client was evicted in between.
-    /// [`release_proxy`](Transport::release_proxy) still drops the clients of finished attempts.
+    /// How many clients to keep (extra): 10 by default, as in Crawlee for JS. A crawler whose
+    /// attempts each have a proxy session of their own needs about as many as it runs requests
+    /// at once, or the requests of an attempt open new connections when its client was evicted
+    /// in between. [`release_proxy`](Transport::release_proxy) drops the clients of a proxy that
+    /// is done.
     pub fn with_max_cached_clients(self, max: usize) -> Self {
         self.clients.lock().capacity = max.max(1);
         self
@@ -407,9 +422,7 @@ impl Transport for ImpitTransport {
     }
 
     async fn fetch(&self, request: HttpRequest, options: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
-        let mut response = self.fetch_streaming(request, options).await?;
-        response.body.set_max_size(options.max_body_size);
-        response.into_response().await
+        self.fetch_streaming(request, options).await?.into_response().await
     }
 
     async fn fetch_streaming(
@@ -482,6 +495,22 @@ mod tests {
         }
         assert_eq!(transport.browser_for(Some(&Arc::new(SessionFingerprint::default()))), None);
         assert_eq!(transport.browser_for(None), None);
+    }
+
+    /// Every browser name of impit is available; the aliases resolve as impit's do, except the
+    /// plain `Chrome` and `Firefox` (the newest versions sessions pick from).
+    #[test]
+    fn browser_names_resolve_like_impit() {
+        let version = |browser: Browser| {
+            let fingerprint = browser.fingerprint();
+            format!("{} {}", fingerprint.name, fingerprint.version)
+        };
+        assert_eq!(version(Browser::Safari), version(Browser::Ios18));
+        assert_eq!(version(Browser::OkHttp), version(Browser::OkHttp4));
+        assert_ne!(version(Browser::OkHttp3), version(Browser::OkHttp5));
+        assert_eq!(version(Browser::Chrome), version(Browser::Chrome142));
+        assert_eq!(version(Browser::Firefox), version(Browser::Firefox144));
+        assert_ne!(version(Browser::Chrome151), version(Browser::Chrome142));
     }
 
     /// A browser set on the transport wins over the session's fingerprint (crawlee#4262).

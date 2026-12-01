@@ -34,7 +34,7 @@ use crate::errors::{
 use crate::handler::{BoxFuture, ErrorHandler, Identity, Middleware, RequestHandler};
 use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
-use crate::session::{Session, SessionPool, SessionPoolOptions};
+use crate::session::{Session, SessionPool, SessionPoolOptions, SessionSource};
 use crate::statistics::{FinalStatistics, Statistics};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
@@ -97,20 +97,8 @@ async fn capture_error_snapshot(
     }
 }
 
-/// Releases the session-specific proxy of a session nothing will use again, once the attempt
-/// (with its error handlers) is over, however it ends.
-struct ReleaseProxy {
-    client: Arc<dyn HttpClient>,
-    session: Arc<Session>,
-}
-
-impl Drop for ReleaseProxy {
-    fn drop(&mut self) {
-        if let Some(proxy) = self.session.proxy_info().filter(|proxy| proxy.session_specific) {
-            self.client.release_proxy(&proxy.url);
-        }
-    }
-}
+/// A session source given to the builder, with the `SessionPool` it is, if it is one.
+type SuppliedSessions = (Arc<dyn SessionSource>, Option<Arc<SessionPool>>);
 
 /// How long a migration or abort waits for running requests (`SAFE_MIGRATION_WAIT_MILLIS`).
 const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
@@ -141,13 +129,6 @@ pub struct CrawlerOptions {
     pub max_crawl_depth: Option<u32>,
     /// Timeout of the request handler alone (`requestHandlerTimeoutSecs`).
     pub request_handler_timeout: Duration,
-    /// Timeout of `send_request` calls made from handlers.
-    pub send_request_timeout: Duration,
-    pub session_pool: SessionPoolOptions,
-    /// Keep sessions and reuse them across requests (`useSessionPool`, default `true`). Without a
-    /// pool, every attempt gets a session of its own: a new proxy and no cookies of other
-    /// requests, as residential proxies, which do not keep their IP for long, are often used.
-    pub use_session_pool: bool,
     /// Identifies the crawler in its persisted state (`CRAWLEE_CRAWLER_STATISTICS_{id}`,
     /// `CRAWLEE_STATE_{id}`) and in status messages. Defaults to the crawler's instantiation
     /// index in the process: `"0"` for the first one.
@@ -218,9 +199,6 @@ impl Default for CrawlerOptions {
             max_requests_per_crawl: None,
             max_crawl_depth: None,
             request_handler_timeout: Duration::from_secs(60),
-            send_request_timeout: Duration::from_secs(30),
-            session_pool: SessionPoolOptions::default(),
-            use_session_pool: true,
             id: None,
             status_message_interval: Duration::from_secs(10),
             respect_robots_txt: None,
@@ -306,13 +284,16 @@ struct Inner<P: Middleware<BasicContext>> {
     request_manager: Option<Arc<dyn RequestManager>>,
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Arc<dyn HttpClient>,
-    session_pool: Arc<SessionPool>,
+    /// Where the sessions come from: the crawler's own pool, or the source supplied.
+    sessions: Arc<dyn SessionSource>,
+    /// The `SessionPool` among them, whose state is saved: not there for another source.
+    session_pool: Option<Arc<SessionPool>>,
     /// The session pool was built by the crawler, not supplied.
     owns_session_pool: bool,
     statistics: Arc<Statistics>,
     owns_statistics: bool,
     statistics_state: RecoverableState<Statistics>,
-    session_pool_state: RecoverableState<SessionPool>,
+    session_pool_state: Option<RecoverableState<SessionPool>>,
     /// A supplied concurrency system; otherwise one is built for every run.
     injected_concurrency: Option<Arc<ConcurrencySystem>>,
     /// The concurrency system of the last run.
@@ -377,7 +358,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     http_client: Option<Arc<dyn HttpClient>>,
     proxies: Option<Arc<dyn ProxySource>>,
     statistics: Option<Arc<Statistics>>,
-    session_pool: Option<Arc<SessionPool>>,
+    session_pool: Option<SuppliedSessions>,
     concurrency_system: Option<Arc<ConcurrencySystem>>,
     /// A concurrency shortcut was set, which conflicts with a supplied concurrency system.
     concurrency_shortcuts: bool,
@@ -482,11 +463,14 @@ where
         self
     }
 
-    /// A session pool to take sessions from instead of the crawler's own (`sessionPool`). Its
-    /// sessions keep their proxies: [`proxy_configuration`](Self::proxy_configuration) does not
-    /// apply to it. Unlike the crawler's own, it is not reset when the crawler runs again.
-    pub fn session_pool(mut self, pool: Arc<SessionPool>) -> Self {
-        self.session_pool = Some(pool);
+    /// Where to take sessions from instead of the crawler's own pool (`sessionPool`): a
+    /// [`SessionPool`], or any [`SessionSource`], such as one that makes a new session for every
+    /// request to go without a pool. Its sessions keep their proxies:
+    /// [`proxy_configuration`](Self::proxy_configuration) does not apply to it. Unlike the
+    /// crawler's own, it is not reset when the crawler runs again.
+    pub fn session_pool<S: SessionSource>(mut self, pool: Arc<S>) -> Self {
+        let concrete = (pool.clone() as Arc<dyn std::any::Any + Send + Sync>).downcast::<SessionPool>().ok();
+        self.session_pool = Some((pool, concrete));
         self
     }
 
@@ -522,14 +506,6 @@ where
     pub fn desired_concurrency(mut self, desired_concurrency: usize) -> Self {
         self.concurrency_shortcuts = true;
         self.options.concurrency.desired_concurrency = Some(desired_concurrency);
-        self
-    }
-
-    /// A fixed concurrency: `min_concurrency = max_concurrency = concurrency`.
-    pub fn fixed_concurrency(mut self, concurrency: usize) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.min_concurrency = concurrency;
-        self.options.concurrency.max_concurrency = concurrency;
         self
     }
 
@@ -588,17 +564,6 @@ where
     /// See [`CrawlerOptions::id`].
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.options.id = Some(id.into());
-        self
-    }
-
-    pub fn session_pool_options(mut self, options: SessionPoolOptions) -> Self {
-        self.options.session_pool = options;
-        self
-    }
-
-    /// See [`CrawlerOptions::use_session_pool`].
-    pub fn use_session_pool(mut self, use_session_pool: bool) -> Self {
-        self.options.use_session_pool = use_session_pool;
         self
     }
 
@@ -663,9 +628,10 @@ where
             );
         }
         let owns_session_pool = self.session_pool.is_none();
-        let session_pool = self
-            .session_pool
-            .unwrap_or_else(|| Arc::new(SessionPool::new(self.options.session_pool.clone(), self.proxies)));
+        let (sessions, session_pool) = self.session_pool.unwrap_or_else(|| {
+            let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), self.proxies));
+            (pool.clone(), Some(pool))
+        });
         let owns_statistics = self.statistics.is_none();
         let statistics = self.statistics.unwrap_or_else(|| {
             let message = format!("{} request statistics:", crawler_name::<P::Out>());
@@ -678,13 +644,15 @@ where
             statistics.clone(),
             statistics.persistence_enabled(),
         );
-        let session_pool_state = RecoverableState::in_store(
-            &services,
-            session_pool.persist_state_store(),
-            session_pool.persist_state_key(),
-            session_pool.clone(),
-            session_pool.persistence_enabled(),
-        );
+        let session_pool_state = session_pool.as_ref().map(|pool| {
+            RecoverableState::in_store(
+                &services,
+                pool.persist_state_store(),
+                pool.persist_state_key(),
+                pool.clone(),
+                pool.persistence_enabled(),
+            )
+        });
         Ok(BasicCrawler {
             inner: Arc::new(Inner {
                 pipeline: self.pipeline,
@@ -702,6 +670,7 @@ where
                 request_manager: self.request_manager,
                 request_list: self.request_list,
                 http_client: self.http_client.unwrap_or_else(crawlee_http_client::default_client),
+                sessions,
                 session_pool,
                 owns_session_pool,
                 statistics,
@@ -791,7 +760,6 @@ where
                     on_skipped_request: inner.on_skipped_request.clone(),
                     user_data_validator: inner.handler.user_data_validator(),
                     transactional_storage: inner.options.transactional_storage,
-                    send_request_timeout: inner.options.send_request_timeout,
                     requests_added: Notify::new(),
                     state_key: if inner.has_explicit_id {
                         format!("{CRAWLEE_STATE_KEY}_{}", inner.id)
@@ -802,10 +770,11 @@ where
                     resumed: Notify::new(),
                     in_flight: AtomicUsize::new(0),
                     drained: Notify::new(),
-                    robots: inner.options.respect_robots_txt.clone().map(|user_agent| {
-                        RobotsCache::new(user_agent)
-                            .with_sessions(inner.session_pool.clone(), inner.options.use_session_pool)
-                    }),
+                    robots: inner
+                        .options
+                        .respect_robots_txt
+                        .clone()
+                        .map(|user_agent| RobotsCache::new(user_agent).with_sessions(inner.sessions.clone())),
                     warned: Default::default(),
                 }))
             })
@@ -847,8 +816,15 @@ where
         &self.inner.statistics
     }
 
-    pub fn session_pool(&self) -> &SessionPool {
-        &self.inner.session_pool
+    /// Where the crawler takes its sessions from (`sessionPool`).
+    pub fn sessions(&self) -> &Arc<dyn SessionSource> {
+        &self.inner.sessions
+    }
+
+    /// The crawler's `SessionPool`: its own, or the one supplied. `None` when another
+    /// [`SessionSource`] was supplied.
+    pub fn session_pool(&self) -> Option<&SessionPool> {
+        self.inner.session_pool.as_deref()
     }
 
     /// The crawler's id; see [`CrawlerOptions::id`].
@@ -1079,8 +1055,7 @@ where
 
     /// Writes the default dataset to a file, like `crawler.exportData()` in Crawlee for JS, in
     /// the format of the extension (any case): a JSON array (indented by 4 spaces, as JS writes
-    /// it) for `.json`, CSV for `.csv`, and one object per line for `.jsonl`. Returns the number
-    /// of items.
+    /// it) for `.json` and CSV for `.csv`. Returns the number of items.
     pub async fn export_data(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<usize> {
         self.export_data_with_options(path, DatasetExportOptions::default()).await
     }
@@ -1094,11 +1069,8 @@ where
     ) -> anyhow::Result<usize> {
         let path = path.as_ref();
         let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        if !matches!(extension.as_deref(), Some("json" | "csv" | "jsonl")) {
-            anyhow::bail!(
-                "Failed to infer format from the path: '{}'. Supported formats: json, csv, jsonl",
-                path.display()
-            );
+        if !matches!(extension.as_deref(), Some("json" | "csv")) {
+            anyhow::bail!("Failed to infer format from the path: '{}'. Supported formats: json, csv", path.display());
         }
         let items: Vec<serde_json::Value> = self.dataset().await?.export(&options).await?;
 
@@ -1111,15 +1083,7 @@ where
                 out.push(b'\n');
                 String::from_utf8(out)?
             }
-            Some("csv") => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
-            _ => {
-                let mut text = String::new();
-                for item in &items {
-                    text.push_str(&serde_json::to_string(item)?);
-                    text.push('\n');
-                }
-                text
-            }
+            _ => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
         };
 
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -1209,9 +1173,9 @@ where
                     inner.statistics_state.reset();
                     inner.statistics_state.reset_store().await?;
                 }
-                if inner.owns_session_pool {
-                    inner.session_pool_state.reset();
-                    inner.session_pool_state.reset_store().await?;
+                if let Some(state) = inner.session_pool_state.as_ref().filter(|_| inner.owns_session_pool) {
+                    state.reset();
+                    state.reset_store().await?;
                 }
             }
             let shared = self.shared().await?.clone();
@@ -1220,8 +1184,8 @@ where
             }
             // Loads the state of a previous run, if the crawl is resuming.
             inner.statistics_state.initialize().await?;
-            if inner.options.use_session_pool {
-                inner.session_pool_state.initialize().await?;
+            if let Some(state) = &inner.session_pool_state {
+                state.initialize().await?;
             }
             let added = self.add_requests_with_options(requests, options).await?;
             if let Some(rest) = added.wait_for_all_requests_to_be_added {
@@ -1322,8 +1286,8 @@ where
         // Polled in order (`biased`): each teardown stops listening before its first `await`, so
         // `PersistState`, emitted last, does not save the statistics or the sessions a second time.
         let sessions = async {
-            if inner.options.use_session_pool {
-                inner.session_pool_state.teardown().await;
+            if let Some(state) = &inner.session_pool_state {
+                state.teardown().await;
             }
         };
         let others = async {
@@ -1606,17 +1570,10 @@ where
     /// A pinned session the pool does not have (or that is no longer usable) is an error, and so
     /// is a session that could not be created.
     async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<Session>> {
-        if !self.inner.options.use_session_pool {
-            return self.inner.session_pool.detached_session().await;
-        }
-        match request.session_id() {
-            Some(id) => Ok(self
-                .inner
-                .session_pool
-                .get_session_by_id(id)
-                .ok_or_else(|| MissingSessionError { session_id: id.to_owned() })?),
-            None => self.inner.session_pool.get_session().await,
-        }
+        let session = self.inner.sessions.get_session(request.session_id()).await?;
+        // A request with no session id is named "undefined", as in JS.
+        let missing = || MissingSessionError { session_id: request.session_id().unwrap_or("undefined").to_owned() };
+        Ok(session.ok_or_else(missing)?)
     }
 
     /// Processes one request. Returns `Err` only for errors that must stop the crawl.
@@ -1650,9 +1607,6 @@ where
             Ok(session) => session,
             Err(err) => return self.handle_request_failure(&shared, None, request, err, started).await,
         };
-        // Without a session pool, nothing uses the session's proxy after this attempt.
-        let _release_proxy = (!self.inner.options.use_session_pool)
-            .then(|| ReleaseProxy { client: shared.http_client.clone(), session: session.clone() });
         let scope = RequestScope::new(shared.clone(), Some(session.clone()));
         scope.transaction.set_commit_timeout(internal_timeout);
         // Fallback in case the handler leaks its context into a task that outlives it.
@@ -1838,10 +1792,7 @@ where
         )
         .await;
         match marked {
-            Ok(()) => {
-                shared.statistics.record_skipped();
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(err) => Err(Box::new((request, err))),
         }
     }

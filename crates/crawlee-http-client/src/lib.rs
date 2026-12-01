@@ -237,8 +237,6 @@ pub struct SendOptions {
     /// Timeout for the whole request, redirects and body included.
     pub timeout: Option<Duration>,
     pub ignore_tls_errors: bool,
-    /// Responses with larger bodies fail with [`HttpClientError::BodyTooLarge`].
-    pub max_body_size: Option<usize>,
     /// The fingerprint of the session the request is sent for. Clients that impersonate browsers
     /// use it; others ignore it.
     pub fingerprint: Option<Arc<SessionFingerprint>>,
@@ -249,9 +247,6 @@ pub struct SendOptions {
 pub struct TransportOptions {
     pub proxy_url: Option<Url>,
     pub ignore_tls_errors: bool,
-    /// For [`Transport::fetch`]; the body of a [`Transport::fetch_streaming`] response is limited
-    /// by the caller.
-    pub max_body_size: Option<usize>,
     /// See [`SendOptions::fingerprint`].
     pub fingerprint: Option<Arc<SessionFingerprint>>,
 }
@@ -297,8 +292,9 @@ pub trait HttpClient: Send + Sync {
         Ok(self.send_request(request, options).await?.into())
     }
 
-    /// Nothing sends through this proxy anymore (the session of a crawler without a session pool
-    /// finished its attempt): what is kept for it, such as its connections, can go.
+    /// Nothing sends through this proxy anymore (the attempt that had it as its own ended): what
+    /// is kept for it, such as its clients and connections, can go. Clients that keep nothing per
+    /// proxy ignore it.
     fn release_proxy(&self, _proxy_url: &Url) {}
 }
 
@@ -325,17 +321,11 @@ pub trait Transport: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct RedirectingClient<T> {
     transport: T,
-    max_redirects: usize,
 }
 
 impl<T: Transport> RedirectingClient<T> {
     pub fn new(transport: T) -> Self {
-        RedirectingClient { transport, max_redirects: MAX_REDIRECTS }
-    }
-
-    pub fn with_max_redirects(mut self, max_redirects: usize) -> Self {
-        self.max_redirects = max_redirects;
-        self
+        RedirectingClient { transport }
     }
 
     pub fn transport(&self) -> &T {
@@ -351,7 +341,6 @@ impl<T: Transport> RedirectingClient<T> {
         let transport_options = TransportOptions {
             proxy_url: options.proxy_url.clone(),
             ignore_tls_errors: options.ignore_tls_errors,
-            max_body_size: options.max_body_size,
             fingerprint: options.fingerprint.clone(),
         };
 
@@ -372,13 +361,12 @@ impl<T: Transport> RedirectingClient<T> {
                 response.status.is_redirection().then(|| response.header(LOCATION).map(str::to_owned)).flatten();
             let Some(location) = location else {
                 response.redirects = redirects;
-                response.body.set_max_size(options.max_body_size);
                 return Ok(response);
             };
             drain_redirect_body(response.body).await;
 
-            if redirects.len() >= self.max_redirects {
-                return Err(HttpClientError::TooManyRedirects { max: self.max_redirects, url: current.url });
+            if redirects.len() >= MAX_REDIRECTS {
+                return Err(HttpClientError::TooManyRedirects { max: MAX_REDIRECTS, url: current.url });
             }
             let next_url = response.url.join(&location).map_err(|_| HttpClientError::InvalidRedirect {
                 location: location.clone(),

@@ -32,6 +32,10 @@ use crate::session::Session;
 use crate::statistics::Statistics;
 use crate::timeout::{TimeoutExtensions, TimeoutWindow};
 
+/// Timeout of `send_request` from handlers, unless a call sets its own (`timeoutMillis`): 30 s,
+/// the request timeout of impit, the default client of Crawlee for JS.
+pub const SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Everything request tasks of one crawler share.
 pub struct CrawlerShared {
     pub services: Services,
@@ -49,8 +53,6 @@ pub struct CrawlerShared {
     pub(crate) user_data_validator: Option<crate::handler::UserDataValidator>,
     /// `transactionalStorage`.
     pub(crate) transactional_storage: crate::crawler::TransactionalStorage,
-    /// Timeout for `send_request` from handlers.
-    pub send_request_timeout: Duration,
     /// Woken when requests are added, so an idle crawler picks them up immediately.
     pub requests_added: Notify,
     /// Key of [`BasicContext::use_state`]: `CRAWLEE_STATE`, or `CRAWLEE_STATE_{id}` for a crawler
@@ -423,42 +425,16 @@ impl BasicContext {
         Ok(())
     }
 
-    /// Stores a JSON value in the default key-value store once the handler succeeds.
-    pub fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> anyhow::Result<()> {
-        self.scope.transaction.set_value(&self.scope.shared.key_value_store, key, value)?;
-        Ok(())
-    }
-
-    /// The key-value store `id`, opened through the crawler's services (`getKeyValueStore`).
-    /// Write to it with [`set_value_in`](Self::set_value_in) to make the writes part of this
-    /// attempt's transaction; its own methods write right away.
-    pub async fn get_key_value_store(&self, id: &StorageIdentifier) -> anyhow::Result<KeyValueStore> {
-        Ok(self.scope.shared.services.open_key_value_store(id).await?)
-    }
-
-    /// Like [`set_value`](Self::set_value), into another key-value store.
-    pub fn set_value_in<T: Serialize + ?Sized>(
-        &self,
-        store: &KeyValueStore,
-        key: &str,
-        value: &T,
-    ) -> anyhow::Result<()> {
-        self.scope.transaction.set_value(store, key, value)?;
-        Ok(())
-    }
-
-    /// Like [`get_value`](Self::get_value), from another key-value store.
-    pub async fn get_value_from<T: DeserializeOwned>(
-        &self,
-        store: &KeyValueStore,
-        key: &str,
-    ) -> anyhow::Result<Option<T>> {
-        Ok(self.scope.transaction.get_value(store, key).await?)
-    }
-
-    /// Reads a JSON value from the default key-value store, seeing this attempt's own writes.
-    pub async fn get_value<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
-        Ok(self.scope.transaction.get_value(&self.scope.shared.key_value_store, key).await?)
+    /// The key-value store `id` (the crawler's own with [`StorageIdentifier::Default`]), opened
+    /// through the crawler's services, as `getKeyValueStore()` hands it to a handler: its
+    /// [`set_value`](ContextKeyValueStore::set_value) is part of this attempt's transaction, and
+    /// its [`get_value`](ContextKeyValueStore::get_value) sees the attempt's own writes.
+    pub async fn get_key_value_store(&self, id: &StorageIdentifier) -> anyhow::Result<ContextKeyValueStore> {
+        let store = match id {
+            StorageIdentifier::Default => self.scope.shared.key_value_store.clone(),
+            _ => self.scope.shared.services.open_key_value_store(id).await?,
+        };
+        Ok(ContextKeyValueStore { store, scope: self.scope.clone() })
     }
 
     /// Runs `callback` once the commit of this attempt's storage writes was attempted
@@ -558,10 +534,9 @@ impl BasicContext {
         let options = SendOptions {
             proxy_url: self.proxy_info().map(|proxy| proxy.url.clone()),
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
-            timeout: Some(self.scope.shared.send_request_timeout),
+            timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
-            ..Default::default()
         };
         self.scope.shared.http_client.send_request(request, &options).await
     }
@@ -577,11 +552,10 @@ impl BasicContext {
                 .cookie_jar
                 .clone()
                 .or_else(|| self.session().map(|session| session.cookie_jar().clone())),
-            timeout: Some(options.timeout.unwrap_or(self.scope.shared.send_request_timeout)),
+            timeout: Some(options.timeout.unwrap_or(SEND_REQUEST_TIMEOUT)),
             ignore_tls_errors: options.ignore_tls_errors
                 || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
-            ..Default::default()
         };
         Ok(self.scope.shared.http_client.send_request(request, &send_options).await?)
     }
@@ -601,5 +575,57 @@ impl CrawlingContext for BasicContext {
 
     fn basic_mut(&mut self) -> &mut BasicContext {
         self
+    }
+}
+
+/// A key-value store as [`BasicContext::get_key_value_store`] hands it to a handler (the
+/// `getKeyValueStore()` of JS): reads see the attempt's own writes, and writes are part of its
+/// transaction.
+#[derive(Clone)]
+pub struct ContextKeyValueStore {
+    store: KeyValueStore,
+    scope: Arc<RequestScope>,
+}
+
+impl std::fmt::Debug for ContextKeyValueStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextKeyValueStore").finish_non_exhaustive()
+    }
+}
+
+impl ContextKeyValueStore {
+    /// The store itself (for its `id` and `name`, through `get_info`). Its own methods write
+    /// right away, outside the attempt's transaction.
+    pub fn store(&self) -> &KeyValueStore {
+        &self.store
+    }
+
+    /// A value, as [`KeyValueStore::get_value`] reads it, seeing this attempt's own writes.
+    pub async fn get_value<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
+        Ok(self.scope.transaction.get_value(&self.store, key).await?)
+    }
+
+    /// Stores a value as [`KeyValueStore::set_value`] does, when the attempt's transaction is
+    /// committed.
+    pub fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> anyhow::Result<()> {
+        self.scope.transaction.set_value(&self.store, key, value)?;
+        Ok(())
+    }
+
+    /// See [`KeyValueStore::get_auto_saved_value`].
+    pub async fn get_auto_saved_value<T>(
+        &self,
+        key: &str,
+        default: impl Fn() -> T + Send + Sync + 'static,
+    ) -> anyhow::Result<Arc<crawlee_core::SerdeState<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        Ok(self.store.get_auto_saved_value(key, default).await?)
+    }
+
+    /// See [`KeyValueStore::get_public_url`].
+    pub async fn get_public_url(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self.store.get_public_url(key).await?)
     }
 }

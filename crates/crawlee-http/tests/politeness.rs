@@ -171,12 +171,11 @@ async fn robots_txt_is_respected() {
     let site = serve(Some("User-agent: *\nDisallow: /private/\n")).await;
     let crawler = titles_crawler(Services::in_memory()).respect_robots_txt(true).build().unwrap();
     let base = site.base();
-    let stats = crawler.run([format!("{base}/page/start"), format!("{base}/private/direct")]).await.unwrap();
+    crawler.run([format!("{base}/page/start"), format!("{base}/private/direct")]).await.unwrap();
 
     assert_eq!(site.hits("/private/secret"), 0, "a disallowed link is not enqueued");
-    assert_eq!(site.hits("/private/direct"), 0, "a disallowed start URL is skipped");
     // Skipped when added, as `crawler.addRequests()` does, so it is never fetched from the queue.
-    assert_eq!(stats.requests_skipped, 0);
+    assert_eq!(site.hits("/private/direct"), 0, "a disallowed start URL is skipped");
     assert_eq!(site.hits("/page/public"), 1);
     assert_eq!(site.hits("/robots.txt"), 1, "fetched once per origin");
 }

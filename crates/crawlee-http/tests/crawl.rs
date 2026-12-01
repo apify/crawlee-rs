@@ -448,7 +448,10 @@ async fn typed_json_legacy_charsets_and_cookies() {
     let crawler = HtmlCrawler::builder()
         .services(Services::in_memory())
         // One session, so the cookie set by /login is sent to /private.
-        .session_pool_options(SessionPoolOptions { max_pool_size: 1, ..Default::default() })
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(
+            SessionPoolOptions { max_pool_size: 1, ..Default::default() },
+            None,
+        )))
         .max_concurrency(1)
         .max_request_retries(0)
         .request_handler(|ctx: HtmlContext| async move {
@@ -497,7 +500,6 @@ async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strateg
         .unwrap();
     let stats = crawler.run([request]).await.unwrap();
 
-    assert_eq!(stats.requests_skipped, 0);
     assert_eq!(stats.requests_failed, 1);
     assert_eq!(hits.get("/captcha"), 2, "retried once");
 }
@@ -526,7 +528,7 @@ async fn redirect_outside_the_enqueue_strategy_is_skipped() {
     let stats = crawler.run([request]).await.unwrap();
 
     assert_eq!(handled.load(Ordering::SeqCst), 0);
-    assert_eq!(stats.requests_skipped, 1);
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (0, 0), "skipped");
     assert_eq!(hits.get("/page/elsewhere"), 1, "the redirect itself was followed");
 }
 

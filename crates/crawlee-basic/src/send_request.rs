@@ -60,7 +60,7 @@ pub struct SendRequestOptions {
     pub proxy_url: Option<Url>,
     /// Instead of the session's cookie jar.
     pub cookie_jar: Option<Arc<CookieJar>>,
-    /// Instead of the crawler's `send_request_timeout`.
+    /// Instead of [`SEND_REQUEST_TIMEOUT`](crate::context::SEND_REQUEST_TIMEOUT) (`timeoutMillis`).
     pub timeout: Option<Duration>,
     /// Also when the session's proxy does not ask for it.
     pub ignore_tls_errors: bool,
