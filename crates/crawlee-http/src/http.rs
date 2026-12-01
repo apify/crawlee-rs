@@ -859,7 +859,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         }
 
         if (400..=599).contains(&status) {
-            ctx.statistics().record_status_code(status);
+            ctx.statistics().register_status_code(status);
         }
 
         let StreamingResponse { status: status_code, headers, url, body, .. } = response;

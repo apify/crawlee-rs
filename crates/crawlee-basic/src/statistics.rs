@@ -56,6 +56,10 @@ pub struct Statistics {
     /// Between [`start_capturing`](Self::start_capturing) and
     /// [`stop_capturing`](Self::stop_capturing).
     capturing: AtomicBool,
+    /// When each request in progress started its current attempt (`requestsInProgress`).
+    requests_in_progress: Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// Logs the statistics on their log interval while capturing.
+    logger: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Debug, Default)]
@@ -285,6 +289,8 @@ impl Statistics {
             detail: Mutex::new(Detail::default()),
             persistence: Mutex::new(None),
             capturing: AtomicBool::new(false),
+            requests_in_progress: Mutex::default(),
+            logger: Mutex::new(None),
         }
     }
 
@@ -315,12 +321,44 @@ impl Statistics {
         }
         // After the load, so that a restored record keeps the start of the run it belongs to.
         self.start();
+        *self.logger.lock() = Some(self.spawn_logger());
         Ok(())
+    }
+
+    /// Logs the statistics every [`log_interval`](Self::log_interval), with the
+    /// [`log_message`](Self::log_message), until the capture ends.
+    fn spawn_logger(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
+        let statistics = Arc::downgrade(self);
+        let interval = self.log_interval.max(Duration::from_millis(1));
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let Some(statistics) = statistics.upgrade() else { return };
+                let stats = statistics.snapshot();
+                tracing::info!(
+                    request_avg_failed_duration_millis = stats.request_avg_failed_duration_millis,
+                    request_avg_succeeded_duration_millis = stats.request_avg_succeeded_duration_millis,
+                    requests_succeeded_per_minute = stats.requests_succeeded_per_minute,
+                    requests_failed_per_minute = stats.requests_failed_per_minute,
+                    request_total_duration_millis = stats.request_total_duration_millis,
+                    requests_total = stats.requests_total,
+                    crawler_runtime_millis = stats.crawler_runtime_millis,
+                    retry_histogram = ?stats.retry_histogram,
+                    "{}",
+                    statistics.log_message
+                );
+            }
+        })
     }
 
     /// Ends the capture (`stopCapturing`): marks the end, unless it was marked already, stops
     /// saving on events and saves one last time.
     pub async fn stop_capturing(&self) {
+        if let Some(logger) = self.logger.lock().take() {
+            logger.abort();
+        }
         if self.times.lock().finished_at.is_none() {
             self.finish();
         }
@@ -494,6 +532,34 @@ impl Statistics {
     pub fn finish(&self) {
         self.times.lock().finished_at = Some(Utc::now());
     }
+    /// Marks the start of a request's attempt (`recordRequestStart`); its duration is measured
+    /// from here.
+    pub fn record_request_start(&self, id: &str) {
+        self.requests_in_progress.lock().insert(id.to_owned(), std::time::Instant::now());
+    }
+
+    /// Counts a started request as succeeded (`recordRequestSuccess`); nothing for a request that
+    /// was not started.
+    pub fn record_request_success(&self, id: &str, retry_count: u32) {
+        if let Some(started) = self.requests_in_progress.lock().remove(id) {
+            self.record_success(started.elapsed(), retry_count);
+        }
+    }
+
+    /// Counts a started request as failed (`recordRequestFailure`); nothing for a request that was
+    /// not started.
+    pub fn record_request_failure(&self, id: &str, retry_count: u32) {
+        if let Some(started) = self.requests_in_progress.lock().remove(id) {
+            self.record_failure(started.elapsed(), retry_count);
+        }
+    }
+
+    /// Forgets a started request without counting it (`discardRequestRecord`), such as one that
+    /// was skipped.
+    pub fn discard_request_record(&self, id: &str) {
+        self.requests_in_progress.lock().remove(id);
+    }
+
     pub fn record_success(&self, duration: Duration, retry_count: u32) {
         self.succeeded.fetch_add(1, Ordering::Relaxed);
         let ms = millis(duration);
@@ -705,6 +771,114 @@ impl Statistics {
         times.finished_at = finished_at;
         self.restored.store(true, Ordering::Release);
         Ok(())
+    }
+}
+
+/// What a crawler records its requests in (`IStatistics`): [`Statistics`], or an implementation of
+/// one's own. The crawler calls it from its request tasks; a recorder it was given is never
+/// reset by it.
+#[async_trait::async_trait]
+pub trait StatisticsRecorder: Send + Sync + 'static {
+    /// The start of a request's attempt (`recordRequestStart`).
+    fn record_request_start(&self, id: &str);
+    /// A started request succeeded (`recordRequestSuccess`).
+    fn record_request_success(&self, id: &str, retry_count: u32);
+    /// A started request failed for good (`recordRequestFailure`).
+    fn record_request_failure(&self, id: &str, retry_count: u32);
+    /// A started request ended without succeeding or failing, such as a skipped one
+    /// (`discardRequestRecord`).
+    fn discard_request_record(&self, id: &str);
+    /// A response's status code (`registerStatusCode`).
+    fn register_status_code(&self, status: u16);
+    /// A request is about to be retried (`registerRetry`).
+    fn register_retry(&self, _retry_count: u32) {}
+    /// The error of a request that failed for good (`errorTracker.add`); `true` when it is the first
+    /// of its group, which is when an error snapshot is taken.
+    fn add_error(&self, message: &str) -> bool;
+    /// The error of an attempt that will be retried (`errorTrackerRetry.add`); as
+    /// [`add_error`](Self::add_error).
+    fn add_retry_error(&self, message: &str) -> bool;
+    /// Whether the crawler saves a snapshot of the page of an error group's first error
+    /// (`saveErrorSnapshots`).
+    fn save_error_snapshots(&self) -> bool {
+        false
+    }
+    /// The public URL of an error group's snapshot.
+    fn set_error_snapshot(&self, _retry: bool, _message: &str, _url: String) {}
+    /// The statistics so far, with what is derived from them (`state` and `calculate()`).
+    fn snapshot(&self) -> FinalStatistics;
+    /// Requests that succeeded or failed.
+    fn requests_handled(&self) -> u64;
+    /// Starts a run's capture (`startCapturing`).
+    async fn start_capturing(self: Arc<Self>, services: &Services) -> anyhow::Result<()>;
+    /// Ends the capture (`stopCapturing`).
+    async fn stop_capturing(&self);
+    /// Saves the statistics now (`persistState`), for one that saves them.
+    async fn persist_state(&self) -> StorageResult<()> {
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl StatisticsRecorder for Statistics {
+    fn record_request_start(&self, id: &str) {
+        Statistics::record_request_start(self, id);
+    }
+
+    fn record_request_success(&self, id: &str, retry_count: u32) {
+        Statistics::record_request_success(self, id, retry_count);
+    }
+
+    fn record_request_failure(&self, id: &str, retry_count: u32) {
+        Statistics::record_request_failure(self, id, retry_count);
+    }
+
+    fn discard_request_record(&self, id: &str) {
+        Statistics::discard_request_record(self, id);
+    }
+
+    fn register_status_code(&self, status: u16) {
+        self.record_status_code(status);
+    }
+
+    fn register_retry(&self, retry_count: u32) {
+        Statistics::register_retry(self, retry_count);
+    }
+
+    fn add_error(&self, message: &str) -> bool {
+        self.record_error(message)
+    }
+
+    fn add_retry_error(&self, message: &str) -> bool {
+        self.record_retry(message)
+    }
+
+    fn save_error_snapshots(&self) -> bool {
+        Statistics::save_error_snapshots(self)
+    }
+
+    fn set_error_snapshot(&self, retry: bool, message: &str, url: String) {
+        Statistics::set_error_snapshot(self, retry, message, url);
+    }
+
+    fn snapshot(&self) -> FinalStatistics {
+        Statistics::snapshot(self)
+    }
+
+    fn requests_handled(&self) -> u64 {
+        Statistics::requests_handled(self)
+    }
+
+    async fn start_capturing(self: Arc<Self>, services: &Services) -> anyhow::Result<()> {
+        Statistics::start_capturing(&self, services).await
+    }
+
+    async fn stop_capturing(&self) {
+        Statistics::stop_capturing(self).await;
+    }
+
+    async fn persist_state(&self) -> StorageResult<()> {
+        Statistics::persist_state(self).await
     }
 }
 
