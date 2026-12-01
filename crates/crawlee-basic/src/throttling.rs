@@ -35,8 +35,8 @@ use crawlee_core::storage::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
 };
 use crawlee_core::{
-    KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, RequestQueue, RequestSourceStatus, Services,
-    StorageError, StorageIdentifier, StorageResult,
+    KeyValueStore, PacingScope, PacingSignal, Request, RequestLoader, RequestManager, RequestQueue,
+    RequestSourceStatus, Services, StorageError, StorageIdentifier, StorageResult,
 };
 use crawlee_utils::{encode_uri_component, registrable_domain};
 
@@ -508,52 +508,7 @@ fn domain_key(host: &str, throttle_by: ThrottleBy) -> String {
 }
 
 #[async_trait]
-impl RequestManager for ThrottlingRequestManager {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.0.ensure_ready().await?;
-        let mut groups: Vec<(Arc<dyn RequestManager>, Vec<Request>)> = Vec::new();
-        let mut overflowing = None;
-        for request in requests {
-            let Some(manager) = self.0.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| self.0.domain_of(&request.url).unwrap_or_default());
-                continue;
-            };
-            match groups
-                .iter_mut()
-                .find(|(existing, _)| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&manager)))
-            {
-                Some((_, batch)) => batch.push(request),
-                None => groups.push((manager, vec![request])),
-            }
-        }
-        let mut result = BatchAddRequestsResult::default();
-        for (manager, batch) in groups {
-            let added = manager.add_requests(batch, forefront).await?;
-            result.processed_requests.extend(added.processed_requests);
-            result.unprocessed_requests.extend(added.unprocessed_requests);
-        }
-        match overflowing {
-            Some(domain) => Err(self.0.domain_limit_error(&domain)),
-            None => Ok(result),
-        }
-    }
-
-    /// Adds the requests in batches, each routed by domain (`addRequestsBatched`).
-    async fn add_requests_batched(
-        &self,
-        requests: Vec<Request>,
-        options: AddRequestsBatchedOptions,
-    ) -> StorageResult<AddRequestsBatchedResult> {
-        self.0.ensure_ready().await?;
-        let shared = self.0.clone();
-        let forefront = options.forefront;
-        drain_request_batches(requests, &options, &self.0.in_progress_batches, move |chunk, _| {
-            let shared = shared.clone();
-            async move { shared.add_batch(chunk, forefront).await }
-        })
-        .await
-    }
-
+impl RequestLoader for ThrottlingRequestManager {
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
         self.0.ensure_ready().await?;
         for (domain, queue) in self.0.fetchable_domains() {
@@ -589,24 +544,6 @@ impl RequestManager for ThrottlingRequestManager {
         // Succeeded or out of retries, the domain answered either way.
         self.0.record_progress(&request.url);
         manager.mark_request_as_handled(request).await
-    }
-
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
-        let manager = self.0.holding(request).await?;
-        manager.reclaim_request(request, forefront).await
-    }
-
-    /// Extends the lock where the request is held, without consuming the marker that routes
-    /// `mark_request_as_handled` and `reclaim_request` later.
-    async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
-        let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
-        let from_inner = self.0.state.lock().in_flight_from_inner.contains(&key);
-        let manager = if from_inner {
-            self.0.inner().await?
-        } else {
-            self.0.select(&request.url).await?.ok_or_else(|| self.0.domain_limit_error(&request.url))?
-        };
-        manager.extend_request_processing_time(request, by).await
     }
 
     /// Ready when the inner manager or a domain that is not held back has a request; otherwise
@@ -723,6 +660,90 @@ impl RequestManager for ThrottlingRequestManager {
             total += queue.pending_count().await?;
         }
         Ok(total)
+    }
+}
+
+#[async_trait]
+impl RequestManager for ThrottlingRequestManager {
+    /// Empties the per-domain queues and their pacing (the domains' crawl delays stay), then the
+    /// wrapped manager, as in JS.
+    async fn purge(&self) -> StorageResult<()> {
+        self.0.ensure_ready().await?;
+        for queue in self.0.all_queues() {
+            RequestManager::purge(&*queue).await?;
+        }
+        {
+            let mut state = self.0.state.lock();
+            state.migrated_from_inner = 0;
+            state.in_flight_from_inner.clear();
+            for domain in state.states.values_mut() {
+                *domain = DomainState { declared_crawl_delay: domain.declared_crawl_delay, ..DomainState::default() };
+            }
+        }
+        self.0.inner().await?.purge().await
+    }
+
+    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        self.0.ensure_ready().await?;
+        let mut groups: Vec<(Arc<dyn RequestManager>, Vec<Request>)> = Vec::new();
+        let mut overflowing = None;
+        for request in requests {
+            let Some(manager) = self.0.select(&request.url).await? else {
+                overflowing.get_or_insert_with(|| self.0.domain_of(&request.url).unwrap_or_default());
+                continue;
+            };
+            match groups
+                .iter_mut()
+                .find(|(existing, _)| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&manager)))
+            {
+                Some((_, batch)) => batch.push(request),
+                None => groups.push((manager, vec![request])),
+            }
+        }
+        let mut result = BatchAddRequestsResult::default();
+        for (manager, batch) in groups {
+            let added = manager.add_requests(batch, forefront).await?;
+            result.processed_requests.extend(added.processed_requests);
+            result.unprocessed_requests.extend(added.unprocessed_requests);
+        }
+        match overflowing {
+            Some(domain) => Err(self.0.domain_limit_error(&domain)),
+            None => Ok(result),
+        }
+    }
+
+    /// Adds the requests in batches, each routed by domain (`addRequestsBatched`).
+    async fn add_requests_batched(
+        &self,
+        requests: Vec<Request>,
+        options: AddRequestsBatchedOptions,
+    ) -> StorageResult<AddRequestsBatchedResult> {
+        self.0.ensure_ready().await?;
+        let shared = self.0.clone();
+        let forefront = options.forefront;
+        drain_request_batches(requests, &options, &self.0.in_progress_batches, move |chunk, _| {
+            let shared = shared.clone();
+            async move { shared.add_batch(chunk, forefront).await }
+        })
+        .await
+    }
+
+    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+        let manager = self.0.holding(request).await?;
+        manager.reclaim_request(request, forefront).await
+    }
+
+    /// Extends the lock where the request is held, without consuming the marker that routes
+    /// `mark_request_as_handled` and `reclaim_request` later.
+    async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
+        let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
+        let from_inner = self.0.state.lock().in_flight_from_inner.contains(&key);
+        let manager = if from_inner {
+            self.0.inner().await?
+        } else {
+            self.0.select(&request.url).await?.ok_or_else(|| self.0.domain_limit_error(&request.url))?
+        };
+        manager.extend_request_processing_time(request, by).await
     }
 
     async fn set_expected_request_processing_time(&self, duration: Duration) -> StorageResult<()> {

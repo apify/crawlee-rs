@@ -32,7 +32,7 @@ use parking_lot::Mutex;
 use super::backend::{BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo};
 use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use super::request_list::{Reclaimed, RequestList};
-use super::request_loader::{LoaderStatus, PacingSignal, RequestLoader, RequestSourceStatus};
+use super::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
 use super::request_queue::RequestManager;
 use crate::errors::StorageResult;
 use crate::request::{Request, unique_key_to_request_id};
@@ -83,7 +83,56 @@ impl RequestListAndQueue {
 }
 
 #[async_trait]
+impl RequestLoader for RequestListAndQueue {
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        if let Some(request) = self.queue.fetch_next_request().await? {
+            return Ok(Some(request));
+        }
+        if self.list.check_readiness().await? == RequestSourceStatus::Ready {
+            return self.list.fetch_next_request().await;
+        }
+        Ok(None)
+    }
+
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        if !self.list.owns(&request.unique_key) {
+            return self.queue.mark_request_as_handled(request).await;
+        }
+        self.list.mark_request_as_handled(request).await?;
+        Ok(Some(QueueOperationInfo {
+            request_id: unique_key_to_request_id(&request.unique_key),
+            was_already_present: true,
+            was_already_handled: false,
+        }))
+    }
+
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
+        let list = self.list.check_readiness().await?;
+        Ok(list.join(self.queue.check_readiness().await?))
+    }
+
+    async fn handled_count(&self) -> StorageResult<u64> {
+        let list = self.list.handled_count().await?.saturating_sub(self.moved.lock().len() as u64);
+        Ok(list + self.queue.handled_count().await?)
+    }
+
+    async fn total_count(&self) -> StorageResult<u64> {
+        let list = self.list.total_count().await?.saturating_sub(self.moved.lock().len() as u64);
+        Ok(list + self.queue.total_count().await?)
+    }
+
+    async fn pending_count(&self) -> StorageResult<u64> {
+        Ok(self.list.pending_count().await? + self.queue.pending_count().await?)
+    }
+}
+
+#[async_trait]
 impl RequestManager for RequestListAndQueue {
+    /// Purges the queue; the list is read-only, as in a tandem.
+    async fn purge(&self) -> StorageResult<()> {
+        RequestManager::purge(&*self.queue).await
+    }
+
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         let (requests, present) = self.without_list_requests(requests);
         let mut result = if requests.is_empty() {
@@ -104,28 +153,6 @@ impl RequestManager for RequestListAndQueue {
         let mut result = self.queue.add_requests_batched(requests, options).await?;
         result.added_requests.extend(present);
         Ok(result)
-    }
-
-    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        if let Some(request) = self.queue.fetch_next_request().await? {
-            return Ok(Some(request));
-        }
-        if self.list.status().await? == LoaderStatus::Ready {
-            return self.list.fetch_next_request().await;
-        }
-        Ok(None)
-    }
-
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
-        if !self.list.owns(&request.unique_key) {
-            return self.queue.mark_request_as_handled(request).await;
-        }
-        self.list.mark_request_as_handled(request).await?;
-        Ok(Some(QueueOperationInfo {
-            request_id: unique_key_to_request_id(&request.unique_key),
-            was_already_present: true,
-            was_already_handled: false,
-        }))
     }
 
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
@@ -153,25 +180,6 @@ impl RequestManager for RequestListAndQueue {
                 }))
             }
         }
-    }
-
-    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        let list = RequestSourceStatus::from(self.list.status().await?);
-        Ok(list.join(self.queue.check_readiness().await?))
-    }
-
-    async fn handled_count(&self) -> StorageResult<u64> {
-        let list = self.list.handled_count().await?.saturating_sub(self.moved.lock().len() as u64);
-        Ok(list + self.queue.handled_count().await?)
-    }
-
-    async fn total_count(&self) -> StorageResult<u64> {
-        let list = self.list.total_count().await?.saturating_sub(self.moved.lock().len() as u64);
-        Ok(list + self.queue.total_count().await?)
-    }
-
-    async fn pending_count(&self) -> StorageResult<u64> {
-        Ok(self.list.pending_count().await? + self.queue.pending_count().await?)
     }
 
     async fn set_expected_request_processing_time(&self, duration: Duration) -> StorageResult<()> {

@@ -7,7 +7,8 @@ use std::path::Path;
 
 use crawlee_core::storage::backend::StorageKind;
 use crawlee_core::{
-    Dataset, FileSystemStorageBackend, KeyValueStore, RequestManager, RequestQueue, StorageBackend, StorageIdentifier,
+    Dataset, FileSystemStorageBackend, KeyValueStore, RequestLoader, RequestManager, RequestQueue, StorageBackend,
+    StorageIdentifier,
 };
 use serde_json::{Value, json};
 

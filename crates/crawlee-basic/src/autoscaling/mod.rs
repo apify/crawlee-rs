@@ -245,6 +245,57 @@ impl State {
     }
 }
 
+/// The concurrency "governor" a crawler books its tasks against (`IConcurrencySystem`): a
+/// [`ConcurrencySystem`], or an implementation of one's own, such as one that shares the
+/// capacity fairly between crawlers. `consumer` is the id of the asking crawler; `task_id` pairs
+/// a task's start with its end, among the tasks that consumer has running.
+pub trait ConcurrencyGovernor: Send + Sync + 'static {
+    /// How many tasks should run at once; at least 1.
+    fn desired_concurrency(&self) -> usize;
+    /// How many tasks are booked, by whichever consumer.
+    fn current_concurrency(&self) -> usize;
+    /// Ready to be booked against; a crawler does not run on a governor that is not. One without
+    /// a lifecycle says `true`.
+    fn is_running(&self) -> bool;
+    /// May one more task start now for `consumer`? Checked before the crawler looks for a ready
+    /// request, so it must not apply limits that only make sense for a ready task (such as a
+    /// per-minute cap), and must say yes while `consumer` has nothing running.
+    fn has_capacity_for_task(&self, consumer: &str) -> bool;
+    /// Books a task for `consumer`, atomically; `false` (and nothing booked) when there is no
+    /// room.
+    fn try_register_task_start(&self, consumer: &str, task_id: &str) -> bool;
+    /// Gives a booked task's slot back, once the task is over however it ended.
+    fn register_task_end(&self, consumer: &str, task_id: &str);
+}
+
+/// One budget for the whole machine: the consumer and the task id are not used, and whoever asks
+/// first is served, as in JS.
+impl ConcurrencyGovernor for ConcurrencySystem {
+    fn desired_concurrency(&self) -> usize {
+        ConcurrencySystem::desired_concurrency(self)
+    }
+
+    fn current_concurrency(&self) -> usize {
+        ConcurrencySystem::current_concurrency(self)
+    }
+
+    fn is_running(&self) -> bool {
+        ConcurrencySystem::is_running(self)
+    }
+
+    fn has_capacity_for_task(&self, _consumer: &str) -> bool {
+        ConcurrencySystem::has_capacity_for_task(self)
+    }
+
+    fn try_register_task_start(&self, _consumer: &str, _task_id: &str) -> bool {
+        ConcurrencySystem::try_register_task_start(self)
+    }
+
+    fn register_task_end(&self, _consumer: &str, _task_id: &str) {
+        ConcurrencySystem::register_task_end(self)
+    }
+}
+
 /// Decides how many tasks run at once; see the [module documentation](self).
 pub struct ConcurrencySystem {
     options: ConcurrencyOptions,

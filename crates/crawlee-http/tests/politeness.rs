@@ -19,7 +19,7 @@ use crawlee_basic::sitemap::{
     parse_sitemap,
 };
 use crawlee_basic::{SitemapRequestLoader, SitemapRequestLoaderOptions};
-use crawlee_core::{LoaderStatus, RequestLoader, RequestManagerTandem, Services, StorageIdentifier};
+use crawlee_core::{RequestLoader, RequestManagerTandem, RequestSourceStatus, Services, StorageIdentifier};
 use crawlee_http::{EnqueueLinksOptions, HtmlContext, HtmlCrawler};
 use futures::StreamExt;
 
@@ -305,11 +305,11 @@ async fn loaded_pages(site: &Site, name: &str, concurrency: usize) -> Vec<String
     options.concurrency = concurrency;
     let loader = SitemapRequestLoader::open(options, &services, crawlee_http_client::default_client()).await.unwrap();
     let mut pages = Vec::new();
-    while loader.status().await.unwrap() != LoaderStatus::Finished {
+    while loader.check_readiness().await.unwrap() != RequestSourceStatus::Finished {
         match loader.fetch_next_request().await.unwrap() {
-            Some(request) => {
+            Some(mut request) => {
                 pages.push(request.url.trim_start_matches(&site.base()).to_owned());
-                loader.mark_request_as_handled(&request).await.unwrap();
+                loader.mark_request_as_handled(&mut request).await.unwrap();
             }
             None => tokio::time::sleep(Duration::from_millis(10)).await,
         }

@@ -44,7 +44,8 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crawlee_core::recoverable_state::{BoxError, PersistedState};
-use crawlee_core::{LoaderStatus, RecoverableState, Request, RequestLoader, Services, StorageResult};
+use crawlee_core::storage::backend::QueueOperationInfo;
+use crawlee_core::{RecoverableState, Request, RequestLoader, RequestSourceStatus, Services, StorageResult};
 use crawlee_http_client::HttpClient;
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern};
@@ -435,24 +436,24 @@ impl RequestLoader for SitemapRequestLoader {
         Ok(Some(request))
     }
 
-    async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<()> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
         let mut state = self.shared.state.lock();
         state.handled += 1;
         state.in_progress.shift_remove(&request.url);
         state.request_data.remove(&request.url);
-        Ok(())
+        Ok(None)
     }
 
-    async fn status(&self) -> StorageResult<LoaderStatus> {
+    async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
         let state = self.shared.state.lock();
         Ok(if !state.queue.is_empty() && !state.closed {
-            LoaderStatus::Ready
+            RequestSourceStatus::Ready
         } else if !state.fully_loaded() && !state.abort_loading {
-            LoaderStatus::Waiting
+            RequestSourceStatus::Waiting { ready_at: None }
         } else if state.in_progress.is_empty() {
-            LoaderStatus::Finished
+            RequestSourceStatus::Finished
         } else {
-            LoaderStatus::Waiting
+            RequestSourceStatus::Waiting { ready_at: None }
         })
     }
 

@@ -13,7 +13,8 @@ use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, 
 use crawlee_core::storage::backend::{BatchAddRequestsResult, QueueOperationInfo};
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use crawlee_core::{
-    Configuration, Request, RequestManager, RequestQueue, Services, StorageError, StorageIdentifier, StorageResult,
+    Configuration, Request, RequestLoader, RequestManager, RequestQueue, Services, StorageError, StorageIdentifier,
+    StorageResult,
 };
 
 fn services() -> Services {
@@ -101,10 +102,34 @@ async fn add_requests_returns_after_the_first_batch() {
 struct LaterBatchesFail(RequestQueue);
 
 #[async_trait::async_trait]
+impl RequestLoader for LaterBatchesFail {
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        self.0.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        self.0.mark_request_as_handled(request).await
+    }
+
+    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
 impl RequestManager for LaterBatchesFail {
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         self.0.add_requests(requests, forefront).await
     }
+
     async fn add_requests_batched(
         &self,
         mut requests: Vec<Request>,
@@ -119,20 +144,9 @@ impl RequestManager for LaterBatchesFail {
             ..Default::default()
         })
     }
-    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        self.0.fetch_next_request().await
-    }
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
-        self.0.mark_request_as_handled(request).await
-    }
+
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
-    }
-    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
-        self.0.check_readiness().await
-    }
-    async fn handled_count(&self) -> StorageResult<u64> {
-        self.0.handled_count().await
     }
 }
 
@@ -1599,6 +1613,33 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
 struct SlowFetches(crawlee_core::RequestQueue);
 
 #[async_trait::async_trait]
+impl crawlee_core::RequestLoader for SlowFetches {
+    async fn fetch_next_request(&self) -> crawlee_core::StorageResult<Option<Request>> {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        self.0.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(
+        &self,
+        request: &mut Request,
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+        self.0.mark_request_as_handled(request).await
+    }
+
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
 impl crawlee_core::RequestManager for SlowFetches {
     async fn add_requests(
         &self,
@@ -1607,28 +1648,13 @@ impl crawlee_core::RequestManager for SlowFetches {
     ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
         self.0.add_requests(requests, forefront).await
     }
-    async fn fetch_next_request(&self) -> crawlee_core::StorageResult<Option<Request>> {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        self.0.fetch_next_request().await
-    }
-    async fn mark_request_as_handled(
-        &self,
-        request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
-        self.0.mark_request_as_handled(request).await
-    }
+
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
-    }
-    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
-        self.0.check_readiness().await
-    }
-    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
-        self.0.handled_count().await
     }
 }
 
@@ -1744,17 +1770,11 @@ async fn a_request_pinned_to_a_missing_session_fails() {
 struct FlakyMarks(crawlee_core::RequestQueue, AtomicUsize);
 
 #[async_trait::async_trait]
-impl crawlee_core::RequestManager for FlakyMarks {
-    async fn add_requests(
-        &self,
-        requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
-    }
+impl crawlee_core::RequestLoader for FlakyMarks {
     async fn fetch_next_request(&self) -> crawlee_core::StorageResult<Option<Request>> {
         self.0.fetch_next_request().await
     }
+
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
@@ -1764,18 +1784,36 @@ impl crawlee_core::RequestManager for FlakyMarks {
         }
         self.0.mark_request_as_handled(request).await
     }
+
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
+impl crawlee_core::RequestManager for FlakyMarks {
+    async fn add_requests(
+        &self,
+        requests: Vec<Request>,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
+        self.0.add_requests(requests, forefront).await
+    }
+
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
-    }
-    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
-        self.0.check_readiness().await
-    }
-    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
-        self.0.handled_count().await
     }
 }
 
@@ -1881,6 +1919,32 @@ async fn a_route_can_have_a_handler_timeout_of_its_own() {
 struct ExpectedTime(crawlee_core::RequestQueue, Mutex<Vec<Duration>>);
 
 #[async_trait::async_trait]
+impl crawlee_core::RequestLoader for ExpectedTime {
+    async fn fetch_next_request(&self) -> crawlee_core::StorageResult<Option<Request>> {
+        self.0.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(
+        &self,
+        request: &mut Request,
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+        self.0.mark_request_as_handled(request).await
+    }
+
+    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> crawlee_core::StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
 impl crawlee_core::RequestManager for ExpectedTime {
     async fn add_requests(
         &self,
@@ -1889,15 +1953,7 @@ impl crawlee_core::RequestManager for ExpectedTime {
     ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
         self.0.add_requests(requests, forefront).await
     }
-    async fn fetch_next_request(&self) -> crawlee_core::StorageResult<Option<Request>> {
-        self.0.fetch_next_request().await
-    }
-    async fn mark_request_as_handled(
-        &self,
-        request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
-        self.0.mark_request_as_handled(request).await
-    }
+
     async fn reclaim_request(
         &self,
         request: &Request,
@@ -1905,12 +1961,7 @@ impl crawlee_core::RequestManager for ExpectedTime {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
-    async fn check_readiness(&self) -> crawlee_core::StorageResult<crawlee_core::RequestSourceStatus> {
-        self.0.check_readiness().await
-    }
-    async fn handled_count(&self) -> crawlee_core::StorageResult<u64> {
-        self.0.handled_count().await
-    }
+
     async fn set_expected_request_processing_time(&self, duration: Duration) -> crawlee_core::StorageResult<()> {
         self.1.lock().push(duration);
         Ok(())
@@ -2002,7 +2053,10 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
     assert!(system.is_running());
     system.stop();
     assert_eq!(statistics.requests_succeeded(), 2, "an injected instance is not reset");
-    assert!(Arc::ptr_eq(&crawler.concurrency_system().unwrap(), &system));
+    assert!(Arc::ptr_eq(
+        &crawler.concurrency_system().unwrap(),
+        &(system.clone() as Arc<dyn crawlee_basic::ConcurrencyGovernor>)
+    ));
     assert!(pool.usable_count() > 0);
 
     let conflict = noop_crawler().max_concurrency(3).concurrency_system(system).build();
@@ -2204,7 +2258,7 @@ async fn the_internal_timeout_comes_from_the_configuration() {
 #[tokio::test]
 async fn crawls_a_request_list_through_the_queue() {
     use crawlee_core::RequestList;
-    use crawlee_core::storage::request_loader::{LoaderStatus, RequestLoader};
+    use crawlee_core::storage::request_loader::RequestLoader;
 
     let services = services();
     let list = RequestList::open(&services, None, ["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
@@ -2232,7 +2286,7 @@ async fn crawls_a_request_list_through_the_queue() {
     assert_eq!(stats.requests_succeeded, 3);
     // The list's requests go to the front of the queue, before the added one.
     assert_eq!(*seen.lock(), ["https://a.dev/1", "https://a.dev/2", "https://a.dev/3"]);
-    assert_eq!(list.status().await.unwrap(), LoaderStatus::Finished);
+    assert_eq!(list.check_readiness().await.unwrap(), crawlee_core::RequestSourceStatus::Finished);
     let manager = crawler.request_manager().await.unwrap();
     assert_eq!(manager.handled_count().await.unwrap(), 3);
 
@@ -2303,7 +2357,7 @@ async fn an_abort_saves_all_state_once_the_running_requests_finished() {
 
 #[tokio::test]
 async fn crawls_a_request_list_beside_the_queue() {
-    use crawlee_core::{RequestList, RequestManager, StorageIdentifier};
+    use crawlee_core::{RequestList, RequestLoader, StorageIdentifier};
 
     let services = services();
     let list =
@@ -3159,4 +3213,113 @@ async fn statistics_capture_one_run_at_a_time() {
     statistics.stop_capturing().await;
     statistics.start_capturing(&services).await.unwrap();
     statistics.stop_capturing().await;
+}
+
+/// A repeated run keeps the queue, so handled URLs are not crawled again; purging the request
+/// manager (`purge?.()` in JS) crawls them again.
+#[tokio::test]
+async fn purging_the_request_manager_crawls_the_same_urls_again() {
+    let handled = Arc::new(AtomicUsize::new(0));
+    let counter = handled.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |_ctx: BasicContext| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert_eq!(handled.load(Ordering::SeqCst), 1, "already handled");
+    crawler.request_manager().await.unwrap().purge().await.unwrap();
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert_eq!(handled.load(Ordering::SeqCst), 2);
+}
+
+/// Every request manager is a request loader (`IRequestManager extends IRequestLoader`): a queue
+/// can be read through a tandem like a list.
+#[tokio::test]
+async fn a_request_queue_is_a_request_loader() {
+    use crawlee_core::{RequestLoader, RequestManagerTandem, RequestSourceStatus};
+
+    let services = services();
+    let source = Arc::new(services.open_request_queue(&StorageIdentifier::Name("source".into())).await.unwrap());
+    source.add_requests(vec![Request::new("https://a.dev/1")], false).await.unwrap();
+    let target = Arc::new(services.open_request_queue(&StorageIdentifier::Name("target".into())).await.unwrap());
+    let tandem = RequestManagerTandem::new(source.clone() as Arc<dyn RequestLoader>, target);
+    let mut request = tandem.fetch_next_request().await.unwrap().unwrap();
+    assert_eq!(request.url, "https://a.dev/1");
+    tandem.mark_request_as_handled(&mut request).await.unwrap();
+    assert_eq!(tandem.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
+    assert_eq!(source.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
+}
+
+/// One task at a time, recording the bookings: a governor of one's own (`IConcurrencySystem`).
+#[derive(Default)]
+struct OneAtATime {
+    running: Mutex<Vec<String>>,
+    log: Mutex<Vec<String>>,
+}
+
+impl crawlee_basic::ConcurrencyGovernor for OneAtATime {
+    fn desired_concurrency(&self) -> usize {
+        1
+    }
+    fn current_concurrency(&self) -> usize {
+        self.running.lock().len()
+    }
+    fn is_running(&self) -> bool {
+        true
+    }
+    fn has_capacity_for_task(&self, _consumer: &str) -> bool {
+        self.running.lock().is_empty()
+    }
+    fn try_register_task_start(&self, consumer: &str, task_id: &str) -> bool {
+        let mut running = self.running.lock();
+        if !running.is_empty() {
+            return false;
+        }
+        running.push(task_id.to_owned());
+        self.log.lock().push(format!("start {consumer}/{task_id}"));
+        true
+    }
+    fn register_task_end(&self, consumer: &str, task_id: &str) {
+        self.running.lock().retain(|id| id != task_id);
+        self.log.lock().push(format!("end {consumer}/{task_id}"));
+    }
+}
+
+#[tokio::test]
+async fn a_concurrency_governor_of_ones_own_is_booked_against() {
+    let governor = Arc::new(OneAtATime::default());
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (running, peak_in) = (Arc::new(AtomicUsize::new(0)), peak.clone());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .id("governed")
+        .concurrency_system(governor.clone())
+        .request_handler(move |_ctx: BasicContext| {
+            let (running, peak) = (running.clone(), peak_in.clone());
+            async move {
+                peak.fetch_max(running.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                running.fetch_sub(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/1", "https://a.dev/2", "https://a.dev/3"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 3);
+    assert_eq!(peak.load(Ordering::SeqCst), 1);
+    let log = governor.log.lock().clone();
+    assert_eq!(log.len(), 6);
+    for pair in log.chunks(2) {
+        let id = pair[0].strip_prefix("start governed/").expect("booked for the crawler's id");
+        assert_eq!(pair[1], format!("end governed/{id}"), "each start is ended");
+    }
 }
