@@ -15,7 +15,7 @@ use http::{HeaderMap, StatusCode};
 use url::Url;
 
 use crawlee_basic::send_request::SendRequestOptions;
-use crawlee_basic::{BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware};
+use crawlee_basic::{BasicContext, BasicCrawlerBuilder, CrawlingContext, Middleware};
 use crawlee_http_client::{HttpClientError, ResponseBody, SendOptions, StreamingResponse};
 
 use crate::http::ContentType;
@@ -158,6 +158,5 @@ impl FileDownload {
 
     pub fn builder_with_options(options: FileDownloadOptions) -> BasicCrawlerBuilder<FileDownloadPipeline> {
         BasicCrawlerBuilder::with_pipeline(FileDownloadPipeline { options })
-            .concurrency_options(ConcurrencyOptions::http_optimized())
     }
 }

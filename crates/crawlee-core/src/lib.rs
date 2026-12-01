@@ -18,7 +18,7 @@ pub use crate::errors::{
     StorageError, StorageResult,
 };
 pub use crate::events::{Event, EventKind, EventManager, ExitOptions, StatusLevel, StatusMessage};
-pub use crate::recoverable_state::{PersistedState, RecoverableState, SerdeState};
+pub use crate::recoverable_state::{PersistedState, RecoverableState, SerdeState, WeakState};
 pub use crate::request::{Request, RequestBuilder, RequestState};
 pub use crate::services::Services;
 pub use crate::storage::backend::{StorageBackend, StorageIdentifier};

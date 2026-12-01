@@ -17,7 +17,9 @@ use rand::Rng as _;
 use serde_json::{Map, Value, json};
 use url::Url;
 
-use crawlee_core::recoverable_state::{BoxError, PersistedState};
+use crawlee_core::Services;
+use crawlee_core::errors::StorageResult;
+use crawlee_core::recoverable_state::{BoxError, PersistedState, RecoverableState, WeakState};
 use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_http_client::{
     CookieJar, FingerprintBrowser as Browser, FingerprintDevice as Device, FingerprintPlatform as Platform,
@@ -491,6 +493,8 @@ pub struct SessionPool {
     /// Hands out one session at a time, so that sessions being created count against the
     /// maximum pool size (the `AsyncQueue` of `getSession` in JS).
     queue: tokio::sync::Mutex<()>,
+    /// Saves and restores the pool, once [`initialize`](Self::initialize)d.
+    persistence: Mutex<Option<RecoverableState<WeakState<SessionPool>>>>,
 }
 
 impl std::fmt::Debug for SessionPool {
@@ -507,7 +511,64 @@ impl SessionPool {
     }
 
     pub fn with_id(id: impl Into<String>, options: SessionPoolOptions, proxies: Option<Arc<dyn ProxySource>>) -> Self {
-        SessionPool { id: id.into(), options, proxies, state: Mutex::default(), queue: tokio::sync::Mutex::new(()) }
+        SessionPool {
+            id: id.into(),
+            options,
+            proxies,
+            state: Mutex::default(),
+            queue: tokio::sync::Mutex::new(()),
+            persistence: Mutex::new(None),
+        }
+    }
+
+    /// Saves and restores the pool through `services` (`#ensureInitialized`): the saved record is
+    /// restored the first time, and the pool is then saved on every `PersistState` event until
+    /// [`teardown`](Self::teardown). However many crawlers use the pool, it is set up once, so a
+    /// crawler that starts later does not restore the record over the sessions in use.
+    pub async fn initialize(self: &Arc<Self>, services: &Services) -> StorageResult<()> {
+        let state = self
+            .persistence
+            .lock()
+            .get_or_insert_with(|| {
+                RecoverableState::in_store(
+                    services,
+                    self.persist_state_store(),
+                    self.persist_state_key(),
+                    Arc::new(WeakState::new(self)),
+                    self.persistence_enabled(),
+                )
+            })
+            .clone();
+        state.initialize().await
+    }
+
+    /// Stops saving the pool on events and saves it one last time (`teardown`). For whoever owns
+    /// the pool: a crawler tears down only a pool it built. Using the pool again needs another
+    /// [`initialize`](Self::initialize).
+    pub async fn teardown(&self) {
+        let state = self.persistence.lock().clone();
+        if let Some(state) = state {
+            state.teardown().await;
+        }
+    }
+
+    /// Saves the pool now (`persistState`); nothing to do before [`initialize`](Self::initialize).
+    pub async fn persist_state(&self) -> StorageResult<()> {
+        let state = self.persistence.lock().clone();
+        match state {
+            Some(state) => state.persist().await,
+            None => Ok(()),
+        }
+    }
+
+    /// Deletes the saved record (`resetStore`). Fails while the pool is saved on events: call
+    /// [`teardown`](Self::teardown) first.
+    pub async fn reset_store(&self) -> StorageResult<()> {
+        let state = self.persistence.lock().clone();
+        match state {
+            Some(state) => state.reset_store().await,
+            None => Ok(()),
+        }
     }
 
     pub fn id(&self) -> &str {

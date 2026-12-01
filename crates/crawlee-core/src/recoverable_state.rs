@@ -64,6 +64,45 @@ pub trait PersistedState: Send + Sync + 'static {
     }
 }
 
+/// The [`PersistedState`] of an object that keeps its own [`RecoverableState`] (a session pool,
+/// statistics): it refers to the object weakly, so that the object and its state do not keep
+/// each other alive. Once the object is gone, there is nothing to save or restore.
+pub struct WeakState<S>(std::sync::Weak<S>);
+
+impl<S> WeakState<S> {
+    pub fn new(state: &Arc<S>) -> Self {
+        WeakState(Arc::downgrade(state))
+    }
+}
+
+impl<S: PersistedState> PersistedState for WeakState<S> {
+    fn to_record(&self) -> Value {
+        self.0.upgrade().map(|state| state.to_record()).unwrap_or(Value::Null)
+    }
+
+    fn restore(&self, record: Value) -> Result<(), BoxError> {
+        self.0.upgrade().map_or(Ok(()), |state| state.restore(record))
+    }
+
+    fn reset(&self) {
+        if let Some(state) = self.0.upgrade() {
+            state.reset();
+        }
+    }
+
+    fn content_type(&self) -> Option<String> {
+        self.0.upgrade().and_then(|state| state.content_type())
+    }
+
+    fn to_bytes(&self) -> Bytes {
+        self.0.upgrade().map(|state| state.to_bytes()).unwrap_or_default()
+    }
+
+    fn restore_bytes(&self, record: &[u8]) -> Result<(), BoxError> {
+        self.0.upgrade().map_or(Ok(()), |state| state.restore_bytes(record))
+    }
+}
+
 /// A record as it was last saved or restored.
 #[derive(Clone, Debug, PartialEq)]
 enum Record {

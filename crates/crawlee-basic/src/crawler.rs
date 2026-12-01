@@ -15,7 +15,7 @@ use crate::telemetry::{self, RequestSpan};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
     CriticalError, Dataset, DatasetExportOptions, Event, EventKind, KeyValueStore, PacingScope, PacingSignal,
-    RecoverableState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
+    PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
     SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
@@ -118,9 +118,16 @@ fn anonymous_use_state(id: &str) -> bool {
 /// Crawler settings, with the defaults of Crawlee for JS where they exist.
 #[derive(Clone, Debug)]
 pub struct CrawlerOptions {
-    /// How many requests run in parallel: between `min_concurrency` (1) and `max_concurrency`
-    /// (200), scaled by the system load. See [`crate::autoscaling`].
-    pub concurrency: ConcurrencyOptions,
+    /// At least this many requests in parallel, whatever the load (`minConcurrency`; 1 unless
+    /// the crawler's default says otherwise). See [`crate::autoscaling`].
+    pub min_concurrency: Option<usize>,
+    /// At most this many requests in parallel (`maxConcurrency`, 200).
+    pub max_concurrency: Option<usize>,
+    /// The concurrency autoscaling starts from (`initialConcurrency`; the minimum for a
+    /// `BasicCrawler`, 10 for the HTTP crawlers).
+    pub initial_concurrency: Option<usize>,
+    /// Starts at most this many requests per minute (`maxRequestsPerMinute`).
+    pub max_requests_per_minute: Option<u64>,
     /// Retries per request after the first attempt (`maxRequestRetries`).
     pub max_request_retries: u32,
     /// Stop after this many requests finished (`maxRequestsPerCrawl`).
@@ -194,7 +201,10 @@ impl TransactionalStorage {
 impl Default for CrawlerOptions {
     fn default() -> Self {
         CrawlerOptions {
-            concurrency: ConcurrencyOptions::default(),
+            min_concurrency: None,
+            max_concurrency: None,
+            initial_concurrency: None,
+            max_requests_per_minute: None,
             max_request_retries: 3,
             max_requests_per_crawl: None,
             max_crawl_depth: None,
@@ -260,9 +270,9 @@ pub enum BuildError {
     #[error(transparent)]
     Concurrency(#[from] ConcurrencyError),
     #[error(
-        "the `min_concurrency`/`max_concurrency`/`desired_concurrency`/`max_requests_per_minute` shortcuts cannot be \
-         combined with `concurrency_system()`: they configure the default ConcurrencySystem that a supplied one \
-         replaces. Pass them to the ConcurrencySystem instead."
+        "The `min_concurrency`/`max_concurrency`/`initial_concurrency`/`max_requests_per_minute` shortcuts cannot be \
+         combined with `concurrency_system` - they configure the default `ConcurrencySystem` that a supplied one \
+         replaces. Pass them to the `ConcurrencySystem` constructor instead."
     )]
     ConcurrencyShortcutsWithSystem,
 }
@@ -292,10 +302,11 @@ struct Inner<P: Middleware<BasicContext>> {
     owns_session_pool: bool,
     statistics: Arc<Statistics>,
     owns_statistics: bool,
-    statistics_state: RecoverableState<Statistics>,
-    session_pool_state: Option<RecoverableState<SessionPool>>,
     /// A supplied concurrency system; otherwise one is built for every run.
     injected_concurrency: Option<Arc<ConcurrencySystem>>,
+    /// What the crawler's own concurrency system is built from: the pipeline's default with the
+    /// shortcuts applied (`createDefaultConcurrencySystem`).
+    concurrency_options: ConcurrencyOptions,
     /// The concurrency system of the last run.
     concurrency: parking_lot::Mutex<Option<Arc<ConcurrencySystem>>>,
     /// The run in progress.
@@ -360,8 +371,6 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     statistics: Option<Arc<Statistics>>,
     session_pool: Option<SuppliedSessions>,
     concurrency_system: Option<Arc<ConcurrencySystem>>,
-    /// A concurrency shortcut was set, which conflicts with a supplied concurrency system.
-    concurrency_shortcuts: bool,
 }
 
 impl<P> BasicCrawlerBuilder<P>
@@ -387,7 +396,6 @@ where
             statistics: None,
             session_pool: None,
             concurrency_system: None,
-            concurrency_shortcuts: false,
         }
     }
 
@@ -487,38 +495,27 @@ where
         self
     }
 
-    /// At most this many requests in parallel (`maxConcurrency`, default 200).
+    /// See [`CrawlerOptions::max_concurrency`].
     pub fn max_concurrency(mut self, max_concurrency: usize) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.max_concurrency = max_concurrency;
-        self.options.concurrency.min_concurrency = self.options.concurrency.min_concurrency.min(max_concurrency);
+        self.options.max_concurrency = Some(max_concurrency);
         self
     }
 
-    /// At least this many requests in parallel, whatever the load (`minConcurrency`, default 1).
+    /// See [`CrawlerOptions::min_concurrency`].
     pub fn min_concurrency(mut self, min_concurrency: usize) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.min_concurrency = min_concurrency;
+        self.options.min_concurrency = Some(min_concurrency);
         self
     }
 
-    /// The concurrency autoscaling starts from (`initialConcurrency`).
-    pub fn desired_concurrency(mut self, desired_concurrency: usize) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.desired_concurrency = Some(desired_concurrency);
+    /// See [`CrawlerOptions::initial_concurrency`].
+    pub fn initial_concurrency(mut self, initial_concurrency: usize) -> Self {
+        self.options.initial_concurrency = Some(initial_concurrency);
         self
     }
 
-    /// Starts at most this many requests per minute (`maxRequestsPerMinute`).
+    /// See [`CrawlerOptions::max_requests_per_minute`].
     pub fn max_requests_per_minute(mut self, max: u64) -> Self {
-        self.concurrency_shortcuts = true;
-        self.options.concurrency.max_tasks_per_minute = Some(max);
-        self
-    }
-
-    /// All autoscaling options at once, including the load signals.
-    pub fn concurrency_options(mut self, options: ConcurrencyOptions) -> Self {
-        self.options.concurrency = options;
+        self.options.max_requests_per_minute = Some(max);
         self
     }
 
@@ -602,17 +599,44 @@ where
         self
     }
 
+    /// The pipeline's default concurrency (a `BasicCrawler`'s when it has none), with the
+    /// shortcuts applied.
+    fn default_concurrency_options(&self) -> ConcurrencyOptions {
+        let mut options = self.pipeline.default_concurrency().unwrap_or_default();
+        let shortcuts = &self.options;
+        if let Some(max) = shortcuts.max_concurrency {
+            options.max_concurrency = max;
+            options.min_concurrency = options.min_concurrency.min(max);
+        }
+        if let Some(min) = shortcuts.min_concurrency {
+            options.min_concurrency = min;
+        }
+        if let Some(initial) = shortcuts.initial_concurrency {
+            options.desired_concurrency = Some(initial);
+        }
+        if let Some(max) = shortcuts.max_requests_per_minute {
+            options.max_tasks_per_minute = Some(max);
+        }
+        options
+    }
+
     pub fn build(self) -> Result<BasicCrawler<P>, BuildError> {
+        let concurrency_options = self.default_concurrency_options();
         let handler = self.handler.ok_or(BuildError::MissingRequestHandler)?;
         if self.request_list.is_some() && self.request_manager.is_some() {
             return Err(BuildError::RequestListWithRequestManager);
         }
-        if self.concurrency_system.is_some() && self.concurrency_shortcuts {
+        let shortcuts = &self.options;
+        let has_shortcuts = shortcuts.min_concurrency.is_some()
+            || shortcuts.max_concurrency.is_some()
+            || shortcuts.initial_concurrency.is_some()
+            || shortcuts.max_requests_per_minute.is_some();
+        if self.concurrency_system.is_some() && has_shortcuts {
             return Err(BuildError::ConcurrencyShortcutsWithSystem);
         }
         if self.concurrency_system.is_none() {
             // Validated here; the system itself is built for every run.
-            ConcurrencySystem::new(self.options.concurrency.clone())?;
+            ConcurrencySystem::new(concurrency_options.clone())?;
         }
         static INSTANCE_COUNT: AtomicU64 = AtomicU64::new(0);
         let instance_index = INSTANCE_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -637,22 +661,6 @@ where
             let message = format!("{} request statistics:", crawler_name::<P::Out>());
             Arc::new(Statistics::with_id(id.clone()).with_log_message(message))
         });
-        let statistics_state = RecoverableState::in_store(
-            &services,
-            statistics.key_value_store().clone(),
-            statistics.persist_state_key(),
-            statistics.clone(),
-            statistics.persistence_enabled(),
-        );
-        let session_pool_state = session_pool.as_ref().map(|pool| {
-            RecoverableState::in_store(
-                &services,
-                pool.persist_state_store(),
-                pool.persist_state_key(),
-                pool.clone(),
-                pool.persistence_enabled(),
-            )
-        });
         Ok(BasicCrawler {
             inner: Arc::new(Inner {
                 pipeline: self.pipeline,
@@ -675,9 +683,8 @@ where
                 owns_session_pool,
                 statistics,
                 owns_statistics,
-                statistics_state,
-                session_pool_state,
                 injected_concurrency: self.concurrency_system,
+                concurrency_options,
                 concurrency: parking_lot::Mutex::new(None),
                 run: parking_lot::Mutex::new(None),
                 has_finished_before: Default::default(),
@@ -1152,7 +1159,7 @@ where
             // clean slate; a supplied one belongs to the caller.
             let concurrency = match &inner.injected_concurrency {
                 Some(system) => system.clone(),
-                None => Arc::new(ConcurrencySystem::new(inner.options.concurrency.clone())?),
+                None => Arc::new(ConcurrencySystem::new(inner.concurrency_options.clone())?),
             };
             *inner.concurrency.lock() = Some(concurrency.clone());
             let run = Arc::new(RunState::new(concurrency));
@@ -1166,26 +1173,31 @@ where
         let events = &inner.services.events;
         let owns_event_manager = !events.is_initialized();
 
+        // Whether this run started capturing the statistics, which a failed start then stops.
+        let capturing = AtomicBool::new(false);
         let started = async {
             if inner.has_finished_before.load(Ordering::Acquire) {
                 // Only what the crawler built starts over; what was supplied keeps its state.
                 if inner.owns_statistics {
-                    inner.statistics_state.reset();
-                    inner.statistics_state.reset_store().await?;
+                    PersistedState::reset(&*inner.statistics);
+                    inner.statistics.reset_store().await?;
                 }
-                if let Some(state) = inner.session_pool_state.as_ref().filter(|_| inner.owns_session_pool) {
-                    state.reset();
-                    state.reset_store().await?;
+                if let Some(pool) = inner.session_pool.as_ref().filter(|_| inner.owns_session_pool) {
+                    PersistedState::reset(&**pool);
+                    pool.reset_store().await?;
                 }
             }
             let shared = self.shared().await?.clone();
             if owns_event_manager {
                 events.init().await;
             }
-            // Loads the state of a previous run, if the crawl is resuming.
-            inner.statistics_state.initialize().await?;
-            if let Some(state) = &inner.session_pool_state {
-                state.initialize().await?;
+            // Loads the state of a previous run, if the crawl is resuming. A pool or statistics
+            // another crawler uses as well are set up once (a second capture of the same
+            // statistics at once fails, as in JS).
+            inner.statistics.start_capturing(&inner.services).await?;
+            capturing.store(true, Ordering::Release);
+            if let Some(pool) = &inner.session_pool {
+                pool.initialize(&inner.services).await?;
             }
             let added = self.add_requests_with_options(requests, options).await?;
             if let Some(rest) = added.wait_for_all_requests_to_be_added {
@@ -1212,7 +1224,6 @@ where
                      done.",
                 )));
             }
-            inner.statistics.start();
             Ok::<_, anyhow::Error>(shared)
         };
         let shared = match started.await {
@@ -1221,6 +1232,9 @@ where
                 // Cleaned up, so that a failed start does not leave anything running.
                 if owns_concurrency {
                     concurrency.stop();
+                }
+                if capturing.load(Ordering::Acquire) {
+                    inner.statistics.stop_capturing().await;
                 }
                 if owns_event_manager && events.is_initialized() {
                     events.close().await;
@@ -1285,9 +1299,10 @@ where
         // `PersistState` (such as `use_state`), all at once; JS saves them one after the other.
         // Polled in order (`biased`): each teardown stops listening before its first `await`, so
         // `PersistState`, emitted last, does not save the statistics or the sessions a second time.
+        // Only a pool the crawler built is torn down; a supplied one is its owner's to tear down.
         let sessions = async {
-            if let Some(state) = &inner.session_pool_state {
-                state.teardown().await;
+            if let Some(pool) = inner.session_pool.as_ref().filter(|_| inner.owns_session_pool) {
+                pool.teardown().await;
             }
         };
         let others = async {
@@ -1298,7 +1313,7 @@ where
                 events.wait_for_all_listeners_to_complete().await;
             }
         };
-        tokio::join!(biased; inner.statistics_state.teardown(), sessions, others);
+        tokio::join!(biased; inner.statistics.stop_capturing(), sessions, others);
 
         tracing::info!(
             requests_succeeded = stats.requests_succeeded,
@@ -1436,7 +1451,7 @@ where
     ) -> anyhow::Result<bool> {
         // In-flight requests count too, so that the limit is never exceeded.
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_finished() + in_flight as u64 >= max
+            && self.inner.statistics.requests_handled() + in_flight as u64 >= max
         {
             run.log_once("shuttingDown", || {
                 format!(
@@ -1475,13 +1490,13 @@ where
     /// (`isFinishedFunction`).
     async fn is_finished(&self, shared: &CrawlerShared, run: &RunState) -> anyhow::Result<bool> {
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_finished() >= max
+            && self.inner.statistics.requests_handled() >= max
         {
             tracing::info!(
                 "Earlier, the crawler reached the maxRequestsPerCrawl limit of {max} requests and all requests that \
                  were in progress at that time have now finished. In total, the crawler processed {} requests and \
                  will shut down.",
-                self.inner.statistics.requests_finished()
+                self.inner.statistics.requests_handled()
             );
             return Ok(true);
         }

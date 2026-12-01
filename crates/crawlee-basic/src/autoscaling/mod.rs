@@ -253,6 +253,8 @@ pub struct ConcurrencySystem {
     status: SystemStatus,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     running: AtomicBool,
+    /// Capacity was asked for while the system was not running, and said so (`#warnIfNotRunning`).
+    warned_not_running: AtomicBool,
 }
 
 impl std::fmt::Debug for ConcurrencySystem {
@@ -300,6 +302,7 @@ impl ConcurrencySystem {
             status,
             tasks: Mutex::new(Vec::new()),
             running: AtomicBool::new(false),
+            warned_not_running: AtomicBool::new(false),
         })
     }
 
@@ -401,6 +404,7 @@ impl ConcurrencySystem {
     /// in the [current status](Self::current_status) (or fewer than `min` are running).
     /// Signals that do not [gate task starts](LoadSignal::gates_task_start) are not sampled.
     pub fn has_capacity_for_task(&self) -> bool {
+        self.warn_if_not_running();
         let state = self.state.lock();
         if state.current >= state.desired {
             return false;
@@ -410,6 +414,19 @@ impl ConcurrencySystem {
             return false;
         }
         true
+    }
+
+    /// Says once that capacity is asked for while the system is not running: its load and
+    /// desired concurrency are frozen then, so whoever borrows it would quietly mis-scale.
+    fn warn_if_not_running(&self) {
+        if self.is_running() || self.warned_not_running.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        tracing::warn!(
+            "Capacity is being queried on a ConcurrencySystem that is not running, so system load is no longer being \
+             monitored and the concurrency will no longer be adjusted. Whoever creates a ConcurrencySystem owns its \
+             lifecycle: call `concurrency_system.stop()` only once every crawler borrowing it has finished."
+        );
     }
 
     /// [`has_capacity_for_task`](Self::has_capacity_for_task), and the per-minute limit is not reached.
@@ -634,6 +651,16 @@ mod tests {
         assert!(!system.historical_status().is_system_idle);
         system.autoscale();
         assert_eq!(system.desired_concurrency(), 9);
+    }
+
+    /// Asking a system that is not running for capacity warns once, as in JS.
+    #[test]
+    fn capacity_asked_of_a_stopped_system_warns_once() {
+        let system = ConcurrencySystem::new(ConcurrencyOptions::default()).unwrap();
+        assert!(!system.warned_not_running.load(Ordering::Relaxed));
+        system.has_capacity_for_task();
+        assert!(system.warned_not_running.load(Ordering::Relaxed));
+        system.has_capacity_for_task();
     }
 
     #[test]

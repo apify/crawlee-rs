@@ -756,3 +756,49 @@ async fn json_is_none_for_other_types() {
         [json!({ "type": "application/json", "parsed": true }), json!({ "type": "text/html", "parsed": false })]
     );
 }
+
+/// The HTTP crawlers start at 10 (`HTTP_OPTIMIZED_CONCURRENCY_SYSTEM_OPTIONS`), also when the
+/// options are set at once; `FileDownload` starts at the minimum, as a `BasicCrawler`. A shortcut
+/// with a supplied concurrency system is an error, as in JS.
+#[tokio::test]
+async fn the_default_concurrency_comes_from_the_crawler() {
+    let (addr, _hits) = serve().await;
+    let url = format!("http://{addr}/api/items");
+
+    let http = HttpCrawler::builder()
+        .services(Services::in_memory())
+        .options(crawlee_basic::CrawlerOptions { max_request_retries: 5, ..Default::default() })
+        .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    http.run([url.clone()]).await.unwrap();
+    assert_eq!(http.concurrency_system().unwrap().desired_concurrency(), 10);
+
+    let html = HtmlCrawler::builder()
+        .services(Services::in_memory())
+        .initial_concurrency(4)
+        .request_handler(|_ctx: HtmlContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    html.run([url.clone()]).await.unwrap();
+    assert_eq!(html.concurrency_system().unwrap().desired_concurrency(), 4);
+
+    let download = crawlee_http::FileDownload::builder()
+        .services(Services::in_memory())
+        .request_handler(|_ctx: crawlee_http::FileDownloadContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    download.run([url]).await.unwrap();
+    // A `BasicCrawler`'s defaults: from the minimum up, not from the HTTP crawlers' 10.
+    assert!(download.concurrency_system().unwrap().desired_concurrency() < 10);
+
+    let system = Arc::new(crawlee_basic::ConcurrencySystem::new(Default::default()).unwrap());
+    let err = HttpCrawler::builder()
+        .concurrency_system(system)
+        .max_concurrency(5)
+        .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+        .build()
+        .err()
+        .expect("a shortcut with a supplied system");
+    assert!(err.to_string().contains("cannot be combined with `concurrency_system`"), "{err}");
+}

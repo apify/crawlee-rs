@@ -247,8 +247,11 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
     for JS: 40 % of 5 s). On the Apify platform, a run near its best throughput uses its whole
     CPU share most of the time, which the platform flags. See
     [conformance/allowed-differences.md](conformance/allowed-differences.md).
-  - `min_concurrency` and `max_concurrency` bound it, and `max_requests_per_minute` caps the rate.
-  - Custom load signals can be added. Not in Crawlee for JS: a signal whose `gates_task_start()`
+  - `min_concurrency` and `max_concurrency` bound it, `initial_concurrency` sets where it starts,
+    and `max_requests_per_minute` caps the rate. As in JS, anything else (load signals, scaling
+    steps) goes on a `ConcurrencySystem` of one's own, passed with `concurrency_system`, which its
+    owner starts and stops.
+  - Custom load signals can be added that way. Not in Crawlee for JS: a signal whose `gates_task_start()`
     returns `false` only steers scaling and never holds back a request start.
     `ConcurrencySystem::historical_status()` shows the load that scaling is based on.
 - **`#![forbid(unsafe_code)]`** holds in every crate. The lint is set at the workspace level.

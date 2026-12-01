@@ -390,7 +390,7 @@ impl CrawlerShared {
             return Ok(explicit_limit);
         };
         let pending = self.request_manager.pending_count().await?;
-        let limit = max.saturating_sub(self.statistics.requests_finished()).saturating_sub(pending);
+        let limit = max.saturating_sub(self.statistics.requests_handled()).saturating_sub(pending);
         let limit = usize::try_from(limit).unwrap_or(usize::MAX);
         Ok(Some(explicit_limit.map_or(limit, |explicit| explicit.min(limit))))
     }
