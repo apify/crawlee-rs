@@ -291,6 +291,11 @@ pub trait HttpClient: Send + Sync {
     ) -> Result<StreamingResponse, HttpClientError> {
         Ok(self.send_request(request, options).await?.into())
     }
+
+    /// Nothing sends through this proxy anymore (the attempt that had it as its own ended): what
+    /// is kept for it, such as its clients and connections, can go. Clients that keep nothing per
+    /// proxy ignore it.
+    fn release_proxy(&self, _proxy_url: &Url) {}
 }
 
 /// A single request/response exchange, without following redirects or handling cookies.
@@ -307,6 +312,9 @@ pub trait Transport: Send + Sync {
     ) -> Result<StreamingResponse, HttpClientError> {
         Ok(self.fetch(request, options).await?.into())
     }
+
+    /// See [`HttpClient::release_proxy`].
+    fn release_proxy(&self, _proxy_url: &Url) {}
 }
 
 /// The redirect and cookie logic of Crawlee's `BaseHttpClient`, over any [`Transport`].
@@ -433,6 +441,10 @@ impl<T: Transport> HttpClient for RedirectingClient<T> {
         response.body.set_deadline(deadline, timeout);
         Ok(response)
     }
+
+    fn release_proxy(&self, proxy_url: &Url) {
+        self.transport.release_proxy(proxy_url);
+    }
 }
 
 #[async_trait]
@@ -447,6 +459,10 @@ impl<C: HttpClient + ?Sized> HttpClient for Arc<C> {
         options: &SendOptions,
     ) -> Result<StreamingResponse, HttpClientError> {
         (**self).send_request_streaming(request, options).await
+    }
+
+    fn release_proxy(&self, proxy_url: &Url) {
+        (**self).release_proxy(proxy_url);
     }
 }
 

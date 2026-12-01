@@ -39,7 +39,7 @@ pub use crate::robots::RobotsTxtFile;
 pub use crate::router::Router;
 pub use crate::send_request::{SearchParams, SendRequestOptions};
 pub use crate::session::{
-    NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError, SessionPoolOptions,
+    NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError, SessionPoolOptions, SessionSource,
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};

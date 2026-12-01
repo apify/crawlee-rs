@@ -1963,7 +1963,7 @@ async fn a_repeated_run_starts_with_fresh_statistics_sessions_and_concurrency() 
     let first = crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
     assert_eq!(first.requests_succeeded, 2);
     let first_system = crawler.concurrency_system().unwrap();
-    assert!(crawler.session_pool().usable_count() > 0);
+    assert!(crawler.session_pool().unwrap().usable_count() > 0);
 
     let second = crawler.run(["https://a.dev/3"]).await.unwrap();
     assert_eq!(second.requests_succeeded, 1, "the statistics of the first run are reset");
@@ -2764,11 +2764,14 @@ async fn each_outcome_of_a_request_scores_its_session() {
         .services(services())
         .max_concurrency(1)
         .max_request_retries(0)
-        .session_pool_options(SessionPoolOptions {
-            max_pool_size: 1,
-            session_options: SessionOptions { max_error_score: 3.0, ..SessionOptions::default() },
-            ..SessionPoolOptions::default()
-        })
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(
+            SessionPoolOptions {
+                max_pool_size: 1,
+                session_options: SessionOptions { max_error_score: 3.0, ..SessionOptions::default() },
+                ..SessionPoolOptions::default()
+            },
+            None,
+        )))
         .request_handler({
             let (seen, last) = (seen.clone(), last.clone());
             move |ctx: BasicContext| {
@@ -2816,7 +2819,10 @@ async fn crawl_over_a_saved_session_pool(persistence_enabled: bool) -> (Vec<Stri
     let crawler = BasicCrawler::builder()
         .services(services.clone())
         .max_concurrency(1)
-        .session_pool_options(SessionPoolOptions { max_pool_size: 1, persistence_enabled, ..Default::default() })
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(
+            SessionPoolOptions { max_pool_size: 1, persistence_enabled, ..Default::default() },
+            None,
+        )))
         .request_handler({
             let (used, events) = (used.clone(), services.events.clone());
             move |ctx: BasicContext| {
@@ -2832,7 +2838,7 @@ async fn crawl_over_a_saved_session_pool(persistence_enabled: bool) -> (Vec<Stri
     let previous = SessionPool::with_id("previous", SessionPoolOptions::default(), None);
     previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).unwrap();
     let saved = previous.to_record();
-    let key = crawler.session_pool().persist_state_key();
+    let key = crawler.session_pool().unwrap().persist_state_key();
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     store.set_value(&key, &saved).await.unwrap();
 
@@ -2879,12 +2885,15 @@ async fn the_session_pool_is_saved_under_its_key_in_its_store() {
     let used = Arc::new(Mutex::new(Vec::new()));
     let crawler = BasicCrawler::builder()
         .services(services.clone())
-        .session_pool_options(SessionPoolOptions {
-            max_pool_size: 1,
-            persist_state_key: Some("MY_POOL".into()),
-            persist_state_key_value_store_id: Some(store_id),
-            ..Default::default()
-        })
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(
+            SessionPoolOptions {
+                max_pool_size: 1,
+                persist_state_key: Some("MY_POOL".into()),
+                persist_state_key_value_store_id: Some(store_id),
+                ..Default::default()
+            },
+            None,
+        )))
         .request_handler({
             let used = used.clone();
             move |ctx: BasicContext| {
@@ -2894,14 +2903,14 @@ async fn the_session_pool_is_saved_under_its_key_in_its_store() {
         })
         .build()
         .unwrap();
-    assert_eq!(crawler.session_pool().persist_state_key(), "MY_POOL");
+    assert_eq!(crawler.session_pool().unwrap().persist_state_key(), "MY_POOL");
 
     crawler.run(["https://a.dev/1"]).await.unwrap();
     assert_eq!(*used.lock(), ["saved_session"]);
     let after: Value = store.get_value("MY_POOL").await.unwrap().unwrap();
     assert_eq!(after["sessions"][0]["usageCount"], 1);
     let default_store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-    let key = format!("CRAWLEE_SESSION_POOL_STATE_{}", crawler.session_pool().id());
+    let key = format!("CRAWLEE_SESSION_POOL_STATE_{}", crawler.session_pool().unwrap().id());
     assert_eq!(default_store.get_value::<Value>(&key).await.unwrap(), None);
     assert_eq!(default_store.get_value::<Value>("MY_POOL").await.unwrap(), None);
 }
@@ -3006,4 +3015,76 @@ async fn a_request_list_beside_a_queue_moving_from_memory() {
     seen.sort();
     assert_eq!(seen, ["https://a.dev/1", "https://a.dev/2", "https://a.dev/2", "https://a.dev/3", "https://a.dev/new"]);
     assert!(target.get_request("https://a.dev/2").await.unwrap().unwrap().handled_at.is_some());
+}
+
+/// Makes a new session for every request and keeps none: how a crawler goes without a session
+/// pool, as with a custom `ISessionPool` in Crawlee for JS.
+#[derive(Default)]
+struct NoPool(AtomicUsize);
+
+#[async_trait::async_trait]
+impl crawlee_basic::SessionSource for NoPool {
+    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<crawlee_basic::Session>>> {
+        if session_id.is_some() {
+            return Ok(None);
+        }
+        let n = self.0.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(Arc::new(crawlee_basic::Session::new(format!("session_{n}"), None, Default::default()))))
+    }
+}
+
+#[tokio::test]
+async fn a_session_source_without_a_pool_gives_every_attempt_a_new_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let configuration = Configuration { storage_dir: dir.path().to_owned(), ..Configuration::default() };
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let log = sessions.clone();
+    let crawler = BasicCrawler::builder()
+        .services(Services::from_configuration(configuration))
+        .session_pool(Arc::new(NoPool::default()))
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push(ctx.session().unwrap().id().to_owned());
+                // The first attempt fails, so that the retry gets a session of its own too.
+                if ctx.request().retry_count == 0 {
+                    anyhow::bail!("blocked");
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    assert!(crawler.session_pool().is_none());
+
+    let stats = crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
+
+    assert_eq!(stats.requests_succeeded, 2);
+    let mut sessions = sessions.lock().clone();
+    sessions.sort();
+    sessions.dedup();
+    assert_eq!(sessions.len(), 4, "a new session for each of the four attempts");
+    let pools = std::fs::read_dir(dir.path().join("key_value_stores/default"))
+        .map(|entries| {
+            entries
+                .filter(|entry| entry.as_ref().unwrap().file_name().to_string_lossy().contains("SESSION_POOL"))
+                .count()
+        })
+        .unwrap_or(0);
+    assert_eq!(pools, 0, "no session pool state is saved");
+}
+
+/// A request pinned to a session the source does not have fails with `MissingSessionError`.
+#[tokio::test]
+async fn a_session_the_source_does_not_have_fails_the_request() {
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .session_pool(Arc::new(NoPool::default()))
+        .max_request_retries(1)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    let request = crawlee_core::Request::builder("https://a.dev/pinned").session_id("gone").build().unwrap();
+    let stats = crawler.run([request]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1);
 }

@@ -457,6 +457,30 @@ impl PoolState {
     }
 }
 
+/// Hands out the sessions of a crawler (`ISessionPool`): a [`SessionPool`], or an implementation
+/// of one's own. One that creates a new [`Session`] for every request, and keeps none, is how a
+/// crawler goes without a session pool.
+///
+/// A `SessionPool` has its state saved and restored by the crawler, whoever built it (only one the
+/// crawler built is reset when it runs again). Any other source manages its own state.
+#[async_trait::async_trait]
+pub trait SessionSource: Send + Sync + 'static {
+    /// A usable session: the one with `session_id`, if the source still has it and it is usable,
+    /// or, without an id, one the source picks or creates. `None` fails the request with
+    /// [`MissingSessionError`](crate::MissingSessionError), which is retried.
+    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<Session>>>;
+}
+
+#[async_trait::async_trait]
+impl SessionSource for SessionPool {
+    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<Session>>> {
+        match session_id {
+            Some(id) => Ok(self.get_session_by_id(id)),
+            None => SessionPool::get_session(self).await.map(Some),
+        }
+    }
+}
+
 /// Hands out sessions: new ones until the pool is full, then usable ones picked by the
 /// [`SessionReuseStrategy`], replacing sessions that are no longer usable.
 pub struct SessionPool {

@@ -11,7 +11,7 @@ use url::Url;
 use crawlee_http_client::{HttpClient, HttpRequest, SendOptions};
 use crawlee_utils::RobotsTxt;
 
-use crate::session::{Session, SessionPool};
+use crate::session::{Session, SessionSource};
 
 /// How many origins' robots.txt files a crawler keeps (`LruCache({ maxLength: 1000 })` in JS).
 const CACHE_SIZE: usize = 1000;
@@ -104,7 +104,7 @@ pub(crate) struct RobotsCache {
     user_agent: String,
     files: Mutex<IndexMap<String, Slot>>,
     /// Where the session of a fetch comes from, and whether it is a pooled one.
-    sessions: Option<Arc<SessionPool>>,
+    sessions: Option<Arc<dyn SessionSource>>,
 }
 
 impl RobotsCache {
@@ -113,7 +113,7 @@ impl RobotsCache {
     }
 
     /// Fetches with a session of `pool`.
-    pub(crate) fn with_sessions(mut self, pool: Arc<SessionPool>) -> Self {
+    pub(crate) fn with_sessions(mut self, pool: Arc<dyn SessionSource>) -> Self {
         self.sessions = Some(pool);
         self
     }
@@ -121,8 +121,13 @@ impl RobotsCache {
     async fn find(&self, url: &str, client: &dyn HttpClient) -> Result<RobotsTxt, RobotsTxtError> {
         match &self.sessions {
             Some(pool) => {
-                let session = pool.get_session().await.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
-                RobotsTxtFile::find_with_session(url, client, &session).await
+                let session =
+                    pool.get_session(None).await.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
+                // Without a session from the pool, fetched without one, as in JS.
+                match session {
+                    Some(session) => RobotsTxtFile::find_with_session(url, client, &session).await,
+                    None => RobotsTxtFile::find(url, client, None).await,
+                }
             }
             None => RobotsTxtFile::find(url, client, None).await,
         }
@@ -239,7 +244,7 @@ mod tests {
     #[tokio::test]
     async fn robots_txt_is_fetched_with_a_session() {
         let pool = Arc::new(crate::session::SessionPool::new(Default::default(), Some(Arc::new(Mitm))));
-        let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone());
+        let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone() as Arc<dyn SessionSource>);
         let client = Recording::default();
         assert!(cache.get("https://a.test/page", &client).await.is_some());
         let sent = client.0.lock();
