@@ -185,6 +185,7 @@ fn hostname_of(url: &Url) -> &str {
 /// [`filter_url`] for the combined check. Only `SameOrigin` compares schemes and ports. This is the
 /// one definition of the strategies, used by `enqueue_links`, sitemaps, robots.txt and the check
 /// after a redirect.
+#[doc(hidden)]
 pub fn matches_enqueue_strategy(strategy: EnqueueStrategy, target: &Url, origin: &Url) -> bool {
     match strategy {
         EnqueueStrategy::All => true,
@@ -214,6 +215,7 @@ pub enum UrlRejection {
 }
 
 /// Checks that `target` uses `http(s)` and matches `strategy` relative to `origin`.
+#[doc(hidden)]
 pub fn filter_url(target: &str, origin: &str, strategy: EnqueueStrategy) -> Result<Url, UrlRejection> {
     let target = Url::parse(target).map_err(|_| UrlRejection::UnsupportedScheme)?;
     if !matches!(target.scheme(), "http" | "https") {

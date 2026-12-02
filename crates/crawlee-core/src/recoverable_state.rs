@@ -484,7 +484,7 @@ mod tests {
 
         let racing = Arc::new(EventDuringRead { inner: store.backend().clone(), events: services.events.clone() });
         let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
-        state.inner.store.set(KeyValueStore::from_backend(racing)).unwrap();
+        state.inner.store.set(KeyValueStore::from_backend("test", None, racing)).unwrap();
         state.initialize().await.unwrap();
 
         assert_eq!(state.state().lock().count, 5);
@@ -596,7 +596,11 @@ mod tests {
         let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true)
             .with_persistence_timeout(Duration::from_millis(50));
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        state.inner.store.set(KeyValueStore::from_backend(Arc::new(Stuck(store.backend().clone())))).unwrap();
+        state
+            .inner
+            .store
+            .set(KeyValueStore::from_backend("test", None, Arc::new(Stuck(store.backend().clone()))))
+            .unwrap();
         state.initialize().await.unwrap();
         state.state().lock().count = 1;
         let err = state.persist().await.unwrap_err();
@@ -646,7 +650,7 @@ mod tests {
         let state = RecoverableState::new(services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         let counting = Arc::new(CountingWrites { inner: store.backend().clone(), writes: Default::default() });
-        state.inner.store.set(KeyValueStore::from_backend(counting.clone())).unwrap();
+        state.inner.store.set(KeyValueStore::from_backend("test", None, counting.clone())).unwrap();
         (state, counting)
     }
 

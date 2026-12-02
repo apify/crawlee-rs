@@ -11,7 +11,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 
-use super::backend::{DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, StorageBackend, StorageIdentifier};
+use super::backend::{
+    DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, StorageBackend, StorageIdentity, StorageKind,
+    StorageRef,
+};
 use crate::errors::{StorageError, StorageResult};
 use crate::services::CacheLink;
 use crate::storage::key_value_store::KeyValueStore;
@@ -22,6 +25,7 @@ pub const DATASET_ITERATORS_DEFAULT_LIMIT: usize = 10_000;
 /// Handle to a dataset. Cloning is cheap and clones share the storage.
 #[derive(Clone)]
 pub struct Dataset {
+    identity: Arc<StorageIdentity>,
     backend: Arc<dyn DatasetBackend>,
     cache_link: CacheLink,
     counters: Arc<DatasetCounters>,
@@ -66,12 +70,32 @@ impl Dataset {
     /// Opens a new handle on `storage`, outside the instance cache of [`Services`](crate::Services);
     /// [`Services::open_dataset`](crate::Services::open_dataset)
     /// returns the same instance on every call.
-    pub async fn open(storage: &dyn StorageBackend, id: &StorageIdentifier) -> StorageResult<Self> {
-        Ok(Dataset::from_backend(storage.create_dataset_backend(id).await?))
+    pub async fn open(storage: &dyn StorageBackend, id: impl Into<StorageRef>) -> StorageResult<Self> {
+        let id = &id.into().resolve(storage, StorageKind::Dataset).await?;
+        let backend = storage.create_dataset_backend(id).await?;
+        let info = backend.get_metadata().await?;
+        Ok(Dataset::from_backend(info.id, info.name, backend))
     }
 
-    pub fn from_backend(backend: Arc<dyn DatasetBackend>) -> Self {
-        Dataset { backend, cache_link: CacheLink::default(), counters: Arc::default() }
+    /// A handle on `backend`, the storage with this `id` and `name` (`new Dataset({ id, name,
+    /// client })`).
+    pub fn from_backend(id: impl Into<String>, name: Option<String>, backend: Arc<dyn DatasetBackend>) -> Self {
+        Dataset {
+            identity: StorageIdentity::new(id, name),
+            backend,
+            cache_link: CacheLink::default(),
+            counters: Arc::default(),
+        }
+    }
+
+    /// The id the storage backend gave this storage (`id`).
+    pub fn id(&self) -> &str {
+        &self.identity.id
+    }
+
+    /// The name of a named storage (`name`); `None` for the default and aliased ones.
+    pub fn name(&self) -> Option<&str> {
+        self.identity.name.as_deref()
     }
 
     pub(crate) fn with_cache_link(mut self, link: CacheLink) -> Self {
@@ -597,6 +621,7 @@ fn not_an_object(json: &str) -> StorageError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::backend::StorageIdentifier;
 
     #[tokio::test]
     async fn pages_and_reduce_without_a_memo_as_in_js() {
@@ -687,7 +712,7 @@ mod tests {
     async fn recording(storage: &MemoryStorageBackend) -> (Dataset, Arc<RecordingDataset>) {
         let inner = storage.create_dataset_backend(&StorageIdentifier::Default).await.unwrap();
         let backend = Arc::new(RecordingDataset { inner, calls: parking_lot::Mutex::new(Vec::new()) });
-        (Dataset::from_backend(backend.clone()), backend)
+        (Dataset::from_backend("test", None, backend.clone()), backend)
     }
 
     #[tokio::test]

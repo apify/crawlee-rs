@@ -17,7 +17,7 @@ use crate::configuration::Configuration;
 use crate::errors::{StorageError, StorageResult};
 use crate::events::EventManager;
 use crate::recoverable_state::SerdeState;
-use crate::storage::backend::{StorageBackend, StorageIdentifier, StorageKind};
+use crate::storage::backend::{StorageBackend, StorageIdentifier, StorageKind, StorageRef};
 use crate::storage::dataset::Dataset;
 use crate::storage::key_value_store::KeyValueStore;
 use crate::storage::memory::MemoryStorageBackend;
@@ -86,6 +86,30 @@ impl Services {
             events,
             storages: Arc::default(),
         }
+    }
+
+    /// These services with some parts replaced; the others stay those of `self`. A crawler's own
+    /// `configuration`, `storageBackend` and `eventManager` options scope the service locator
+    /// this way in JS, each falling back to the ambient one. Storages opened through both are
+    /// still shared per backend, as JS's one `StorageInstanceManager` shares them.
+    pub fn with_parts(
+        &self,
+        configuration: Option<Configuration>,
+        storage: Option<Arc<dyn StorageBackend>>,
+        events: Option<EventManager>,
+    ) -> Self {
+        let mut services = self.clone();
+        if let Some(configuration) = configuration {
+            services.configuration = Arc::new(configuration);
+        }
+        if let Some(storage) = storage {
+            services.purged = purge_mark(&storage);
+            services.storage = storage;
+        }
+        if let Some(events) = events {
+            services.events = events;
+        }
+        services
     }
 
     /// Services with the storage `configuration` asks for: files under
@@ -179,8 +203,8 @@ impl Services {
     /// Opens a dataset, returning the instance already open for the same id, name or alias
     /// (`StorageInstanceManager.openStorage` in JS). The run-scoped storages are purged first if
     /// [`purge_on_start`](Configuration::purge_on_start) is set and they were not yet.
-    pub async fn open_dataset(&self, id: &StorageIdentifier) -> StorageResult<Dataset> {
-        let storage = self.open_storage(StorageKind::Dataset, id).await?;
+    pub async fn open_dataset(&self, id: impl Into<StorageRef>) -> StorageResult<Dataset> {
+        let storage = self.open_storage(StorageKind::Dataset, id.into()).await?;
         match storage {
             CachedStorage::Dataset(dataset) => Ok(dataset),
             _ => unreachable!("cached by kind"),
@@ -188,8 +212,8 @@ impl Services {
     }
 
     /// Opens a key-value store, sharing one instance per storage like [`open_dataset`](Self::open_dataset).
-    pub async fn open_key_value_store(&self, id: &StorageIdentifier) -> StorageResult<KeyValueStore> {
-        match self.open_storage(StorageKind::KeyValueStore, id).await? {
+    pub async fn open_key_value_store(&self, id: impl Into<StorageRef>) -> StorageResult<KeyValueStore> {
+        match self.open_storage(StorageKind::KeyValueStore, id.into()).await? {
             CachedStorage::KeyValueStore(store) => Ok(store),
             _ => unreachable!("cached by kind"),
         }
@@ -197,15 +221,16 @@ impl Services {
 
     /// Opens a request queue, sharing one instance (and so its caches) per storage like
     /// [`open_dataset`](Self::open_dataset).
-    pub async fn open_request_queue(&self, id: &StorageIdentifier) -> StorageResult<RequestQueue> {
-        match self.open_storage(StorageKind::RequestQueue, id).await? {
+    pub async fn open_request_queue(&self, id: impl Into<StorageRef>) -> StorageResult<RequestQueue> {
+        match self.open_storage(StorageKind::RequestQueue, id.into()).await? {
             CachedStorage::RequestQueue(queue) => Ok(queue),
             _ => unreachable!("cached by kind"),
         }
     }
 
-    async fn open_storage(&self, kind: StorageKind, identifier: &StorageIdentifier) -> StorageResult<CachedStorage> {
+    async fn open_storage(&self, kind: StorageKind, identifier: StorageRef) -> StorageResult<CachedStorage> {
         self.purge_on_start().await?;
+        let identifier = &identifier.resolve(self.storage.as_ref(), kind).await?;
         // The same logical storage opened through another backend is another instance.
         let backend_key = Arc::as_ptr(&self.storage) as *const () as usize;
         let lookup = match identifier {
@@ -231,18 +256,27 @@ impl Services {
             StorageKind::Dataset => {
                 let backend = self.storage.create_dataset_backend(identifier).await?;
                 let info = backend.get_metadata().await?;
-                (CachedStorage::Dataset(Dataset::from_backend(backend).with_cache_link(link)), (info.id, info.name))
+                (
+                    CachedStorage::Dataset(
+                        Dataset::from_backend(info.id.clone(), info.name.clone(), backend).with_cache_link(link),
+                    ),
+                    (info.id, info.name),
+                )
             }
             StorageKind::KeyValueStore => {
                 let backend = self.storage.create_key_value_store_backend(identifier).await?;
                 let info = backend.get_metadata().await?;
-                let store = KeyValueStore::from_backend(backend).with_cache_link(link).with_events(self.events.clone());
+                let store = KeyValueStore::from_backend(info.id.clone(), info.name.clone(), backend)
+                    .with_cache_link(link)
+                    .with_events(self.events.clone());
                 (CachedStorage::KeyValueStore(store), (info.id, info.name))
             }
             StorageKind::RequestQueue => {
                 let backend = self.storage.create_request_queue_backend(identifier).await?;
                 let info = backend.get_metadata().await?;
-                let queue = RequestQueue::from_backend(backend).with_cache_link(link).with_events(&self.events);
+                let queue = RequestQueue::from_backend(info.id.clone(), info.name.clone(), backend)
+                    .with_cache_link(link)
+                    .with_events(&self.events);
                 (CachedStorage::RequestQueue(queue), (info.id, info.name))
             }
         };
@@ -479,5 +513,26 @@ mod tests {
         services.open_key_value_store(&StorageIdentifier::alias("run")).await.unwrap();
         let err = services.open_key_value_store(&StorageIdentifier::name("run")).await.unwrap_err();
         assert!(err.to_string().contains("an alias storage with the same identifier already exists"), "{err}");
+    }
+
+    /// A bare string opens the storage with that id if there is one, and the one with that name
+    /// otherwise (`resolveStorageIdentifier`); storages know their id and name.
+    #[tokio::test]
+    async fn a_string_opens_a_storage_by_id_then_by_name() {
+        let services = Services::in_memory();
+        let named = services.open_dataset("products").await.unwrap();
+        assert_eq!(named.name(), Some("products"));
+        assert!(!named.id().is_empty() && named.id() != "products");
+
+        let by_id = services.open_dataset(named.id()).await.unwrap();
+        assert!(by_id.same_storage(&named));
+        assert_eq!(by_id.id(), named.id());
+        let by_name = services.open_dataset(&StorageIdentifier::name("products")).await.unwrap();
+        assert!(by_name.same_storage(&named));
+
+        let default = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        assert_eq!(default.name(), None);
+        let queue = services.open_request_queue("jobs").await.unwrap();
+        assert_eq!(queue.name(), Some("jobs"));
     }
 }

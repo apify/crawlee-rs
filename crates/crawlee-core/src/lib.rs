@@ -21,7 +21,7 @@ pub use crate::events::{Event, EventKind, EventManager, ExitOptions, StatusLevel
 pub use crate::recoverable_state::{PersistedState, RecoverableState, SerdeState, WeakState};
 pub use crate::request::{Request, RequestBuilder, RequestState};
 pub use crate::services::Services;
-pub use crate::storage::backend::{StorageBackend, StorageIdentifier};
+pub use crate::storage::backend::{StorageBackend, StorageIdentifier, StorageRef};
 pub use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetStats};
 #[cfg(feature = "fs-storage")]
 pub use crate::storage::file_system::FileSystemStorageBackend;

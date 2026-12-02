@@ -15,7 +15,7 @@ use serde_json::Value;
 
 use super::backend::{
     KeyValueStoreBackend, KeyValueStoreInfo, KeyValueStoreItemData, KeyValueStoreListKeysOptions, KeyValueStoreRecord,
-    StorageBackend, StorageIdentifier,
+    StorageBackend, StorageIdentity, StorageKind, StorageRef,
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::events::{EventKind, EventManager};
@@ -29,6 +29,7 @@ pub const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 /// Handle to a key-value store. Cloning is cheap and clones share the storage.
 #[derive(Clone)]
 pub struct KeyValueStore {
+    identity: Arc<StorageIdentity>,
     backend: Arc<dyn KeyValueStoreBackend>,
     cache_link: CacheLink,
     counters: Arc<KeyValueStoreCounters>,
@@ -217,18 +218,34 @@ impl KeyValueStore {
     /// Opens a new handle on `storage`, outside the instance cache of [`Services`];
     /// [`Services::open_key_value_store`]
     /// returns the same instance on every call.
-    pub async fn open(storage: &dyn StorageBackend, id: &StorageIdentifier) -> StorageResult<Self> {
-        Ok(KeyValueStore::from_backend(storage.create_key_value_store_backend(id).await?))
+    pub async fn open(storage: &dyn StorageBackend, id: impl Into<StorageRef>) -> StorageResult<Self> {
+        let id = &id.into().resolve(storage, StorageKind::KeyValueStore).await?;
+        let backend = storage.create_key_value_store_backend(id).await?;
+        let info = backend.get_metadata().await?;
+        Ok(KeyValueStore::from_backend(info.id, info.name, backend))
     }
 
-    pub fn from_backend(backend: Arc<dyn KeyValueStoreBackend>) -> Self {
+    /// A handle on `backend`, the store with this `id` and `name` (`new KeyValueStore({ id,
+    /// name, client })`).
+    pub fn from_backend(id: impl Into<String>, name: Option<String>, backend: Arc<dyn KeyValueStoreBackend>) -> Self {
         KeyValueStore {
+            identity: StorageIdentity::new(id, name),
             backend,
             cache_link: CacheLink::default(),
             counters: Arc::default(),
             events: None,
             auto_saved: Arc::default(),
         }
+    }
+
+    /// The id the storage backend gave this storage (`id`).
+    pub fn id(&self) -> &str {
+        &self.identity.id
+    }
+
+    /// The name of a named storage (`name`); `None` for the default and aliased ones.
+    pub fn name(&self) -> Option<&str> {
+        self.identity.name.as_deref()
     }
 
     pub(crate) fn with_cache_link(mut self, link: CacheLink) -> Self {
@@ -551,6 +568,7 @@ impl KeyValueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::backend::StorageIdentifier;
 
     #[tokio::test]
     async fn values_entries_and_for_each_key_as_in_js() {

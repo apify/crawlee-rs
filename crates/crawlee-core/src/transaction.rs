@@ -391,7 +391,7 @@ mod tests {
 
     #[tokio::test]
     async fn callbacks_see_a_failed_commit_and_may_replace_its_error() {
-        let dataset = Dataset::from_backend(Arc::new(BrokenDataset { hangs: false }));
+        let dataset = Dataset::from_backend("test", None, Arc::new(BrokenDataset { hangs: false }));
         let seen = Arc::new(Mutex::new(Vec::new()));
 
         let tx = StorageTransaction::new();
@@ -441,7 +441,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_commit_has_a_time_limit() {
-        let dataset = Dataset::from_backend(Arc::new(BrokenDataset { hangs: true }));
+        let dataset = Dataset::from_backend("test", None, Arc::new(BrokenDataset { hangs: true }));
         let tx = StorageTransaction::new();
         tx.set_commit_timeout(Duration::from_millis(20));
         tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
@@ -524,10 +524,10 @@ mod tests {
     #[tokio::test]
     async fn commit_writes_stores_first_then_one_push_per_dataset() {
         let log = WriteLog::default();
-        let a = Dataset::from_backend(Arc::new(LoggingDataset { name: "a", log: log.clone() }));
-        let b = Dataset::from_backend(Arc::new(LoggingDataset { name: "b", log: log.clone() }));
-        let s = KeyValueStore::from_backend(Arc::new(LoggingStore { name: "s", log: log.clone() }));
-        let t = KeyValueStore::from_backend(Arc::new(LoggingStore { name: "t", log: log.clone() }));
+        let a = Dataset::from_backend("test", None, Arc::new(LoggingDataset { name: "a", log: log.clone() }));
+        let b = Dataset::from_backend("test", None, Arc::new(LoggingDataset { name: "b", log: log.clone() }));
+        let s = KeyValueStore::from_backend("test", None, Arc::new(LoggingStore { name: "s", log: log.clone() }));
+        let t = KeyValueStore::from_backend("test", None, Arc::new(LoggingStore { name: "t", log: log.clone() }));
 
         let tx = StorageTransaction::new();
         tx.push_data(&a, &json!({ "n": 1 })).unwrap();

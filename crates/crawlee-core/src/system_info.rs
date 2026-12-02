@@ -46,7 +46,7 @@ fn is_lambda() -> bool {
 }
 
 /// Whether the process runs in Docker or Kubernetes, detected like Crawlee for JS does.
-pub fn is_containerized() -> bool {
+pub(crate) fn is_containerized() -> bool {
     if is_lambda() {
         return false;
     }
@@ -183,7 +183,7 @@ impl std::fmt::Debug for SystemInfoSampler {
 }
 
 impl SystemInfoSampler {
-    /// `containerized: None` detects it with [`is_containerized`].
+    /// `containerized: None` detects it (from `/.dockerenv`, `/proc/self/cgroup` and `KUBERNETES_SERVICE_HOST`, as `isContainerized()` in JS).
     pub fn new(containerized: Option<bool>, max_used_cpu_ratio: f64) -> Self {
         SystemInfoSampler {
             system: System::new(),
