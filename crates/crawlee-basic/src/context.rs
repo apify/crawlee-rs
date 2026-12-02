@@ -117,7 +117,11 @@ impl CrawlerShared {
     /// Offers a 429 to the request manager. `true` when it paces the domain; the request is then
     /// deferred with a `RequestThrottledError` instead of blaming the session.
     pub fn record_domain_rate_limit(&self, url: &str, wait: Option<Duration>) -> bool {
-        if self.request_manager.record_pacing_signal(&PacingSignal::RateLimited { url: url.to_owned(), wait }) {
+        if self.request_manager.record_pacing_signal(&PacingSignal::RateLimited {
+            url: url.to_owned(),
+            wait,
+            scope: None,
+        }) {
             return true;
         }
         let domain = hostname_of(url);

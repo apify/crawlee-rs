@@ -148,6 +148,10 @@ impl RequestManager for LaterBatchesFail {
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+        self.0.record_pacing_signal(signal)
+    }
 }
 
 /// Collects the messages of the errors logged while it is the default subscriber.
@@ -1188,7 +1192,12 @@ impl crawlee_basic::LoadSignal for TestSignal {
     fn overloaded_ratio(&self) -> f64 {
         0.5
     }
-    fn start(&self, _: &Services, _: Duration) {}
+    fn start(
+        &self,
+        _: &crawlee_basic::LoadSignalStartContext<'_>,
+    ) -> Result<(), crawlee_core::recoverable_state::BoxError> {
+        Ok(())
+    }
     fn stop(&self) {}
     fn sample(&self, _: Option<Duration>) -> Vec<crawlee_basic::autoscaling::LoadSnapshot> {
         vec![crawlee_basic::autoscaling::LoadSnapshot {
@@ -1218,14 +1227,14 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
                 memory: None,
                 event_loop: None,
                 cpu: None,
-                storage: None,
+                storage_backend: None,
                 custom: vec![custom],
             },
             ..ConcurrencyOptions::default()
         })
         .unwrap(),
     );
-    system.start(&services);
+    system.start(&services).unwrap();
     let crawler = BasicCrawler::builder()
         .services(services)
         .concurrency_system(system.clone())
@@ -1312,7 +1321,8 @@ async fn the_enqueue_limit_counts_only_new_requests() {
                 let urls =
                     ["a", "b", "c", "d", "e"].map(|path| url::Url::parse(&format!("https://a.dev/{path}")).unwrap());
                 let result = ctx.enqueue_urls(urls, &crawlee_basic::EnqueueLinksOptions::new().limit(2)).await?;
-                log.lock().push((result.newly_added(), result.skipped.len()));
+                let newly_added = result.added_requests.iter().filter(|added| !added.was_already_present).count();
+                log.lock().push((newly_added, result.requests_over_limit.len()));
                 Ok(())
             }
         })
@@ -1648,6 +1658,10 @@ impl crawlee_core::RequestManager for SlowFetches {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+        self.0.record_pacing_signal(signal)
+    }
 }
 
 #[tokio::test]
@@ -1807,6 +1821,10 @@ impl crawlee_core::RequestManager for FlakyMarks {
     ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+        self.0.record_pacing_signal(signal)
+    }
 }
 
 #[tokio::test]
@@ -1958,6 +1976,10 @@ impl crawlee_core::RequestManager for ExpectedTime {
         self.1.lock().push(duration);
         Ok(())
     }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+        self.0.record_pacing_signal(signal)
+    }
 }
 
 #[tokio::test]
@@ -2039,7 +2061,7 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
     // The caller starts and stops an injected concurrency system.
     assert!(crawler.run(["https://a.dev/1"]).await.is_err());
     let services = services();
-    system.start(&services);
+    system.start(&services).unwrap();
     crawler.run(["https://a.dev/1"]).await.unwrap();
     crawler.run(["https://a.dev/2"]).await.unwrap();
     assert!(system.is_running());
@@ -2435,7 +2457,7 @@ async fn always_rate_limited(services: &Services, keep_alive: bool, hits: Arc<At
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
                 let url = ctx.request().url.clone();
-                assert!(throttler.record_pacing_signal(&PacingSignal::RateLimited { url, wait: None }));
+                assert!(throttler.record_pacing_signal(&PacingSignal::RateLimited { url, wait: None, scope: None }));
                 Err(RequestThrottledError::new("429").into())
             }
         })

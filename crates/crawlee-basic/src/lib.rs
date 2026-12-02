@@ -20,7 +20,7 @@ pub mod throttling;
 pub mod timeout;
 
 pub use crate::autoscaling::{
-    ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalsOptions,
+    ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalStartContext, LoadSignalsOptions,
 };
 pub use crate::context::{BasicContext, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
@@ -28,8 +28,8 @@ pub use crate::crawler::{
     StatusMessageInfo, StorageWriteMode, StorageWritePolicy, TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
 };
 pub use crate::enqueue::{
-    CrawlerAddRequestsOptions, EnqueueLinksOptions, EnqueueLinksResult, SkipReason, SkippedRequest,
-    SkippedRequestCallback, skipped_request_callback,
+    CrawlerAddRequestsOptions, EnqueueLinksOptions, SkipReason, SkippedRequest, SkippedRequestCallback,
+    skipped_request_callback,
 };
 pub use crate::errors::{
     ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError, PersistentRateLimitError,
@@ -47,3 +47,4 @@ pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};
 pub use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
 pub use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+pub use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;

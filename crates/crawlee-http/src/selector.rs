@@ -2,7 +2,7 @@
 //! `:contains()`, `:icontains()` and css-select's aliases (`:checked`, `:disabled`, `:header`,
 //! `:input`, …), which `scraper` does not support.
 //!
-//! The engine is the `selectors` crate `scraper` is built on, with a [`SelectorImpl`] of its own
+//! The engine is the `selectors` crate `scraper` is built on, with a `SelectorImpl` of its own
 //! for these pseudo-classes, matching `scraper`'s elements.
 
 use std::fmt;

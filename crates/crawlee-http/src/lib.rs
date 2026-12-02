@@ -21,4 +21,4 @@ pub use crate::http::{
     PreNavigationHook,
 };
 
-pub use crawlee_basic::{EnqueueLinksOptions, EnqueueLinksResult};
+pub use crawlee_basic::{AddRequestsBatchedResult, EnqueueLinksOptions};

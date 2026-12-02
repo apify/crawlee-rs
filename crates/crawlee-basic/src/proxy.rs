@@ -50,26 +50,21 @@ fn decode_credential(text: &str) -> String {
     percent_encoding::percent_decode_str(text).decode_utf8().map_or_else(|_| text.to_owned(), Into::into)
 }
 
-/// Source of proxies for new sessions.
+/// Source of the proxies of sessions (`IProxyConfiguration`).
 pub trait ProxySource: Send + Sync {
-    /// The proxy for a new session, or `None` to connect directly.
-    fn new_proxy_info(&self, session_id: &str) -> Option<ProxyInfo>;
+    /// The proxy of a session, or `None` to connect directly (`newProxyInfo(proxyInfo?)`).
+    /// Without `restored`, a new proxy for a new session. With it, the proxy of a session restored
+    /// from the saved state of the session pool: return the equivalent usable in the current
+    /// environment (for example, the Apify Proxy endpoint after a migration), or `restored`
+    /// itself when there is nothing to refresh.
+    fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo>;
 
     /// [`new_proxy_info`](Self::new_proxy_info) for a source that has to wait for its proxies,
-    /// or can fail to get one (an async `newUrlFunction`). The session pool calls this one;
-    /// by default it is the synchronous one.
-    fn new_proxy_info_async<'a>(&'a self, session_id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<ProxyInfo>>> {
-        let proxy_info = self.new_proxy_info(session_id);
+    /// or can fail to get one (an async `newUrlFunction`). The session pool makes new sessions
+    /// with this one; by default it is the synchronous one.
+    fn new_proxy_info_async(&self, restored: Option<ProxyInfo>) -> BoxFuture<'_, anyhow::Result<Option<ProxyInfo>>> {
+        let proxy_info = self.new_proxy_info(restored);
         Box::pin(std::future::ready(Ok(proxy_info)))
-    }
-
-    /// The proxy of a session restored from the saved state of the session pool. Return the
-    /// equivalent proxy usable in the current environment (for example, the Apify Proxy endpoint
-    /// after a migration), the argument itself when there is nothing to refresh, or `None` to
-    /// connect directly. Does not create a new proxy for an existing session, unlike
-    /// [`new_proxy_info`](Self::new_proxy_info).
-    fn restored_proxy_info(&self, _session_id: &str, restored: ProxyInfo) -> Option<ProxyInfo> {
-        Some(restored)
     }
 }
 
@@ -212,9 +207,13 @@ impl ProxyConfiguration {
 }
 
 impl ProxySource for ProxyConfiguration {
-    /// The next proxy. With an async new-URL function there is none here: it is called by
-    /// [`new_proxy_info_async`](ProxySource::new_proxy_info_async), which the session pool uses.
-    fn new_proxy_info(&self, _session_id: &str) -> Option<ProxyInfo> {
+    /// The next proxy, or a restored one as it is. With an async new-URL function there is no new
+    /// one here: it is called by [`new_proxy_info_async`](ProxySource::new_proxy_info_async),
+    /// which the session pool uses.
+    fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
+        if restored.is_some() {
+            return restored;
+        }
         if matches!(self.urls, Urls::AsyncFunction(_)) {
             tracing::error!(
                 "A ProxyConfiguration with an async new-URL function gives its proxies through new_proxy_info_async"
@@ -223,8 +222,13 @@ impl ProxySource for ProxyConfiguration {
         self.next_url().map(ProxyInfo::from_url)
     }
 
-    fn new_proxy_info_async<'a>(&'a self, _session_id: &'a str) -> BoxFuture<'a, anyhow::Result<Option<ProxyInfo>>> {
-        Box::pin(async move { Ok(self.new_url().await?.map(ProxyInfo::from_url)) })
+    fn new_proxy_info_async(&self, restored: Option<ProxyInfo>) -> BoxFuture<'_, anyhow::Result<Option<ProxyInfo>>> {
+        Box::pin(async move {
+            if restored.is_some() {
+                return Ok(restored);
+            }
+            Ok(self.new_url().await?.map(ProxyInfo::from_url))
+        })
     }
 }
 
@@ -235,10 +239,10 @@ mod tests {
     #[test]
     fn round_robin() {
         let config = ProxyConfiguration::new(["http://user:pass@p1:8000", "http://p2:8000"]).unwrap();
-        let first = config.new_proxy_info("a").unwrap();
+        let first = config.new_proxy_info(None).unwrap();
         assert_eq!((first.hostname.as_str(), first.username.as_str(), first.password.as_str()), ("p1", "user", "pass"));
-        assert_eq!(config.new_proxy_info("b").unwrap().hostname, "p2");
-        assert_eq!(config.new_proxy_info("c").unwrap().hostname, "p1");
+        assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p2");
+        assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p1");
         assert!(ProxyConfiguration::new(["ftp://p"]).is_err());
     }
 
@@ -256,9 +260,9 @@ mod tests {
     #[test]
     fn null_entries_connect_directly() {
         let config = ProxyConfiguration::new([Some("http://p1:8000"), None]).unwrap();
-        assert_eq!(config.new_proxy_info("a").unwrap().hostname, "p1");
-        assert!(config.new_proxy_info("b").is_none());
-        assert_eq!(config.new_proxy_info("c").unwrap().hostname, "p1");
+        assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p1");
+        assert!(config.new_proxy_info(None).is_none());
+        assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p1");
     }
 
     #[test]
@@ -273,8 +277,8 @@ mod tests {
             let n = calls.fetch_add(1, Ordering::Relaxed);
             n.is_multiple_of(2).then(|| Url::parse(&format!("http://p{n}:8000")).unwrap())
         });
-        assert_eq!(config.new_proxy_info("a").unwrap().hostname, "p0");
-        assert!(config.new_proxy_info("b").is_none(), "None means no proxy");
+        assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p0");
+        assert!(config.new_proxy_info(None).is_none(), "None means no proxy");
         assert_eq!(config.new_url().await.unwrap().unwrap().host_str(), Some("p2"));
     }
 
@@ -294,10 +298,10 @@ mod tests {
                 }
             }
         });
-        let first = config.new_proxy_info_async("a").await.unwrap().unwrap();
+        let first = config.new_proxy_info_async(None).await.unwrap().unwrap();
         assert_eq!((first.hostname.as_str(), first.username.as_str()), ("p0", "user"));
-        assert!(config.new_proxy_info_async("b").await.unwrap().is_none(), "None means no proxy");
-        let invalid = config.new_proxy_info_async("c").await.unwrap_err().to_string();
+        assert!(config.new_proxy_info_async(None).await.unwrap().is_none(), "None means no proxy");
+        let invalid = config.new_proxy_info_async(None).await.unwrap_err().to_string();
         assert!(invalid.starts_with("The provided newUrlFunction did not return a valid URL.\nCause: "), "{invalid}");
         assert_eq!(config.new_url().await.unwrap_err().to_string(), "the proxy service is down");
         assert_eq!(calls.load(Ordering::Relaxed), 4);
@@ -308,7 +312,7 @@ mod tests {
     #[test]
     fn configured_proxies_are_not_session_specific() {
         let config = ProxyConfiguration::new(["http://p1:8000"]).unwrap();
-        let info = config.new_proxy_info("a").unwrap();
+        let info = config.new_proxy_info(None).unwrap();
         assert!(!info.session_specific);
         assert!(!info.ignore_tls_errors);
     }

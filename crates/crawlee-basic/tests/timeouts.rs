@@ -85,6 +85,10 @@ impl RequestManager for LockExtensions {
         self.1.lock().push((request.url.clone(), by));
         Ok(true)
     }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+        self.0.record_pacing_signal(signal)
+    }
 }
 
 /// `extend_timeout` pushes back the handler's timeout and the request timeout together, and asks

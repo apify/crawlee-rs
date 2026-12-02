@@ -14,11 +14,13 @@ use super::request_queue::RequestManager;
 use crate::errors::StorageResult;
 use crate::request::Request;
 
-/// Which requests a pacing signal covers.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Which requests a pacing signal covers (`PacingScope`): a hostname, a registrable domain, or
+/// a grouping of a manager's own, by name.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PacingScope {
     Hostname,
     RegistrableDomain,
+    Other(String),
 }
 
 /// Something a crawler learned about how fast it may hit a site, offered to its request manager
@@ -26,8 +28,10 @@ pub enum PacingScope {
 /// `ThrottlingRequestManager`) takes it; a plain queue ignores it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PacingSignal {
-    /// The site answered HTTP 429, possibly with a `Retry-After`.
-    RateLimited { url: String, wait: Option<Duration> },
+    /// The site answered HTTP 429, possibly with a `Retry-After`. The scope is how far the refusal
+    /// reaches, if the reporter can tell; without one, the manager applies it however it groups
+    /// requests.
+    RateLimited { url: String, wait: Option<Duration>, scope: Option<PacingScope> },
     /// The site asks for at least `interval` between requests (robots.txt `Crawl-delay`).
     MinInterval { url: String, interval: Duration, scope: Option<PacingScope> },
     /// At least `interval` between requests to every site (`same_domain_delay`).
@@ -35,7 +39,7 @@ pub enum PacingSignal {
 }
 
 /// Whether a request source has a request now, will have one later, never will, or is done: the
-/// answer of [`RequestManager::check_readiness`] (`RequestSourceStatus` of `checkReadiness`).
+/// answer of [`RequestLoader::check_readiness`] (`RequestSourceStatus` of `checkReadiness`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RequestSourceStatus {
     /// The next fetch is expected to hand a request over.
@@ -352,6 +356,10 @@ mod tests {
 
     #[async_trait]
     impl RequestManager for RefusingManager {
+        fn record_pacing_signal(&self, _: &PacingSignal) -> bool {
+            false
+        }
+
         async fn add_requests(&self, _: Vec<Request>, _: bool) -> StorageResult<BatchAddRequestsResult> {
             Err(crate::StorageError::Backend("Add failed".into()))
         }
