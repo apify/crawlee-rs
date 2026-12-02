@@ -19,6 +19,19 @@ use serde_json::value::RawValue;
 use crate::errors::StorageResult;
 use crate::request::Request;
 
+/// The id and name a storage was opened with (`readonly id`, `readonly name` in JS).
+#[derive(Debug, Default)]
+pub(crate) struct StorageIdentity {
+    pub(crate) id: String,
+    pub(crate) name: Option<String>,
+}
+
+impl StorageIdentity {
+    pub(crate) fn new(id: impl Into<String>, name: Option<String>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(StorageIdentity { id: id.into(), name })
+    }
+}
+
 /// Identifies a storage. The default storage is run-scoped (emptied on start), as are aliased
 /// storages; named storages persist across runs.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -41,6 +54,56 @@ impl StorageIdentifier {
 
     pub fn alias(alias: impl Into<String>) -> Self {
         StorageIdentifier::Alias(alias.into())
+    }
+}
+
+/// What the `open` functions take (`string | StorageIdentifier` in JS): an explicit
+/// [`StorageIdentifier`], or a bare string, which is the id of a storage when the backend has
+/// one with that id ([`StorageBackend::storage_exists`]) and its name otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum StorageRef {
+    Identifier(StorageIdentifier),
+    IdOrName(String),
+}
+
+impl StorageRef {
+    /// The explicit identifier this stands for in `storage` (`resolveStorageIdentifier`).
+    pub async fn resolve(self, storage: &dyn StorageBackend, kind: StorageKind) -> StorageResult<StorageIdentifier> {
+        Ok(match self {
+            StorageRef::Identifier(identifier) => identifier,
+            StorageRef::IdOrName(value) if storage.storage_exists(&value, kind).await? => StorageIdentifier::Id(value),
+            StorageRef::IdOrName(value) => StorageIdentifier::Name(value),
+        })
+    }
+}
+
+impl From<StorageIdentifier> for StorageRef {
+    fn from(identifier: StorageIdentifier) -> Self {
+        StorageRef::Identifier(identifier)
+    }
+}
+
+impl From<&StorageIdentifier> for StorageRef {
+    fn from(identifier: &StorageIdentifier) -> Self {
+        StorageRef::Identifier(identifier.clone())
+    }
+}
+
+impl From<&str> for StorageRef {
+    fn from(id_or_name: &str) -> Self {
+        StorageRef::IdOrName(id_or_name.to_owned())
+    }
+}
+
+impl From<String> for StorageRef {
+    fn from(id_or_name: String) -> Self {
+        StorageRef::IdOrName(id_or_name)
+    }
+}
+
+impl From<&String> for StorageRef {
+    fn from(id_or_name: &String) -> Self {
+        StorageRef::IdOrName(id_or_name.clone())
     }
 }
 

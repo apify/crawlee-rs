@@ -10,7 +10,7 @@ use regex::{Regex, RegexBuilder};
 
 use super::backend::{
     BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo, RequestQueueBackend, RequestQueueInfo,
-    StorageBackend, StorageIdentifier,
+    StorageBackend, StorageIdentity, StorageKind, StorageRef,
 };
 use super::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
@@ -394,6 +394,7 @@ struct RequestQueueCounters {
 /// the queue.
 #[derive(Clone)]
 pub struct RequestQueue {
+    identity: Arc<StorageIdentity>,
     backend: Arc<dyn RequestQueueBackend>,
     cache_link: CacheLink,
     added: Arc<Mutex<DedupCache>>,
@@ -418,12 +419,18 @@ impl RequestQueue {
     /// Opens a new handle on `storage`, outside the instance cache of [`Services`](crate::Services);
     /// [`Services::open_request_queue`](crate::Services::open_request_queue)
     /// returns the same instance on every call.
-    pub async fn open(storage: &dyn StorageBackend, id: &StorageIdentifier) -> StorageResult<Self> {
-        Ok(Self::from_backend(storage.create_request_queue_backend(id).await?))
+    pub async fn open(storage: &dyn StorageBackend, id: impl Into<StorageRef>) -> StorageResult<Self> {
+        let id = &id.into().resolve(storage, StorageKind::RequestQueue).await?;
+        let backend = storage.create_request_queue_backend(id).await?;
+        let info = backend.get_metadata().await?;
+        Ok(Self::from_backend(info.id, info.name, backend))
     }
 
-    pub fn from_backend(backend: Arc<dyn RequestQueueBackend>) -> Self {
+    /// A handle on `backend`, the queue with this `id` and `name` (`new RequestQueue({ id,
+    /// name, client })`).
+    pub fn from_backend(id: impl Into<String>, name: Option<String>, backend: Arc<dyn RequestQueueBackend>) -> Self {
         RequestQueue {
+            identity: StorageIdentity::new(id, name),
             backend,
             cache_link: CacheLink::default(),
             added: Arc::default(),
@@ -434,6 +441,16 @@ impl RequestQueue {
             in_progress_batches: InProgressBatches::default(),
             paused_for_migration: Arc::default(),
         }
+    }
+
+    /// The id the storage backend gave this storage (`id`).
+    pub fn id(&self) -> &str {
+        &self.identity.id
+    }
+
+    /// The name of a named storage (`name`); `None` for the default and aliased ones.
+    pub fn name(&self) -> Option<&str> {
+        self.identity.name.as_deref()
     }
 
     /// Stops fetching requests once `events` emits [`Event::Migrating`](crate::Event::Migrating),
@@ -728,6 +745,7 @@ impl RequestManager for RequestQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::backend::StorageIdentifier;
 
     #[tokio::test]
     async fn downloads_a_list_of_urls_as_in_js() {
@@ -915,7 +933,7 @@ mod tests {
     async fn a_request_the_backend_rejects_is_an_error_not_already_present() {
         let storage = MemoryStorageBackend::new();
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
 
         backend.reject.store(true, Ordering::Relaxed);
         let err = queue.add_request("https://example.com/a", false).await.unwrap_err();
@@ -931,7 +949,7 @@ mod tests {
     async fn a_batch_reaches_the_backend_without_repeated_unique_keys() {
         let storage = MemoryStorageBackend::new();
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
 
         for forefront in [false, true] {
             let requests = ["https://example.com/a", "https://example.com/a/", "https://example.com/b"]
@@ -960,7 +978,7 @@ mod tests {
 
         // A new client learns from the backend that the request was handled, and remembers it.
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
         for _ in 0..2 {
             let added = queue.add_request("https://example.com/a", false).await.unwrap();
             assert!(added.was_already_present && added.was_already_handled);
@@ -972,7 +990,7 @@ mod tests {
     async fn a_cached_forefront_add_is_served_from_the_cache() {
         let storage = MemoryStorageBackend::new();
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
         queue.add_request("https://example.com/a", false).await.unwrap();
         let again = queue.add_request("https://example.com/a", true).await.unwrap();
         assert!(again.was_already_present);
@@ -983,7 +1001,7 @@ mod tests {
     async fn marking_and_reclaiming_update_the_cache() {
         let storage = MemoryStorageBackend::new();
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
         queue.add_request("https://example.com/a", false).await.unwrap();
         let mut request = queue.fetch_next_request().await.unwrap().unwrap();
         // As in JS, the cache keeps the `was_already_handled` the backend reports: the state
@@ -1008,7 +1026,7 @@ mod tests {
     async fn the_expected_processing_time_is_only_raised() {
         let storage = MemoryStorageBackend::new();
         let backend = RecordingBackend::new(&storage).await;
-        let queue = RequestQueue::from_backend(backend.clone());
+        let queue = RequestQueue::from_backend("test", None, backend.clone());
         for secs in [60, 30, 90, 90] {
             queue.set_expected_request_processing_time(Duration::from_secs(secs)).await.unwrap();
         }

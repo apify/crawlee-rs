@@ -18,7 +18,7 @@ use crawlee_core::request::crypto_random_object_id;
 use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services,
+    Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services, StorageRef,
     StorageTransaction,
 };
 use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, SendOptions};
@@ -433,10 +433,10 @@ impl BasicContext {
     /// through the crawler's services, as `getKeyValueStore()` hands it to a handler: its
     /// [`set_value`](ContextKeyValueStore::set_value) is part of this attempt's transaction, and
     /// its [`get_value`](ContextKeyValueStore::get_value) sees the attempt's own writes.
-    pub async fn get_key_value_store(&self, id: &StorageIdentifier) -> anyhow::Result<ContextKeyValueStore> {
-        let store = match id {
-            StorageIdentifier::Default => self.scope.shared.key_value_store.clone(),
-            _ => self.scope.shared.services.open_key_value_store(id).await?,
+    pub async fn get_key_value_store(&self, id: impl Into<StorageRef>) -> anyhow::Result<ContextKeyValueStore> {
+        let store = match id.into() {
+            StorageRef::Identifier(StorageIdentifier::Default) => self.scope.shared.key_value_store.clone(),
+            id => self.scope.shared.services.open_key_value_store(id).await?,
         };
         Ok(ContextKeyValueStore { store, scope: self.scope.clone() })
     }

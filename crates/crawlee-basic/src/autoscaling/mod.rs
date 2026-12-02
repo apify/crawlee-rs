@@ -155,7 +155,7 @@ impl SystemStatusInfo {
 }
 
 /// Evaluates the signals over the current (20 s) and historical (30 s) windows.
-pub struct SystemStatus {
+pub(crate) struct SystemStatus {
     signals: Vec<Arc<dyn LoadSignal>>,
     current_history: Duration,
     history: Duration,
@@ -188,7 +188,7 @@ impl SystemStatus {
     }
 
     /// The status over the historical window, which drives the scaling. Every signal counts.
-    pub fn historical_status(&self) -> SystemStatusInfo {
+    pub(crate) fn historical_status(&self) -> SystemStatusInfo {
         self.status(self.history, false)
     }
 
@@ -386,9 +386,10 @@ impl ConcurrencySystem {
         state.clamp_desired();
     }
 
+    #[cfg(test)]
     /// Sets the desired concurrency (`desiredConcurrency = value` in JS), up or down. Unlike JS,
     /// it is kept within the minimum and the maximum concurrency, as the autoscaling keeps it.
-    pub fn set_desired_concurrency(&self, desired: usize) {
+    pub(crate) fn set_desired_concurrency(&self, desired: usize) {
         let mut state = self.state.lock();
         state.desired = desired;
         state.clamp_desired();
@@ -492,13 +493,13 @@ impl ConcurrencySystem {
     }
 
     /// [`has_capacity_for_task`](Self::has_capacity_for_task), and the per-minute limit is not reached.
-    pub fn can_start_task(&self) -> bool {
+    pub(crate) fn can_start_task(&self) -> bool {
         self.has_capacity_for_task() && !self.state.lock().over_max_tasks_per_minute(self.options.max_tasks_per_minute)
     }
 
     /// Counts a task as started, whatever the capacity. Pair it with
     /// [`register_task_end`](Self::register_task_end).
-    pub fn register_task_start(&self) {
+    pub(crate) fn register_task_start(&self) {
         let mut state = self.state.lock();
         state.current += 1;
         if let Some(this_second) = state.tasks_per_minute.front_mut() {
@@ -506,7 +507,7 @@ impl ConcurrencySystem {
         }
     }
 
-    /// Registers a task start if [`can_start_task`](Self::can_start_task).
+    /// Registers a task start if there is capacity for it ([`has_capacity_for_task`](Self::has_capacity_for_task)) and the per-minute limit is not reached.
     pub fn try_register_task_start(&self) -> bool {
         let can_start = self.can_start_task();
         if can_start {
@@ -527,14 +528,15 @@ impl ConcurrencySystem {
         self.status.current_status()
     }
 
+    #[cfg(test)]
     /// The load over the historical window (`snapshot_history`, 30 s), which
     /// [`autoscale`](Self::autoscale) scales on. Every signal counts in `is_system_idle`.
-    pub fn historical_status(&self) -> SystemStatusInfo {
+    pub(crate) fn historical_status(&self) -> SystemStatusInfo {
         self.status.historical_status()
     }
 
     /// One autoscaling step; runs every `autoscale_interval` while started.
-    pub fn autoscale(&self) {
+    pub(crate) fn autoscale(&self) {
         let status = self.status.historical_status();
         let mut state = self.state.lock();
         if state.over_max_tasks_per_minute(self.options.max_tasks_per_minute) {

@@ -3009,7 +3009,7 @@ async fn a_queue_moving_from_memory_mid_crawl_handles_every_request_once() {
     let log = seen.clone();
     let crawler = BasicCrawler::builder()
         .services(services())
-        .request_manager(Arc::new(RequestQueue::from_backend(spilling.clone())))
+        .request_manager(Arc::new(RequestQueue::from_backend("test", None, spilling.clone())))
         .min_concurrency(10)
         .max_concurrency(10)
         .request_handler(move |ctx: BasicContext| {
@@ -3054,7 +3054,7 @@ async fn a_request_list_beside_a_queue_moving_from_memory() {
             SpillingOptions { spill_after: None, max_requests: None },
         ))
     };
-    let queue: Arc<dyn RequestManager> = Arc::new(RequestQueue::from_backend(spilling.clone()));
+    let queue: Arc<dyn RequestManager> = Arc::new(RequestQueue::from_backend("test", None, spilling.clone()));
     let manager = Arc::new(list.with_queue(Some(queue)).await.unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let (log, moving) = (seen.clone(), spilling.clone());
@@ -3418,4 +3418,34 @@ async fn a_statistics_recorder_of_ones_own_is_told_about_every_request() {
         assert!(events.contains(&expected), "{expected} in {events:?}");
     }
     assert_eq!(events.iter().filter(|event| event.starts_with("start ")).count(), 4, "{events:?}");
+}
+
+/// A crawler's own storage backend and configuration replace only those parts of the ambient
+/// services, as v4's `storageBackend` and `configuration` options do.
+#[tokio::test]
+async fn a_crawler_can_have_its_own_storage_backend_and_configuration() {
+    let ambient = services();
+    let storage: Arc<dyn crawlee_core::storage::backend::StorageBackend> =
+        Arc::new(crawlee_core::storage::memory::MemoryStorageBackend::new());
+    let own = Services::with_configuration(Configuration { purge_on_start: false, ..Default::default() }, storage);
+    own.open_dataset(&StorageIdentifier::Default).await.unwrap().push_data(&json!({ "earlier": true })).await.unwrap();
+
+    let crawler = BasicCrawler::builder()
+        .services(ambient.clone())
+        .storage_backend(own.storage.clone())
+        // Not purged on start: the earlier item stays.
+        .configuration(Configuration { purge_on_start: false, ..Default::default() })
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.push_data(&json!({ "url": ctx.request().url }))?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+
+    assert_eq!(items(&crawler).await.len(), 2);
+    assert_eq!(own.open_dataset(&StorageIdentifier::Default).await.unwrap().get_all::<Value>().await.unwrap().len(), 2);
+    let ambient_items =
+        ambient.open_dataset(&StorageIdentifier::Default).await.unwrap().get_all::<Value>().await.unwrap();
+    assert!(ambient_items.is_empty(), "the ambient storage is not used");
 }

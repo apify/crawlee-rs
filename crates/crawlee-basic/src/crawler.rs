@@ -12,11 +12,12 @@ use tracing::Instrument as _;
 
 use crate::telemetry::{self, RequestSpan};
 
+use crawlee_core::storage::backend::{StorageBackend, StorageRef};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    CriticalError, Dataset, DatasetExportOptions, Event, EventKind, KeyValueStore, PacingScope, PacingSignal,
-    PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
-    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
+    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, EventManager, KeyValueStore,
+    PacingScope, PacingSignal, PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem,
+    RequestSourceStatus, RequestState, SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -372,6 +373,9 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
     services: Option<Services>,
+    configuration: Option<Configuration>,
+    storage_backend: Option<Arc<dyn StorageBackend>>,
+    event_manager: Option<EventManager>,
     request_manager: Option<Arc<dyn RequestManager>>,
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Option<Arc<dyn HttpClient>>,
@@ -397,6 +401,9 @@ where
             task_loop: TaskLoopOptions::default(),
             options: CrawlerOptions::default(),
             services: None,
+            configuration: None,
+            storage_backend: None,
+            event_manager: None,
             request_manager: None,
             request_list: None,
             http_client: None,
@@ -580,6 +587,28 @@ where
         self
     }
 
+    /// The configuration of this crawler (`configuration`). Its storage backend and event
+    /// manager stay those of [`services`](Self::services) (or of [`Services::global`]) unless
+    /// given too.
+    pub fn configuration(mut self, configuration: Configuration) -> Self {
+        self.configuration = Some(configuration);
+        self
+    }
+
+    /// Where the storages of this crawler live (`storageBackend`); the rest of its services
+    /// stay those of [`services`](Self::services) (or of [`Services::global`]).
+    pub fn storage_backend(mut self, storage: Arc<dyn StorageBackend>) -> Self {
+        self.storage_backend = Some(storage);
+        self
+    }
+
+    /// The events this crawler listens to and emits (`eventManager`); the rest of its services
+    /// stay those of [`services`](Self::services) (or of [`Services::global`]).
+    pub fn event_manager(mut self, events: EventManager) -> Self {
+        self.event_manager = Some(events);
+        self
+    }
+
     /// Where requests come from. Defaults to the default request queue of the services.
     pub fn request_manager(mut self, manager: Arc<dyn RequestManager>) -> Self {
         self.request_manager = Some(manager);
@@ -652,7 +681,11 @@ where
         let has_explicit_id = self.options.id.is_some();
         let id = self.options.id.clone().unwrap_or_else(|| instance_index.to_string());
 
-        let services = self.services.unwrap_or_else(|| Services::global().clone());
+        let services = self.services.unwrap_or_else(|| Services::global().clone()).with_parts(
+            self.configuration,
+            self.storage_backend,
+            self.event_manager,
+        );
         if self.session_pool.is_some() && self.proxies.is_some() {
             tracing::warn!(
                 "Both `session_pool` and `proxy_configuration` were provided to the crawler. The \
@@ -1029,13 +1062,13 @@ where
     pub async fn push_data_to<T: Serialize + ?Sized>(
         &self,
         data: &T,
-        dataset: &StorageIdentifier,
+        dataset: impl Into<StorageRef>,
     ) -> anyhow::Result<()> {
         Ok(self.get_dataset(dataset).await?.push_data(data).await?)
     }
 
     /// The dataset `id`, opened through the crawler's services (`crawler.getDataset()`).
-    pub async fn get_dataset(&self, id: &StorageIdentifier) -> anyhow::Result<Dataset> {
+    pub async fn get_dataset(&self, id: impl Into<StorageRef>) -> anyhow::Result<Dataset> {
         Ok(self.inner.services.open_dataset(id).await?)
     }
 

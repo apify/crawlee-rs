@@ -13,7 +13,7 @@ pub mod dataset {
 
     use crate::Services;
     use crate::errors::StorageResult;
-    use crate::storage::backend::{DatasetListOptions, StorageIdentifier};
+    use crate::storage::backend::{DatasetListOptions, StorageIdentifier, StorageRef};
     use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetPage};
 
     /// Options of [`export_to_json`] and [`export_to_csv`] (`DatasetExportToOptions` in JS).
@@ -27,7 +27,7 @@ pub mod dataset {
     }
 
     /// Opens a dataset of the global services (`Dataset.open()`).
-    pub async fn open(id: &StorageIdentifier) -> StorageResult<Dataset> {
+    pub async fn open(id: impl Into<StorageRef>) -> StorageResult<Dataset> {
         Services::global().open_dataset(id).await
     }
 
@@ -71,11 +71,12 @@ pub mod key_value_store {
     use crate::Services;
     use crate::errors::StorageResult;
     use crate::recoverable_state::SerdeState;
+    use crate::storage::backend::StorageRef;
     use crate::storage::backend::{KeyValueStoreRecord, StorageIdentifier};
     use crate::storage::key_value_store::KeyValueStore;
 
     /// Opens a key-value store of the global services (`KeyValueStore.open()`).
-    pub async fn open(id: &StorageIdentifier) -> StorageResult<KeyValueStore> {
+    pub async fn open(id: impl Into<StorageRef>) -> StorageResult<KeyValueStore> {
         Services::global().open_key_value_store(id).await
     }
 
