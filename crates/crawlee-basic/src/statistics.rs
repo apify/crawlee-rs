@@ -522,10 +522,17 @@ impl Statistics {
 
     pub fn start(&self) {
         let now = Utc::now();
+        let now_millis = now.timestamp_millis();
         let mut times = self.times.lock();
-        if !self.restored.load(Ordering::Acquire) || times.instance_start_millis.is_none() {
-            times.instance_start_millis = Some(now.timestamp_millis());
-        }
+        let restored = self.restored.swap(false, Ordering::AcqRel);
+        times.instance_start_millis = match (times.instance_start_millis, times.finished_at) {
+            // A restored record was rebased to continue its runtime.
+            (Some(start), _) if restored => Some(start),
+            // Run again without a reset (statistics supplied to the crawler): the runtime goes on
+            // from where the last run ended, without the time between the runs, which JS counts.
+            (Some(start), Some(finished)) => Some(start + (now_millis - finished.timestamp_millis()).max(0)),
+            _ => Some(now_millis),
+        };
         // A restored record keeps the start of the run it belongs to.
         times.started_at.get_or_insert(now);
         times.finished_at = None;
@@ -1228,6 +1235,24 @@ mod tests {
         assert_eq!((snapshot.request_min_duration_millis, snapshot.request_max_duration_millis), (40, 900));
         assert_eq!(snapshot.retry_histogram, [6, 1]);
         assert_eq!(snapshot.status_codes, BTreeMap::from([(200, 5), (404, 2)]));
+    }
+
+    #[test]
+    fn a_second_run_continues_the_runtime_without_the_time_between_runs() {
+        let statistics = Statistics::new();
+        let now = Utc::now().timestamp_millis();
+        {
+            let mut times = statistics.times.lock();
+            // A first run of 5 s that ended an hour ago.
+            times.instance_start_millis = Some(now - 3_605_000);
+            times.finished_at = DateTime::from_timestamp_millis(now - 3_600_000);
+        }
+        statistics.start();
+        let runtime = statistics.runtime_millis();
+        assert!((5_000..6_000).contains(&runtime), "{runtime}");
+        statistics.reset();
+        statistics.start();
+        assert!(statistics.runtime_millis() < 1_000);
     }
 
     #[test]
