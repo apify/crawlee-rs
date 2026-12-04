@@ -438,9 +438,10 @@ impl Transport for ImpitTransport {
             .iter()
             .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
             .collect();
-        // Timeouts are enforced by `RedirectingClient` around the whole exchange, so impit's own
-        // default must not cut a longer deadline short.
-        let request_options = RequestOptions { headers, timeout: Some(None), http3_prior_knowledge: false };
+        // A deadline is enforced by `RedirectingClient` around the whole exchange, so impit's own
+        // 30 s default must not cut it short. Without one, the default stays, as in JS.
+        let timeout = options.has_deadline.then_some(None);
+        let request_options = RequestOptions { headers, timeout, http3_prior_knowledge: false };
         let body = request.body.map(ImpitBody::Bytes);
         let url = request.url.to_string();
 

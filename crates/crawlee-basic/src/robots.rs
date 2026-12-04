@@ -77,7 +77,7 @@ impl RobotsTxtFile {
             cookie_jar: session.map(|session| session.cookie_jar().clone()),
             timeout,
             ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: session.and_then(|session| session.fingerprint_handle().cloned()),
+            fingerprint: session.and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
         Self::find_with_options(url, client, &options).await

@@ -132,6 +132,9 @@ async fn crawl(options: HttpCrawlerOptions, retries: u32, paths: &[&str]) -> (Ve
     (failed, hits.load(Ordering::SeqCst))
 }
 
+/// How a `SessionError` begins, as in JS.
+const SESSION_ERROR: &str = "Detected a session error, retiring session... \n";
+
 fn options() -> HttpCrawlerOptions {
     HttpCrawlerOptions { navigation_timeout: Duration::from_secs(5), ..Default::default() }
 }
@@ -178,6 +181,37 @@ async fn post_navigation_hooks_run_before_the_body_is_read() {
     assert_eq!(failed[0].1, ["rejected by the hook (200 OK)"]);
 }
 
+/// `loaded_url` is set as soon as the response arrives, as in JS: the post-navigation hooks see
+/// it, and so does the failed-request handler of a request that failed on its status.
+#[tokio::test]
+async fn loaded_url_is_set_right_after_the_navigation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let addr = serve(hits).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let (in_hook, in_failed) = (seen.clone(), seen.clone());
+    let options = HttpCrawlerOptions { additional_http_error_status_codes: vec![404], ..options() }
+        .post_navigation_hook(move |ctx: PostNavigationContext| {
+            in_hook.lock().push(("hook", ctx.request().loaded_url.clone()));
+            async move { Ok(ctx) }
+        });
+    let crawler = HttpCrawler::builder_with_options(options)
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+        .failed_request_handler(move |ctx: BasicContext, _err: Arc<anyhow::Error>| {
+            let in_failed = in_failed.clone();
+            async move {
+                in_failed.lock().push(("failed", ctx.request().loaded_url.clone()));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/json-404")]).await.unwrap();
+    let url = Some(format!("http://{addr}/json-404"));
+    assert_eq!(*seen.lock(), [("hook", url.clone()), ("failed", url)]);
+}
+
 #[tokio::test]
 async fn an_unsupported_charset_fails_the_request() {
     let (failed, _) = crawl(options(), 0, &["/klingon"]).await;
@@ -204,8 +238,11 @@ async fn retry_on_blocked_checks_the_content_and_the_status() {
     assert_eq!(
         failed,
         [
-            ("/forbidden".to_owned(), vec!["Blocked by status code 403".to_owned(); 2]),
-            ("/incapsula".to_owned(), vec![r#"Found selectors: iframe[src*="_Incapsula_Resource"]"#.to_owned(); 2]),
+            ("/forbidden".to_owned(), vec![format!("{SESSION_ERROR}Blocked by status code 403"); 2]),
+            (
+                "/incapsula".to_owned(),
+                vec![format!(r#"{SESSION_ERROR}Found selectors: iframe[src*="_Incapsula_Resource"]"#); 2]
+            ),
         ]
     );
 }
@@ -348,7 +385,8 @@ async fn an_unreachable_proxy_retires_the_session_of_each_attempt() {
     assert_eq!(usable, [true, true, false]);
 }
 
-/// `querySelectorAll` / `querySelectorOne` / `waitForSelector` of the HTTP crawler's context.
+/// `querySelectorAll` / `querySelectorOne` / `waitForSelector` / `parseWithCheerio` of the HTTP
+/// crawler's context.
 #[tokio::test]
 async fn query_selectors_fail_when_nothing_matches() {
     let addr = serve(Arc::new(AtomicUsize::new(0))).await;
@@ -361,6 +399,11 @@ async fn query_selectors_fail_when_nothing_matches() {
             ctx.wait_for_selector("title").await?;
             let missing = ctx.wait_for_selector("h1").await.unwrap_err().to_string();
             let missing_one = ctx.query_selector_one("h1", |element| element.text()).await.unwrap_err().to_string();
+            // `parseWithCheerio`, with and without a selector to wait for.
+            let parsed = ctx.parse_with_document(Some("title"), None, |document| document.title()).await?;
+            assert_eq!(parsed.as_deref(), Some("ok"));
+            let parse_missing = ctx.parse_with_document(Some("h1"), None, |_| ()).await.unwrap_err().to_string();
+            assert_eq!(parse_missing, "Selector 'h1' not found.");
             ctx.push_data(&json!({ "count": count, "title": title, "missing": missing, "missing_one": missing_one }))?;
             Ok(())
         })

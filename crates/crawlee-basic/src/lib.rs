@@ -22,7 +22,7 @@ pub mod timeout;
 pub use crate::autoscaling::{
     ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalStartContext, LoadSignalsOptions,
 };
-pub use crate::context::{BasicContext, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource};
+pub use crate::context::{BasicContext, ContextDataset, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, HttpUrlListFetcher,
     SetStatusMessageOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode, StorageWritePolicy,
@@ -30,7 +30,7 @@ pub use crate::crawler::{
 };
 pub use crate::enqueue::{
     CrawlerAddRequestsOptions, EnqueueLinksOptions, SkipReason, SkippedRequest, SkippedRequestCallback,
-    skipped_request_callback,
+    SkippedRequestOutput, skipped_request_callback,
 };
 pub use crate::errors::{
     ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError, PersistentRateLimitError,
@@ -42,7 +42,8 @@ pub use crate::robots::{FindRobotsTxtOptions, RobotsTxtFile};
 pub use crate::router::Router;
 pub use crate::send_request::{SearchParams, SendRequestOptions};
 pub use crate::session::{
-    NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError, SessionPoolOptions, SessionSource,
+    BLOCKED_STATUS_CODES, NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError,
+    SessionPoolOptions, SessionSource,
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};

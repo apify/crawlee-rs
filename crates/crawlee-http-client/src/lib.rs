@@ -250,6 +250,10 @@ pub struct SendOptions {
     pub cookie_jar: Option<Arc<CookieJar>>,
     /// Timeout for the whole request, redirects and body included.
     pub timeout: Option<Duration>,
+    /// The caller ends the exchange itself, by dropping it when a deadline of its own passes (an
+    /// abort `signal` in JS). As with a `timeout`, a transport then drops a default timeout of its
+    /// own (impit's 30 s), which it keeps otherwise.
+    pub has_deadline: bool,
     pub ignore_tls_errors: bool,
     /// The fingerprint of the session the request is sent for. Clients that impersonate browsers
     /// use it; others ignore it.
@@ -263,6 +267,10 @@ pub struct TransportOptions {
     pub ignore_tls_errors: bool,
     /// See [`SendOptions::fingerprint`].
     pub fingerprint: Option<Arc<SessionFingerprint>>,
+    /// Whether the exchange has a deadline (a [`SendOptions::timeout`], or
+    /// [`SendOptions::has_deadline`]), which is not the transport's to enforce. A transport with a
+    /// default timeout of its own drops it when there is one, and keeps it otherwise.
+    pub has_deadline: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -362,6 +370,7 @@ impl<T: Transport> RedirectingClient<T> {
             proxy_url: options.proxy_url.clone(),
             ignore_tls_errors: options.ignore_tls_errors,
             fingerprint: options.fingerprint.clone(),
+            has_deadline: options.timeout.is_some() || options.has_deadline,
         };
 
         let mut current = initial;

@@ -88,13 +88,16 @@ struct SessionState {
     retired: bool,
 }
 
+/// The status codes that mean the session is blocked, by default (`BLOCKED_STATUS_CODES`).
+pub const BLOCKED_STATUS_CODES: [u16; 3] = [401, 403, 429];
+
 /// One identity: an id, a proxy, a cookie jar and a health score.
 #[derive(Debug)]
 pub struct Session {
     id: String,
     cookie_jar: Arc<CookieJar>,
     proxy_info: Option<ProxyInfo>,
-    fingerprint: Option<Arc<SessionFingerprint>>,
+    fingerprint: Mutex<Option<Arc<SessionFingerprint>>>,
     created_at: DateTime<Utc>,
     expires_at: DateTime<Utc>,
     options: SessionOptions,
@@ -147,7 +150,7 @@ impl Session {
             id,
             cookie_jar: Arc::new(CookieJar::new()),
             proxy_info,
-            fingerprint: options.fingerprint.map(Arc::new),
+            fingerprint: Mutex::new(options.fingerprint.map(Arc::new)),
             created_at,
             expires_at,
             options,
@@ -174,7 +177,7 @@ impl Session {
             "retired": state.retired,
         });
         // Left out without one, as `JSON.stringify` leaves out `undefined`.
-        if let Some(fingerprint) = &self.fingerprint {
+        if let Some(fingerprint) = self.fingerprint() {
             record["fingerprint"] = fingerprint.to_json();
         }
         record
@@ -220,7 +223,9 @@ impl Session {
             id,
             cookie_jar: Arc::new(CookieJar::from_json(&record["cookieJar"])),
             proxy_info,
-            fingerprint: SessionFingerprint::from_json(&record["fingerprint"]).or(options.fingerprint).map(Arc::new),
+            fingerprint: Mutex::new(
+                SessionFingerprint::from_json(&record["fingerprint"]).or(options.fingerprint).map(Arc::new),
+            ),
             created_at,
             expires_at,
             options,
@@ -251,14 +256,20 @@ impl Session {
     }
 
     /// The browser-like profile the session impersonates.
-    pub fn fingerprint(&self) -> Option<&SessionFingerprint> {
-        self.fingerprint.as_deref()
+    pub fn fingerprint(&self) -> Option<SessionFingerprint> {
+        self.fingerprint.lock().as_deref().copied()
+    }
+
+    /// Replaces the fingerprint (`session.fingerprint = ...`); it is saved with the session. The
+    /// requests sent from then on use it.
+    pub fn set_fingerprint(&self, fingerprint: Option<SessionFingerprint>) {
+        *self.fingerprint.lock() = fingerprint.map(Arc::new);
     }
 
     /// The fingerprint as HTTP clients receive it: clients that derive state from it (such as the
     /// impit browser version) keep that state per fingerprint, so per session.
-    pub fn fingerprint_handle(&self) -> Option<&Arc<SessionFingerprint>> {
-        self.fingerprint.as_ref()
+    pub fn fingerprint_handle(&self) -> Option<Arc<SessionFingerprint>> {
+        self.fingerprint.lock().clone()
     }
 
     pub fn error_score(&self) -> f64 {
@@ -579,6 +590,20 @@ impl SessionPool {
         }
     }
 
+    /// A pool, with the next process-wide id, that is saved and restored through `services`
+    /// from the start: what using a `SessionPool` of Crawlee for JS does, which is set up on its
+    /// first use. A pool made with [`new`](Self::new) is kept in memory only until it is
+    /// [`initialize`](Self::initialize)d (a crawler does that), as there are no global services.
+    pub async fn open(
+        options: SessionPoolOptions,
+        proxies: Option<Arc<dyn ProxySource>>,
+        services: &Services,
+    ) -> StorageResult<Arc<Self>> {
+        let pool = Arc::new(Self::new(options, proxies));
+        pool.initialize(services).await?;
+        Ok(pool)
+    }
+
     /// Saves and restores the pool through `services` (`#ensureInitialized`): the saved record is
     /// restored the first time, and the pool is then saved on every `PersistState` event until
     /// [`teardown`](Self::teardown). However many crawlers use the pool, it is set up once, so a
@@ -867,6 +892,19 @@ fn lost_proxy_password(session: &Session) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_opened_pool_is_saved_from_the_start() {
+        let services = Services::in_memory();
+        let options = SessionPoolOptions { persist_state_key: Some("POOL".into()), ..Default::default() };
+        let pool = SessionPool::open(options, None, &services).await.unwrap();
+        let session = pool.get_session().await.unwrap();
+        pool.persist_state().await.unwrap();
+        let store = services.open_key_value_store(&crawlee_core::StorageIdentifier::Default).await.unwrap();
+        let saved: Value = store.get_value("POOL").await.unwrap().expect("saved");
+        assert_eq!(saved["sessions"][0]["id"], session.id());
+        pool.teardown().await;
+    }
 
     #[test]
     fn a_session_tells_its_limits_and_cookies() {
@@ -1165,12 +1203,12 @@ mod tests {
     async fn sessions_get_a_default_fingerprint_that_is_saved() {
         let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
         let session = pool.get_session().await.unwrap();
-        let fingerprint = *session.fingerprint().expect("the pool gives every session a fingerprint");
+        let fingerprint = session.fingerprint().expect("the pool gives every session a fingerprint");
         assert!(PROFILES.contains(&fingerprint));
 
         let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
         restored.restore(pool.to_record()).unwrap();
-        assert_eq!(restored.get_session_by_id(session.id()).unwrap().fingerprint(), Some(&fingerprint));
+        assert_eq!(restored.get_session_by_id(session.id()).unwrap().fingerprint(), Some(fingerprint));
 
         // A pool-wide fingerprint replaces the random default.
         let fixed = SessionFingerprint { browser: Some(Browser::Firefox), ..Default::default() };
@@ -1181,8 +1219,14 @@ mod tests {
             },
             None,
         );
-        assert_eq!(pool.get_session().await.unwrap().fingerprint(), Some(&fixed));
-        assert!(Session::new("plain".into(), None, SessionOptions::default()).to_state().get("fingerprint").is_none());
+        assert_eq!(pool.get_session().await.unwrap().fingerprint(), Some(fixed));
+        let plain = Session::new("plain".into(), None, SessionOptions::default());
+        assert!(plain.to_state().get("fingerprint").is_none());
+
+        // Set later, it is saved too.
+        plain.set_fingerprint(Some(fixed));
+        assert_eq!(plain.fingerprint(), Some(fixed));
+        assert_eq!(SessionFingerprint::from_json(&plain.to_state()["fingerprint"]), Some(fixed));
     }
 
     #[tokio::test]

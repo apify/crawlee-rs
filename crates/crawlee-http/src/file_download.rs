@@ -114,11 +114,13 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
         let send_options = SendOptions {
             proxy_url: ctx.proxy_info().map(|proxy| proxy.url.clone()),
             cookie_jar: ctx.session().map(|session| session.cookie_jar().clone()),
-            // No timeout: the download takes what it takes, within the handler's timeout.
+            // No timeout: the download takes what it takes, within the handler's timeout, which
+            // ends it.
             timeout: None,
+            has_deadline: true,
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
+            fingerprint: ctx.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
         let StreamingResponse { status, headers, url, body, .. } =

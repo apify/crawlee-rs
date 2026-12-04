@@ -90,6 +90,12 @@ pub trait Middleware<In: Send + 'static>: Send + Sync + 'static {
     fn default_concurrency(&self) -> Option<ConcurrencyOptions> {
         None
     }
+
+    /// Whether the step's options are valid; the crawler's `build()` fails with the error, as a JS
+    /// crawler's constructor throws.
+    fn validate(&self) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// The empty pipeline.
@@ -128,6 +134,11 @@ where
     /// The later step's, else the earlier step's.
     fn default_concurrency(&self) -> Option<ConcurrencyOptions> {
         self.1.default_concurrency().or_else(|| self.0.default_concurrency())
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        self.0.validate()?;
+        self.1.validate()
     }
 }
 

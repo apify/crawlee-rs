@@ -985,7 +985,9 @@ async fn handler_timeouts_and_panics_are_request_errors() {
     let mut items = items(&crawler).await;
     items.sort_by(|a, b| a["url"].as_str().cmp(&b["url"].as_str()));
     assert_eq!(items[0]["error"], "request handler panicked: handler bug");
-    assert_eq!(items[1]["error"], "requestHandler timed out after 0.05 seconds.");
+    let timed_out = items[1]["error"].as_str().unwrap();
+    assert!(timed_out.starts_with("requestHandler timed out after 0.05 seconds ("), "{timed_out}");
+    assert!(timed_out.ends_with(")."), "with the request id: {timed_out}");
 }
 
 #[tokio::test]
@@ -1611,8 +1613,23 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
     assert!(saved.is_some(), "the final statistics are saved before teardown returns");
     run.await.unwrap().unwrap();
 
-    // Without a run, there is nothing to tear down.
+    // Without a run, the state is saved again, as in JS.
     crawler.teardown().await;
+}
+
+#[tokio::test]
+async fn teardown_without_a_run_saves_the_state() {
+    use crawlee_core::EventKind;
+    let services = services();
+    let saves = Arc::new(AtomicUsize::new(0));
+    let counter = saves.clone();
+    services.events.on(EventKind::PersistState, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        std::future::ready(())
+    });
+    let crawler = noop_crawler().services(services).build().unwrap();
+    crawler.teardown().await;
+    assert_eq!(saves.load(Ordering::SeqCst), 1);
 }
 
 /// A request queue that answers fetches after a delay, like a remote one.
@@ -1904,6 +1921,70 @@ async fn skipped_requests_are_reported_with_their_reason_and_message() {
     );
 }
 
+/// Within a handler, a dataset read sees the attempt's own pushes, and the transaction's view
+/// lists them with the requests the handler added.
+#[tokio::test]
+async fn handler_reads_and_the_transaction_view_see_the_attempt() {
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(|ctx: BasicContext| async move {
+            if ctx.request().url.ends_with("/second") {
+                return Ok(());
+            }
+            ctx.dataset().push_data(&json!({ "n": 1 })).await?;
+            ctx.push_data(&json!({ "n": 2 }))?;
+            let dataset = ctx.get_dataset(&crawlee_core::StorageIdentifier::Default).await?;
+            let items: Vec<Value> = dataset.get_all().await?;
+            assert_eq!(items, [json!({ "n": 1 }), json!({ "n": 2 })]);
+            let request = Request::builder("https://a.dev/second").label("SECOND").build()?;
+            ctx.add_requests([request]).await?;
+            let view = ctx.transaction().view();
+            assert_eq!(view.state, crawlee_core::TransactionState::Open);
+            assert_eq!(view.dataset_items.len(), 1);
+            assert_eq!(view.dataset_items[0].dataset_id, ctx.dataset().id());
+            assert_eq!(
+                view.enqueued_urls,
+                [crawlee_core::EnqueuedUrl { url: "https://a.dev/second".into(), label: Some("SECOND".into()) }]
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/first"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 2);
+    assert_eq!(items(&crawler).await, [json!({ "n": 1 }), json!({ "n": 2 })]);
+}
+
+#[tokio::test]
+async fn a_failing_on_skipped_request_fails_the_skip_and_the_add() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .on_skipped_request(move |skipped: crawlee_basic::SkippedRequest| {
+            log.lock().push(skipped.request.url);
+            std::future::ready(Err::<(), _>(anyhow::anyhow!("the callback failed")))
+        })
+        .request_handler(|ctx: BasicContext| async move {
+            if ctx.request().url.ends_with("/skip") {
+                return Err(ctx.skip_request(None));
+            }
+            let options = crawlee_basic::CrawlerAddRequestsOptions::new().exclude(["https://a.dev/excluded"]);
+            let added = ctx.add_requests_with_options(["https://a.dev/excluded"], options).await;
+            assert_eq!(added.unwrap_err().to_string(), "the callback failed");
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/skip", "https://a.dev/add"]).await.unwrap();
+    // The skip fails, so the request is retried and then fails, as in JS.
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 1));
+    let mut calls = calls.lock().clone();
+    calls.sort();
+    assert_eq!(calls, ["https://a.dev/excluded", "https://a.dev/skip", "https://a.dev/skip"]);
+}
+
 #[tokio::test]
 async fn a_route_can_have_a_handler_timeout_of_its_own() {
     let mut router = Router::<BasicContext>::new();
@@ -1929,7 +2010,9 @@ async fn a_route_can_have_a_handler_timeout_of_its_own() {
     let slow = Request::builder("https://a.dev/slow").label("SLOW").build().unwrap();
     let stats = crawler.run([slow, Request::new("https://a.dev/fast")]).await.unwrap();
     assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 1));
-    assert_eq!(items(&crawler).await, [json!({ "error": "requestHandler timed out after 0.05 seconds." })]);
+    let id = crawlee_core::request::unique_key_to_request_id("https://a.dev/slow");
+    let message = format!("requestHandler timed out after 0.05 seconds ({id}).");
+    assert_eq!(items(&crawler).await, [json!({ "error": message })]);
 }
 
 /// A request queue that records the processing time it is told to expect.
@@ -2065,8 +2148,10 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
         .build()
         .unwrap();
 
-    // The caller starts and stops an injected concurrency system.
-    assert!(crawler.run(["https://a.dev/1"]).await.is_err());
+    // The caller starts and stops an injected concurrency system; the task loop rejects it.
+    let error = crawler.run(["https://a.dev/1"]).await.unwrap_err();
+    assert!(error.to_string().contains("borrows has not been started"), "{error}");
+    assert!(error.is::<crawlee_core::CriticalError>(), "{error:?}");
     let services = services();
     system.start(&services).unwrap();
     crawler.run(["https://a.dev/1"]).await.unwrap();
@@ -3461,6 +3546,38 @@ async fn a_crawler_can_have_its_own_storage_backend_and_configuration() {
     assert!(ambient_items.is_empty(), "the ambient storage is not used");
 }
 
+#[tokio::test]
+async fn pause_with_a_timeout_fails_as_in_js() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let counter = started.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |_ctx: BasicContext| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let run = tokio::spawn({
+        let crawler = crawler.clone();
+        async move { crawler.run(["https://a.dev/1"]).await.unwrap() }
+    });
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let error = crawler.pause(Some(Duration::from_millis(50))).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "The pool's running tasks did not finish in 0.05 secs after pool.pause() invocation."
+    );
+    crawler.resume().await.unwrap();
+    assert_eq!(run.await.unwrap().requests_succeeded, 1);
+}
+
 /// `pause(None)` waits for the running requests however long they take; the crawler tells
 /// whether a run finished and which proxy source it was given.
 #[tokio::test]
@@ -3492,9 +3609,12 @@ async fn pause_without_a_timeout_waits_for_the_running_requests() {
     while started.load(Ordering::SeqCst) == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    crawler.pause(None).await.unwrap();
+    // A zero timeout is none, as in JS.
+    crawler.pause(Some(Duration::ZERO)).await.unwrap();
     assert_eq!(finished.load(Ordering::SeqCst), 1, "the running request finished");
     assert_eq!(started.load(Ordering::SeqCst), 1, "and no other started");
+    // Already paused: returns at once.
+    tokio::time::timeout(Duration::from_millis(50), crawler.pause(None)).await.unwrap().unwrap();
 
     crawler.resume().await.unwrap();
     assert_eq!(run.await.unwrap().requests_succeeded, 2);
