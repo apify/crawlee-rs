@@ -4,12 +4,16 @@
 //! - **Queues.** Requests of throttled domains go to a queue of their own, aliased
 //!   `throttled-<id>-<domain>`. Everything else goes to the inner manager.
 //! - **Fetching.** A domain's queue is fetched from only when the domain is not held back. It
-//!   can be held back by a 429 backoff or by its crawl delay.
+//!   can be held back by a 429 backoff, by its crawl delay, or by its concurrency cap.
 //! - **429 backoff.** Starts at `base_delay` (2 s) and doubles with every consecutive 429, up to
 //!   `max_delay` (60 s). A `Retry-After` header sets the delay instead. The count of consecutive
 //!   429s resets once the backoff has been over for as long as it lasted.
+//! - **Concurrency cap.** Each 429 caps the requests in flight to the domain at half of those in
+//!   flight (at least 1), and each request dispatched after it and handled raises the cap by
+//!   `1 / cap`, so that the idle slots do not all rush back in when the backoff ends.
 //! - **Crawl delay.** From robots.txt, `min_crawl_delay`, or the crawler's `same_domain_delay`.
-//!   It is the minimum time between two requests to the domain.
+//!   It is the minimum time between two requests to the domain. The longest declared one wins; a
+//!   longer one stretches the wait from the last dispatch.
 //! - **Saved domains.** With `domains: All`, the domains discovered so far are saved under
 //!   `CRAWLEE_THROTTLED_DOMAINS_<id>`, so a resumed crawl finds their queues.
 //! - **Stalling.** A domain that answered 429 to every request for longer than
@@ -116,11 +120,36 @@ struct DomainState {
     rate_limited_since: i64,
     /// When the domain last answered 429, or 0 if it never did.
     last_rate_limited_at: i64,
+    /// Incremented whenever a fetch arms `crawl_delay_until` or a purge resets it, so that an empty
+    /// or failed fetch rolls back only its own reservation.
+    crawl_delay_reservation: u64,
+    /// When the domain last dispatched a request, or `None` if it never did.
+    last_dispatched_at: Option<i64>,
+    /// Requests handed out (or being fetched) for this domain and not yet settled.
+    in_flight: u32,
+    /// The most requests in flight to this domain at once, halved on each 429 and raised by
+    /// `1 / cap` on each request handled after it (AIMD); `None` before the first 429.
+    concurrency_cap: Option<f64>,
+    /// Incremented on each 429 that is not suppressed, so that requests dispatched before it do not
+    /// raise the halved cap.
+    rate_limit_epoch: u64,
 }
 
 impl DomainState {
     fn throttled_until(&self) -> i64 {
         self.backoff_until.max(self.crawl_delay_until)
+    }
+
+    fn crawl_delay(&self, min_crawl_delay: i64) -> i64 {
+        self.declared_crawl_delay.unwrap_or(0).max(min_crawl_delay)
+    }
+
+    fn is_at_concurrency_cap(&self) -> bool {
+        self.concurrency_cap.is_some_and(|cap| f64::from(self.in_flight) >= cap.floor())
+    }
+
+    fn is_dispatchable(&self, now: i64, max_stall: i64) -> bool {
+        now >= self.throttled_until() && !self.is_stalling(now, max_stall) && !self.is_at_concurrency_cap()
     }
 
     /// Still refusing, and has been for longer than the window. Not dispatched to, so this lapses a
@@ -140,6 +169,9 @@ struct Inner {
     queues: HashMap<String, Arc<RequestQueue>>,
     /// Requests handed out from the inner manager, by id or unique key.
     in_flight_from_inner: HashSet<String>,
+    /// The domain and rate-limit epoch of each request handed out for a throttled domain, by id or
+    /// unique key, so that settling a request twice counts it once.
+    in_flight_by_request: HashMap<String, (String, u64)>,
     migrated_from_inner: u64,
     min_crawl_delay: i64,
 }
@@ -210,6 +242,7 @@ impl ThrottlingRequestManager {
             discovered: HashSet::new(),
             queues: HashMap::new(),
             in_flight_from_inner: HashSet::new(),
+            in_flight_by_request: HashMap::new(),
             migrated_from_inner: 0,
             min_crawl_delay: options.min_crawl_delay.as_millis() as i64,
         };
@@ -402,6 +435,8 @@ impl Shared {
         }
         domain_state.backoff_until = now + delay;
         domain_state.backoff_decays_at = domain_state.backoff_until + delay;
+        domain_state.rate_limit_epoch += 1;
+        domain_state.concurrency_cap = Some(f64::from((domain_state.in_flight / 2).max(1)));
         tracing::info!(
             "Rate limit (429) detected for domain \"{domain}\" (consecutive: {}, delay: {:.1}s)",
             domain_state.consecutive_429_count,
@@ -411,13 +446,45 @@ impl Shared {
     }
 
     /// A request of the domain of `url` got through, which ends its run of 429s, both the stall timing and
-    /// the count the backoff doubles for.
-    fn record_progress(&self, url: &str) {
-        let Some(domain) = self.domain_of(url) else { return };
-        if let Some(domain_state) = self.state.lock().states.get_mut(&domain) {
-            domain_state.rate_limited_since = 0;
-            domain_state.consecutive_429_count = 0;
+    /// the count the backoff doubles for, and raises the domain's concurrency cap by `1 / cap` when the
+    /// request was dispatched after the last 429.
+    fn record_progress(&self, url: &str, released: Option<(String, u64)>) {
+        let mut state = self.state.lock();
+        let domain_state = match &released {
+            Some((domain, _)) => state.states.get_mut(domain),
+            None => self.domain_of(url).and_then(|domain| state.states.get_mut(&domain)),
+        };
+        let Some(domain_state) = domain_state else { return };
+        domain_state.rate_limited_since = 0;
+        domain_state.consecutive_429_count = 0;
+        if let (Some(cap), Some((_, epoch))) = (domain_state.concurrency_cap, released)
+            && epoch == domain_state.rate_limit_epoch
+        {
+            domain_state.concurrency_cap = Some(cap + 1.0 / cap);
         }
+    }
+
+    /// Counts `request` in flight for `domain` (whose count the caller already raised), replacing
+    /// an earlier dispatch of the same request.
+    fn track_in_flight(state: &mut Inner, request: &Request, domain: &str) {
+        let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
+        let epoch = state.states.get(domain).map_or(0, |s| s.rate_limit_epoch);
+        if let Some((previous, _)) = state.in_flight_by_request.insert(key, (domain.to_owned(), epoch))
+            && let Some(previous) = state.states.get_mut(&previous)
+        {
+            previous.in_flight = previous.in_flight.saturating_sub(1);
+        }
+    }
+
+    /// Stops counting `request` in flight; its domain and dispatch epoch, if it was counted.
+    fn release_in_flight(&self, request: &Request) -> Option<(String, u64)> {
+        let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
+        let mut state = self.state.lock();
+        let (domain, epoch) = state.in_flight_by_request.remove(&key)?;
+        if let Some(domain_state) = state.states.get_mut(&domain) {
+            domain_state.in_flight = domain_state.in_flight.saturating_sub(1);
+        }
+        Some((domain, epoch))
     }
 
     fn check_scope(&self, scope: Option<&PacingScope>) -> bool {
@@ -446,16 +513,18 @@ impl Shared {
         for _ in 0..MAX_INNER_MIGRATIONS {
             let Some(mut request) = self.inner().await?.fetch_next_request().await? else { return Ok(None) };
             let max_stall = self.options.max_domain_stall.as_millis() as i64;
-            let held_back = self.domain_of(&request.url).is_some_and(|domain| {
-                self.state.lock().states.get(&domain).is_some_and(|s| {
-                    let now = now_millis();
-                    now < s.throttled_until() || s.is_stalling(now, max_stall)
-                })
-            });
-            if !held_back {
-                return Ok(Some(request));
+            {
+                let mut state = self.state.lock();
+                let domain = self.domain_of(&request.url).filter(|domain| state.states.contains_key(domain));
+                let Some(domain) = domain else { return Ok(Some(request)) };
+                let domain_state = state.states.get_mut(&domain).expect("checked above");
+                if domain_state.is_dispatchable(now_millis(), max_stall) {
+                    domain_state.in_flight += 1;
+                    Self::track_in_flight(&mut state, &request, &domain);
+                    return Ok(Some(request));
+                }
             }
-            // Its domain is held back: move it to the domain's queue.
+            // Its domain is held back, or at its concurrency cap: move it to the domain's queue.
             let target = match self.select(&request.url).await? {
                 Some(target) => target,
                 None => {
@@ -517,7 +586,7 @@ impl Shared {
         let mut domains: Vec<(i64, String, Arc<RequestQueue>)> = state
             .states
             .iter()
-            .filter(|(_, s)| now >= s.throttled_until() && !s.is_stalling(now, max_stall))
+            .filter(|(_, s)| s.is_dispatchable(now, max_stall))
             .filter_map(|(domain, s)| Some((s.throttled_until(), domain.clone(), state.queues.get(domain)?.clone())))
             .collect();
         // Stable, so equal deadlines keep the insertion order.
@@ -542,24 +611,57 @@ fn domain_key(host: &str, throttle_by: ThrottleBy) -> String {
 impl RequestLoader for ThrottlingRequestManager {
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
         self.0.ensure_ready().await?;
+        let max_stall = self.0.options.max_domain_stall.as_millis() as i64;
         for (domain, queue) in self.0.fetchable_domains() {
-            // Taken before fetching, so that concurrent fetches respect the delay too.
-            let before = {
+            // Armed before fetching, so that a concurrent fetch cannot dispatch to the domain in the
+            // same window or past its concurrency cap. `last_dispatched_at` waits for a request.
+            let now = now_millis();
+            let (before, reservation) = {
                 let mut state = self.0.state.lock();
                 let min = state.min_crawl_delay;
                 let Some(domain_state) = state.states.get_mut(&domain) else { continue };
-                let before = domain_state.crawl_delay_until;
-                let delay = domain_state.declared_crawl_delay.unwrap_or(0).max(min);
-                if delay > 0 {
-                    domain_state.crawl_delay_until = now_millis() + delay;
+                if !domain_state.is_dispatchable(now, max_stall) {
+                    continue;
                 }
-                before
+                let before = domain_state.crawl_delay_until;
+                let mut reservation = None;
+                let delay = domain_state.crawl_delay(min);
+                if delay > 0 {
+                    domain_state.crawl_delay_reservation += 1;
+                    reservation = Some(domain_state.crawl_delay_reservation);
+                    domain_state.crawl_delay_until = now + delay;
+                }
+                domain_state.in_flight += 1;
+                (before, reservation)
             };
-            if let Some(request) = queue.fetch_next_request().await? {
-                return Ok(Some(request));
+            let fetched = queue.fetch_next_request().await;
+            let mut state = self.0.state.lock();
+            let min = state.min_crawl_delay;
+            if let Ok(Some(request)) = &fetched {
+                Shared::track_in_flight(&mut state, request, &domain);
+                if let Some(domain_state) = state.states.get_mut(&domain) {
+                    domain_state.last_dispatched_at = Some(domain_state.last_dispatched_at.unwrap_or(0).max(now));
+                    let delay = domain_state.crawl_delay(min);
+                    if delay > 0 {
+                        domain_state.crawl_delay_until = domain_state.crawl_delay_until.max(now + delay);
+                    }
+                }
+            } else if let Some(domain_state) = state.states.get_mut(&domain) {
+                domain_state.in_flight = domain_state.in_flight.saturating_sub(1);
+                if reservation.is_some_and(|reservation| reservation == domain_state.crawl_delay_reservation) {
+                    // Gives back this fetch's reservation, unless a newer one or a purge replaced it,
+                    // keeping a raised crawl delay anchored to the last real dispatch.
+                    let delay = domain_state.crawl_delay(min);
+                    let last_dispatch_floor = match domain_state.last_dispatched_at {
+                        Some(at) if delay > 0 => at + delay,
+                        _ => 0,
+                    };
+                    domain_state.crawl_delay_until = before.max(last_dispatch_floor);
+                }
             }
-            if let Some(domain_state) = self.0.state.lock().states.get_mut(&domain) {
-                domain_state.crawl_delay_until = before;
+            drop(state);
+            if let Some(request) = fetched? {
+                return Ok(Some(request));
             }
         }
         let request = self.0.fetch_from_inner().await?;
@@ -572,8 +674,9 @@ impl RequestLoader for ThrottlingRequestManager {
 
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
+        let released = self.0.release_in_flight(request);
         // Succeeded or out of retries, the domain answered either way.
-        self.0.record_progress(&request.url);
+        self.0.record_progress(&request.url, released);
         manager.mark_request_as_handled(request).await
     }
 
@@ -588,6 +691,7 @@ impl RequestLoader for ThrottlingRequestManager {
         let mut dispatchable = Vec::new();
         let mut stall_candidates = Vec::new();
         let mut cooling: Vec<(i64, Arc<RequestQueue>)> = Vec::new();
+        let mut has_capped_domain = false;
         {
             let state = self.0.state.lock();
             for (domain, domain_state) in &state.states {
@@ -599,10 +703,13 @@ impl RequestLoader for ThrottlingRequestManager {
                     continue;
                 }
                 let until = domain_state.throttled_until();
-                if now >= until {
-                    dispatchable.push(queue.clone());
-                } else {
+                if now < until {
                     cooling.push((until, queue.clone()));
+                } else if domain_state.is_at_concurrency_cap() {
+                    // Waits for a request in flight to settle, which has no deadline.
+                    has_capped_domain = true;
+                } else {
+                    dispatchable.push(queue.clone());
                 }
             }
         }
@@ -610,6 +717,9 @@ impl RequestLoader for ThrottlingRequestManager {
         let mut probed = self.0.inner().await?.check_readiness().await?;
         for queue in dispatchable {
             probed = probed.join(queue.check_readiness().await?);
+        }
+        if has_capped_domain {
+            probed = probed.join(RequestSourceStatus::Waiting { ready_at: None });
         }
         // Anything dispatchable outranks a stalled or held-back domain.
         if probed == RequestSourceStatus::Ready {
@@ -707,8 +817,14 @@ impl RequestManager for ThrottlingRequestManager {
             let mut state = self.0.state.lock();
             state.migrated_from_inner = 0;
             state.in_flight_from_inner.clear();
+            state.in_flight_by_request.clear();
             for domain in state.states.values_mut() {
-                *domain = DomainState { declared_crawl_delay: domain.declared_crawl_delay, ..DomainState::default() };
+                *domain = DomainState {
+                    declared_crawl_delay: domain.declared_crawl_delay,
+                    // Bumped, so that a fetch in progress does not roll the reset back.
+                    crawl_delay_reservation: domain.crawl_delay_reservation + 1,
+                    ..DomainState::default()
+                };
             }
         }
         self.0.inner().await?.purge().await
@@ -761,6 +877,7 @@ impl RequestManager for ThrottlingRequestManager {
 
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
+        self.0.release_in_flight(request);
         manager.reclaim_request(request, forefront).await
     }
 
@@ -809,9 +926,22 @@ impl RequestManager for ThrottlingRequestManager {
                 let Some(domain) = self.0.domain_of(url).filter(|domain| self.0.is_throttled_domain(domain)) else {
                     return false;
                 };
+                let interval = interval.as_millis() as i64;
                 let mut state = self.0.state.lock();
-                let domain_state = state.states.entry(domain).or_default();
-                domain_state.declared_crawl_delay.get_or_insert(interval.as_millis() as i64);
+                let min = state.min_crawl_delay;
+                let domain_state = state.states.entry(domain.clone()).or_default();
+                // The longest wins, and an active cooldown is stretched from the last dispatch to match.
+                if domain_state.declared_crawl_delay.is_none_or(|declared| interval > declared) {
+                    let verb = if domain_state.declared_crawl_delay.is_none() { "Set" } else { "Raised" };
+                    domain_state.declared_crawl_delay = Some(interval);
+                    tracing::debug!("{verb} crawl-delay for domain \"{domain}\" to {:.1}s", interval as f64 / 1000.0);
+                    if let Some(at) = domain_state.last_dispatched_at {
+                        let delay = domain_state.crawl_delay(min);
+                        if delay > 0 {
+                            domain_state.crawl_delay_until = domain_state.crawl_delay_until.max(at + delay);
+                        }
+                    }
+                }
                 true
             }
         }
@@ -1093,6 +1223,80 @@ mod tests {
         assert!(manager.fetch_next_request().await.unwrap().is_none(), "neither a.test nor b.test is fetched");
         manager.0.state.lock().states.get_mut("b.test").unwrap().crawl_delay_until = 0;
         assert_eq!(manager.fetch_next_request().await.unwrap().unwrap().url, "https://b.test/1");
+    }
+
+    #[tokio::test]
+    async fn a_429_caps_the_requests_in_flight_to_its_domain() {
+        let manager = manager(ThrottlingOptions::default()).await;
+        let urls: Vec<Request> = (1..=6).map(|n| Request::from(format!("https://a.test/{n}"))).collect();
+        manager.add_requests(urls, false).await.unwrap();
+        let mut in_flight = Vec::new();
+        for _ in 0..4 {
+            in_flight.push(manager.fetch_next_request().await.unwrap().unwrap());
+        }
+        let rate_limited = PacingSignal::RateLimited { url: "https://a.test/1".into(), wait: None, scope: None };
+        assert!(manager.record_pacing_signal(&rate_limited));
+        let state = manager.0.state.lock().states["a.test"].clone();
+        assert_eq!((state.in_flight, state.concurrency_cap), (4, Some(2.0)), "half of what was in flight");
+
+        // Once the backoff is over, the domain waits for its requests in flight, with no deadline.
+        manager.0.state.lock().states.get_mut("a.test").unwrap().backoff_until = 0;
+        assert!(manager.fetch_next_request().await.unwrap().is_none());
+        assert_eq!(manager.check_readiness().await.unwrap(), RequestSourceStatus::Waiting { ready_at: None });
+
+        // Requests dispatched before the 429 settle without raising the cap; a reclaim counts once.
+        let mut stragglers = in_flight;
+        manager.reclaim_request(&stragglers[0], false).await.unwrap();
+        manager.reclaim_request(&stragglers[0], false).await.unwrap();
+        for request in &mut stragglers[1..3] {
+            manager.mark_request_as_handled(request).await.unwrap();
+        }
+        let state = manager.0.state.lock().states["a.test"].clone();
+        assert_eq!((state.in_flight, state.concurrency_cap), (1, Some(2.0)));
+
+        // One more fits under the cap; one dispatched after the 429 raises it by 1 / cap.
+        let mut fresh = manager.fetch_next_request().await.unwrap().unwrap();
+        assert!(manager.fetch_next_request().await.unwrap().is_none(), "at the cap of 2");
+        manager.mark_request_as_handled(&mut fresh).await.unwrap();
+        assert_eq!(manager.0.state.lock().states["a.test"].concurrency_cap, Some(2.5));
+
+        manager.purge().await.unwrap();
+        let state = manager.0.state.lock().states["a.test"].clone();
+        assert_eq!((state.in_flight, state.concurrency_cap, state.rate_limit_epoch), (0, None, 0));
+    }
+
+    #[tokio::test]
+    async fn the_longest_crawl_delay_wins_and_stretches_the_cooldown() {
+        let manager = manager(ThrottlingOptions::default()).await;
+        manager.add_requests(vec!["https://a.test/1".into(), "https://a.test/2".into()], false).await.unwrap();
+        let declare = |secs| PacingSignal::MinInterval {
+            url: "https://a.test/".into(),
+            interval: Duration::from_secs(secs),
+            scope: None,
+        };
+        assert!(manager.record_pacing_signal(&declare(1)));
+        assert!(manager.fetch_next_request().await.unwrap().is_some());
+        let dispatched_at = manager.0.state.lock().states["a.test"].last_dispatched_at.unwrap();
+
+        assert!(manager.record_pacing_signal(&declare(5)));
+        let state = manager.0.state.lock().states["a.test"].clone();
+        assert_eq!(state.declared_crawl_delay, Some(5000));
+        assert_eq!(state.crawl_delay_until, dispatched_at + 5000, "from the last dispatch");
+
+        assert!(manager.record_pacing_signal(&declare(2)));
+        assert_eq!(
+            manager.0.state.lock().states["a.test"].declared_crawl_delay,
+            Some(5000),
+            "a shorter one is ignored"
+        );
+        assert!(manager.fetch_next_request().await.unwrap().is_none());
+
+        manager.purge().await.unwrap();
+        let state = manager.0.state.lock().states["a.test"].clone();
+        assert_eq!(
+            (state.last_dispatched_at, state.crawl_delay_until, state.declared_crawl_delay),
+            (None, 0, Some(5000))
+        );
     }
 
     async fn manager_with_limit() -> ThrottlingRequestManager {

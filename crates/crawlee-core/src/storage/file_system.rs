@@ -632,7 +632,16 @@ impl RequestQueueBackend for FsRequestQueue {
     }
 
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        to_request(self.client.fetch_next_request().await?)
+        let Some(stored) = self.client.fetch_next_request().await? else {
+            return Ok(None);
+        };
+        match super::request_queue::read_fetched_request(stored) {
+            Ok(request) => Ok(Some(request)),
+            Err(handled) => {
+                self.client.mark_request_as_handled(handled).await?;
+                Ok(None)
+            }
+        }
     }
 
     async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<Option<QueueOperationInfo>> {

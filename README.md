@@ -175,7 +175,10 @@ JS, it does not write a record equal to the one it last saved or restored, and
   answers 429, its requests are held back: for the `Retry-After` delay, or with an exponential
   backoff of 2 s, 4 s, … up to 60 s.
   - The request is retried without spending a retry or blaming its session.
-  - robots.txt `Crawl-delay` is honoured as a minimum interval between requests to the domain.
+  - Each 429 also halves how many requests may be in flight to the domain; the cap grows back
+    as its requests succeed.
+  - robots.txt `Crawl-delay` is honoured as a minimum interval between requests to the domain
+    (the longest one declared).
   - `.same_domain_delay(d)` sets such an interval for every site, and adds a throttling manager
     when the crawler has none.
   - A domain that answers 429 to every request for longer than `max_domain_stall` (15 min) ends

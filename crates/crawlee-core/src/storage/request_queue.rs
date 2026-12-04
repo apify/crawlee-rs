@@ -22,6 +22,7 @@ use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
 use crate::storage::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
+use serde_json::Value;
 
 /// Source and sink of requests for a crawler (`IRequestManager`): a [`RequestLoader`] that also
 /// takes new requests and retries. [`RequestQueue`] is the default implementation; per-domain
@@ -163,6 +164,35 @@ impl From<Regex> for UrlRegex {
 
 /// Every match of `regex` (default [`URL_NO_COMMAS_REGEX`]) in `text`, line by line
 /// (`extractUrls` in JS).
+/// A request a backend handed out (`fetch_next_request`) as stored, read into a [`Request`]. When
+/// the record cannot be read, the error is logged and `Err` holds the record to mark as handled
+/// instead, with the error added to its `errorMessages` and a `handledAt`: the backend handed it
+/// out, so it would otherwise stay in progress forever (`Request.fromSchema` failing in
+/// `fetchNextRequest` of JS). The fetch then returns no request.
+pub fn read_fetched_request(stored: Value) -> Result<Request, Value> {
+    match serde_json::from_value::<Request>(stored.clone()) {
+        Ok(request) => Ok(request),
+        Err(error) => {
+            let mut stored = stored;
+            let message = error.to_string();
+            tracing::error!(
+                "Request {} could not be loaded and is marked as handled: {message}",
+                stored.get("url").and_then(|url| url.as_str()).unwrap_or("(without a URL)")
+            );
+            if let Some(record) = stored.as_object_mut() {
+                let mut messages = match record.remove("errorMessages") {
+                    Some(Value::Array(messages)) => messages,
+                    _ => Vec::new(),
+                };
+                messages.push(Value::String(message));
+                record.insert("errorMessages".into(), Value::Array(messages));
+                record.insert("handledAt".into(), Value::String(crate::now_iso()));
+            }
+            Err(stored)
+        }
+    }
+}
+
 pub fn extract_urls(text: &str, regex: Option<&UrlRegex>) -> Vec<String> {
     match regex {
         Some(regex) => text.split('\n').flat_map(|line| regex.find_all(line)).collect(),
@@ -781,6 +811,19 @@ mod tests {
     }
     use crate::storage::batched_adds::AddRequestsBatchedOptions;
     use crate::storage::memory::MemoryStorageBackend;
+
+    #[test]
+    fn a_fetched_request_that_cannot_be_read_is_to_be_marked_handled() {
+        let ok = serde_json::json!({ "url": "https://a.dev/", "uniqueKey": "https://a.dev" });
+        assert_eq!(read_fetched_request(ok).unwrap().url, "https://a.dev/");
+
+        let broken = serde_json::json!({ "url": "https://a.dev/", "uniqueKey": 42, "errorMessages": ["first"] });
+        let handled = read_fetched_request(broken).unwrap_err();
+        assert_eq!(handled["errorMessages"][0], "first");
+        assert_eq!(handled["errorMessages"].as_array().unwrap().len(), 2);
+        assert!(handled["handledAt"].is_string());
+        assert_eq!(handled["url"], "https://a.dev/");
+    }
 
     #[tokio::test]
     async fn a_batch_with_another_scheme_than_http_is_refused_whole() {

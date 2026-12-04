@@ -614,13 +614,18 @@ impl RequestQueueBackend for MemoryRequestQueue {
         if let Some(order_no) = previous_order_no {
             state.pending.remove(&order_no);
         }
-        state.in_progress.remove(&id);
+        let was_in_progress = state.in_progress.remove(&id);
         if !was_already_handled {
             state.handled_count += 1;
         }
         state.requests.insert(id.clone(), StoredRequest { order_no: None, request: updated });
         state.timestamps.touch(true);
 
+        // Marked all the same, so that a released request is not handed out again; the result
+        // still follows the backend contract: nothing for a request that was not in progress.
+        if !was_in_progress && !was_already_handled {
+            return Ok(None);
+        }
         Ok(Some(QueueOperationInfo { request_id: id, was_already_present: true, was_already_handled }))
     }
 
@@ -635,10 +640,15 @@ impl RequestQueueBackend for MemoryRequestQueue {
         let order_no = next_order_no(forefront);
         state.pending.remove(&previous_order_no);
         state.pending.insert(order_no, id.clone());
-        state.in_progress.remove(&id);
+        let was_in_progress = state.in_progress.remove(&id);
         state.requests.insert(id.clone(), StoredRequest { order_no: Some(order_no), request: updated });
         state.timestamps.touch(true);
 
+        // Reclaimed all the same (a forefront reorder still applies); nothing for a request that
+        // was not in progress, as the backend contract says.
+        if !was_in_progress {
+            return Ok(None);
+        }
         Ok(Some(QueueOperationInfo { request_id: id, was_already_present: true, was_already_handled: false }))
     }
 
@@ -733,6 +743,27 @@ mod tests {
 
         let again = queue.add_batch_of_requests(vec![Request::new("https://a.dev/x")], false).await.unwrap();
         assert!(again.processed_requests[0].was_already_handled);
+    }
+
+    #[tokio::test]
+    async fn requests_not_in_progress_are_still_finished_but_report_nothing() {
+        let queue = queue().await;
+        let requests = vec![Request::new("https://a.dev/1"), Request::new("https://a.dev/2")];
+        queue.add_batch_of_requests(requests, false).await.unwrap();
+        let second = queue.get_request("https://a.dev/2").await.unwrap().unwrap();
+
+        // Reclaimed to the front without being fetched: reordered, with nothing reported.
+        assert!(queue.reclaim_request(&second, true).await.unwrap().is_none());
+        assert_eq!(queue.fetch_next_request().await.unwrap().unwrap().url, "https://a.dev/2");
+        queue.reclaim_request(&second, false).await.unwrap().unwrap();
+
+        // Marked handled without being fetched: handled, with nothing reported, then reported as
+        // already handled.
+        let first = queue.get_request("https://a.dev/1").await.unwrap().unwrap();
+        assert!(queue.mark_request_as_handled(&first).await.unwrap().is_none());
+        assert!(queue.mark_request_as_handled(&first).await.unwrap().unwrap().was_already_handled);
+        assert_eq!(queue.fetch_next_request().await.unwrap().unwrap().url, "https://a.dev/2");
+        assert!(queue.fetch_next_request().await.unwrap().is_none());
     }
 
     #[tokio::test]
