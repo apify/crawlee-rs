@@ -119,12 +119,17 @@ const keyCases = [
     { url: 'https://example.com/a', method: 'POST', useExtendedUniqueKey: true },
     { url: 'https://example.com/a', method: 'POST', payload: 'ignored without extended key' },
     { url: 'not a url' },
+    { url: 'ftp://files.example.com/pub/' },
 ];
 write(
     'unique_key',
     keyCases.map((options) => {
-        const request = new Request(options);
-        return { options, uniqueKey: request.uniqueKey, requestId: uniqueKeyToRequestId(request.uniqueKey) };
+        try {
+            const request = new Request(options);
+            return { options, uniqueKey: request.uniqueKey, requestId: uniqueKeyToRequestId(request.uniqueKey) };
+        } catch (error) {
+            return { options, error: (error as Error).message };
+        }
     }),
 );
 

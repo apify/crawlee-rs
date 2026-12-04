@@ -290,6 +290,15 @@ impl Loader {
     }
 
     fn add_source(&mut self, source: RequestListSource) -> StorageResult<()> {
+        let url = match &source {
+            RequestListSource::Url(url) => Some(url.as_str()),
+            RequestListSource::Request(request) => Some(request.url.as_str()),
+            RequestListSource::RequestsFromUrl(_) => None,
+        };
+        if let Some(url) = url.filter(|url| !crawlee_utils::is_allowed_url_scheme(url)) {
+            tracing::warn!("Skipping request list source '{url}': {}.", crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE);
+            return Ok(());
+        }
         match source {
             RequestListSource::Url(url) => self.add(Request::new(url), false),
             RequestListSource::Request(request) => {

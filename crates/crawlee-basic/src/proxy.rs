@@ -18,8 +18,10 @@ pub struct ProxyInfo {
     pub port: Option<u16>,
     /// The username of `url`, percent-decoded.
     pub username: String,
-    /// The password of `url`, percent-decoded.
-    pub password: String,
+    /// The password of `url`, percent-decoded (`""` without one). `None` for a proxy restored
+    /// from saved session state, which leaves passwords out: the [`ProxySource`] restores it, and
+    /// a session whose proxy still has none is dropped.
+    pub password: Option<String>,
     /// The proxy intercepts HTTPS traffic (a man-in-the-middle proxy): TLS certificate errors are
     /// ignored for the session's requests.
     pub ignore_tls_errors: bool,
@@ -36,7 +38,7 @@ impl ProxyInfo {
             hostname: url.host_str().unwrap_or_default().to_owned(),
             port: url.port(),
             username: decode_credential(url.username()),
-            password: decode_credential(url.password().unwrap_or_default()),
+            password: Some(decode_credential(url.password().unwrap_or_default())),
             url,
             ignore_tls_errors: false,
             session_specific: false,
@@ -56,7 +58,8 @@ pub trait ProxySource: Send + Sync {
     /// Without `restored`, a new proxy for a new session. With it, the proxy of a session restored
     /// from the saved state of the session pool: return the equivalent usable in the current
     /// environment (for example, the Apify Proxy endpoint after a migration), or `restored`
-    /// itself when there is nothing to refresh.
+    /// itself when there is nothing to refresh. Saved sessions carry no proxy password
+    /// ([`ProxyInfo::password`] is `None`); a session whose proxy still has none is dropped.
     fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo>;
 
     /// [`new_proxy_info`](Self::new_proxy_info) for a source that has to wait for its proxies,
@@ -196,6 +199,22 @@ impl ProxyConfiguration {
         }
     }
 
+    /// The entry of the list that is `url` with a password, for a proxy whose password was left
+    /// out of saved state.
+    fn find_proxy_url(&self, url: &Url) -> Option<Url> {
+        let Urls::List { urls, .. } = &self.urls else {
+            return None;
+        };
+        urls.iter()
+            .flatten()
+            .find(|candidate| {
+                let mut without_password = (*candidate).clone();
+                let _ = without_password.set_password(None);
+                without_password == *url
+            })
+            .cloned()
+    }
+
     /// The next URL of a list or a synchronous function.
     fn next_url(&self) -> Option<Url> {
         match &self.urls {
@@ -207,12 +226,25 @@ impl ProxyConfiguration {
 }
 
 impl ProxySource for ProxyConfiguration {
-    /// The next proxy, or a restored one as it is. With an async new-URL function there is no new
-    /// one here: it is called by [`new_proxy_info_async`](ProxySource::new_proxy_info_async),
-    /// which the session pool uses.
+    /// The next proxy, or a restored one as it is. A restored proxy whose password was left out
+    /// of saved state becomes the matching entry of the list, or the next proxy when there is
+    /// none. With an async new-URL function there is no new one here: it is called by
+    /// [`new_proxy_info_async`](ProxySource::new_proxy_info_async), which the session pool uses
+    /// for new sessions; a restored proxy without its password is then returned as it is, and the
+    /// pool asks `new_proxy_info_async` for it once it can await.
     fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
-        if restored.is_some() {
-            return restored;
+        match restored {
+            Some(restored) if restored.password.is_none() => {
+                if let Some(url) = self.find_proxy_url(&restored.url) {
+                    return Some(ProxyInfo::from_url(url));
+                }
+                if matches!(self.urls, Urls::AsyncFunction(_)) {
+                    return Some(restored);
+                }
+                return self.next_url().map(ProxyInfo::from_url);
+            }
+            Some(restored) => return Some(restored),
+            None => {}
         }
         if matches!(self.urls, Urls::AsyncFunction(_)) {
             tracing::error!(
@@ -224,8 +256,14 @@ impl ProxySource for ProxyConfiguration {
 
     fn new_proxy_info_async(&self, restored: Option<ProxyInfo>) -> BoxFuture<'_, anyhow::Result<Option<ProxyInfo>>> {
         Box::pin(async move {
-            if restored.is_some() {
-                return Ok(restored);
+            match restored {
+                Some(restored) if restored.password.is_none() => {
+                    if let Some(url) = self.find_proxy_url(&restored.url) {
+                        return Ok(Some(ProxyInfo::from_url(url)));
+                    }
+                }
+                Some(restored) => return Ok(Some(restored)),
+                None => {}
             }
             Ok(self.new_url().await?.map(ProxyInfo::from_url))
         })
@@ -240,7 +278,10 @@ mod tests {
     fn round_robin() {
         let config = ProxyConfiguration::new(["http://user:pass@p1:8000", "http://p2:8000"]).unwrap();
         let first = config.new_proxy_info(None).unwrap();
-        assert_eq!((first.hostname.as_str(), first.username.as_str(), first.password.as_str()), ("p1", "user", "pass"));
+        assert_eq!(
+            (first.hostname.as_str(), first.username.as_str(), first.password.as_deref().unwrap()),
+            ("p1", "user", "pass")
+        );
         assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p2");
         assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p1");
         assert!(ProxyConfiguration::new(["ftp://p"]).is_err());
@@ -251,9 +292,9 @@ mod tests {
     #[test]
     fn credentials_are_percent_decoded() {
         let info = ProxyInfo::from_url(Url::parse("http://us%40er+1:p%3Ass%20w@p1:8000").unwrap());
-        assert_eq!((info.username.as_str(), info.password.as_str()), ("us@er+1", "p:ss w"));
+        assert_eq!((info.username.as_str(), info.password.as_deref().unwrap()), ("us@er+1", "p:ss w"));
         let info = ProxyInfo::from_url(Url::parse("http://groups-ž:%FF@p1:8000").unwrap());
-        assert_eq!((info.username.as_str(), info.password.as_str()), ("groups-ž", "%FF"));
+        assert_eq!((info.username.as_str(), info.password.as_deref().unwrap()), ("groups-ž", "%FF"));
     }
 
     /// `null` entries rotate like URLs and mean "no proxy" (`proxyUrls: [url, null]` in JS).

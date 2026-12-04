@@ -64,6 +64,8 @@ pub struct SendRequestOptions {
     pub timeout: Option<Duration>,
     /// Also when the session's proxy does not ask for it.
     pub ignore_tls_errors: bool,
+    /// `Some(false)` returns a redirect response instead of following it (`followRedirect`).
+    pub follow_redirect: Option<bool>,
 }
 
 impl SendRequestOptions {
@@ -129,6 +131,11 @@ impl SendRequestOptions {
 
     pub fn ignore_tls_errors(mut self, ignore: bool) -> Self {
         self.ignore_tls_errors = ignore;
+        self
+    }
+
+    pub fn follow_redirect(mut self, follow: bool) -> Self {
+        self.follow_redirect = Some(follow);
         self
     }
 

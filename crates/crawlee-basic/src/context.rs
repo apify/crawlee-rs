@@ -21,7 +21,7 @@ use crawlee_core::{
     Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services, StorageRef,
     StorageTransaction,
 };
-use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, SendOptions};
+use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, RedirectMode, SendOptions};
 
 use crate::enqueue::{CrawlerAddRequestsOptions, EnqueueError, SkipReason, SkippedRequestCallback};
 use crate::errors::SkipRequestError;
@@ -537,6 +537,7 @@ impl BasicContext {
             timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            ..SendOptions::default()
         };
         self.scope.shared.http_client.send_request(request, &options).await
     }
@@ -556,6 +557,10 @@ impl BasicContext {
             ignore_tls_errors: options.ignore_tls_errors
                 || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            redirect: match options.follow_redirect {
+                Some(false) => RedirectMode::Manual,
+                _ => RedirectMode::Follow,
+            },
         };
         Ok(self.scope.shared.http_client.send_request(request, &send_options).await?)
     }

@@ -131,7 +131,7 @@ mod indexmap_like {
     pub type Headers = serde_json::Map<String, serde_json::Value>;
 }
 
-fn build_request(options: RequestOptions) -> Request {
+fn try_build_request(options: RequestOptions) -> Result<Request, crawlee::core::request::RequestError> {
     let mut builder = Request::builder(options.url)
         .use_extended_unique_key(options.use_extended_unique_key)
         .keep_url_fragment(options.keep_url_fragment)
@@ -169,7 +169,11 @@ fn build_request(options: RequestOptions) -> Request {
     if let Some(strategy) = options.enqueue_strategy {
         builder = builder.enqueue_strategy(strategy);
     }
-    builder.build().expect("valid request options")
+    builder.build()
+}
+
+fn build_request(options: RequestOptions) -> Request {
+    try_build_request(options).expect("valid request options")
 }
 
 #[test]
@@ -178,15 +182,22 @@ fn unique_keys_and_request_ids_match_js() {
     #[serde(rename_all = "camelCase")]
     struct Case {
         options: Value,
-        unique_key: String,
-        request_id: String,
+        unique_key: Option<String>,
+        request_id: Option<String>,
+        /// The message `new Request` throws with.
+        error: Option<String>,
     }
     let mut report = Report::new("unique_key");
     for (i, case) in golden::<Case>("unique_key").into_iter().enumerate() {
-        let request = build_request(serde_json::from_value(case.options.clone()).unwrap());
         let input = case.options.to_string();
-        report.check(format!("{i}/key"), request.unique_key.clone(), case.unique_key, &input);
-        report.check(format!("{i}/id"), unique_key_to_request_id(&request.unique_key), case.request_id, &input);
+        match try_build_request(serde_json::from_value(case.options.clone()).unwrap()) {
+            Ok(request) => {
+                report.check(format!("{i}/key"), Some(request.unique_key.clone()), case.unique_key, &input);
+                let id = unique_key_to_request_id(&request.unique_key);
+                report.check(format!("{i}/id"), Some(id), case.request_id, &input);
+            }
+            Err(error) => report.check(format!("{i}/error"), Some(error.to_string()), case.error, &input),
+        }
     }
     report.finish();
 }

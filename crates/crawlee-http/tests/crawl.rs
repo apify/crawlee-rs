@@ -369,7 +369,9 @@ async fn enqueue_options_filter_and_label() {
                 }),
         )
         .await?;
-        assert!(skipped.lock().iter().any(|url| url.starts_with("mailto:")), "{:?}", skipped.lock());
+        // Links with another scheme than http(s) are dropped before the filters, unreported.
+        assert!(!skipped.lock().iter().any(|url| url.starts_with("mailto:")), "{:?}", skipped.lock());
+        assert!(skipped.lock().iter().any(|url| url.ends_with("/page/error")), "{:?}", skipped.lock());
         Ok(())
     });
     router.add_handler("DETAIL", move |ctx: HtmlContext| {
