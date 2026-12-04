@@ -1672,10 +1672,10 @@ where
     async fn run_task(&self, shared: Arc<CrawlerShared>) -> anyhow::Result<()> {
         let internal_timeout = self.internal_timeout();
         let manager = shared.request_manager.clone();
-        let fetched = timeout_and_retry(
+        let fetched = with_deadline(
             internal_timeout,
             &format!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            || async { Ok(manager.fetch_next_request().await?) },
+            async { Ok(manager.fetch_next_request().await?) },
         )
         .await?;
         let Some(mut request) = fetched else { return Ok(()) };
@@ -1751,10 +1751,10 @@ where
             };
         }
 
-        let session = match timeout_and_retry(
+        let session = match with_deadline(
             internal_timeout,
             &format!("Fetching session timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            || self.session_for(&request),
+            self.session_for(&request),
         )
         .await
         {
@@ -1796,25 +1796,18 @@ where
 
         if result.is_ok() {
             let manager = shared.request_manager.clone();
-            let marked = timeout_and_retry(
+            let mut marking = request.clone();
+            let marked = with_deadline(
                 internal_timeout,
-                &format!(
-                    "Marking request {} ({}) as handled timed out after {} seconds.",
-                    request.url,
-                    request.id.as_deref().unwrap_or_default(),
-                    internal_timeout.as_secs_f64()
-                ),
-                || {
-                    let (manager, mut request) = (manager.clone(), request.clone());
-                    let span = in_handle_span.clone();
-                    async move {
-                        manager.mark_request_as_handled(&mut request).await?;
-                        Ok(request)
-                    }
-                    .instrument(span)
-                },
+                &marking_timed_out(&request, internal_timeout),
+                async {
+                    manager.mark_request_as_handled(&mut marking).await?;
+                    Ok(())
+                }
+                .instrument(in_handle_span.clone()),
             )
-            .await;
+            .await
+            .map(|()| marking);
             match marked {
                 Ok(marked) => {
                     request = marked;
@@ -1931,20 +1924,11 @@ where
         request.set_state(RequestState::Skipped);
         request.no_retry = true;
         let manager = shared.request_manager.clone();
-        let marked = timeout_and_retry(
-            internal_timeout,
-            &format!(
-                "Marking request {description} as handled timed out after {} seconds.",
-                internal_timeout.as_secs_f64()
-            ),
-            || {
-                let (manager, mut request) = (manager.clone(), request.clone());
-                async move {
-                    manager.mark_request_as_handled(&mut request).await?;
-                    Ok(())
-                }
-            },
-        )
+        let mut marking = request.clone();
+        let marked = with_deadline(internal_timeout, &marking_timed_out(&request, internal_timeout), async {
+            manager.mark_request_as_handled(&mut marking).await?;
+            Ok(())
+        })
         .await;
         match marked {
             Ok(()) => Ok(()),
@@ -2040,7 +2024,11 @@ where
         if kind == ErrorKind::Throttled {
             // Never really attempted: no retry is spent and the session is not blamed.
             tracing::debug!("Deferring request because its domain is rate-limiting us. {error:#}");
-            manager.reclaim_request(request, true).await?;
+            let timeout = self.internal_timeout();
+            with_deadline(timeout, &reclaiming_timed_out(request, timeout), async {
+                Ok(manager.reclaim_request(request, true).await?)
+            })
+            .await?;
             return Ok(());
         }
 
@@ -2094,7 +2082,11 @@ where
                     retry_count = request.retry_count,
                     "Reclaiming failed request back to the list or queue. {message}"
                 );
-                manager.reclaim_request(request, false).await?;
+                let timeout = self.internal_timeout();
+                with_deadline(timeout, &reclaiming_timed_out(request, timeout), async {
+                    Ok(manager.reclaim_request(request, false).await?)
+                })
+                .await?;
                 return Ok(());
             }
         }
@@ -2107,7 +2099,11 @@ where
         if shared.statistics.add_error(&message) {
             capture_error_snapshot(shared, attempt, &error, &message, false).await;
         }
-        manager.mark_request_as_handled(request).await?;
+        let timeout = self.internal_timeout();
+        with_deadline(timeout, &marking_timed_out(request, timeout), async {
+            Ok(manager.mark_request_as_handled(request).await?)
+        })
+        .await?;
         shared.statistics.record_request_failure(statistics_id(request), request.retry_count);
         tracing::error!("Request failed and reached maximum retries. {message}");
 
@@ -2207,30 +2203,35 @@ fn skip_of(error: &anyhow::Error) -> Option<(SkipReason, Option<String>)> {
     })
 }
 
-/// Runs `operation` with `timeout`, and up to 3 more times when it fails or times out
-/// (`timeoutAndRetry`).
-async fn timeout_and_retry<T, F, Fut>(timeout: Duration, timeout_message: &str, mut operation: F) -> anyhow::Result<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = anyhow::Result<T>>,
-{
-    const MAX_RETRIES: u32 = 3;
-    let mut retried = 1;
-    loop {
-        let result = match tokio::time::timeout(timeout, operation()).await {
-            Ok(result) => result,
-            Err(_) => Err(anyhow::anyhow!("{timeout_message}")),
-        };
-        match result {
-            Ok(value) => return Ok(value),
-            Err(err) if retried <= MAX_RETRIES => {
-                // Retried on any error, not just a timeout.
-                tracing::warn!("{err:#} (retrying {retried}/{MAX_RETRIES})");
-                retried += 1;
-            }
-            Err(err) => return Err(err),
-        }
+/// Runs `operation` with `timeout`, dropping it when the time is up (`withDeadline`). It is not
+/// retried: for request manager calls, that is up to the manager and its storage backend.
+async fn with_deadline<T>(
+    timeout: Duration,
+    timeout_message: &str,
+    operation: impl std::future::Future<Output = anyhow::Result<T>>,
+) -> anyhow::Result<T> {
+    match tokio::time::timeout(timeout, operation).await {
+        Ok(result) => result,
+        Err(_) => Err(anyhow::anyhow!("{timeout_message}")),
     }
+}
+
+fn marking_timed_out(request: &Request, timeout: Duration) -> String {
+    format!(
+        "Marking request {} ({}) as handled timed out after {} seconds.",
+        request.url,
+        request.id.as_deref().unwrap_or_default(),
+        timeout.as_secs_f64()
+    )
+}
+
+fn reclaiming_timed_out(request: &Request, timeout: Duration) -> String {
+    format!(
+        "Reclaiming request {} ({}) timed out after {} seconds.",
+        request.url,
+        request.id.as_deref().unwrap_or_default(),
+        timeout.as_secs_f64()
+    )
 }
 
 /// What one `run()` keeps (`CrawlerRun`).

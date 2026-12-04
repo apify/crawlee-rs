@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
 use super::backend::ProcessedRequest;
-use crate::errors::StorageResult;
+use crate::errors::{StorageError, StorageResult};
 use crate::request::Request;
 
 /// Options of [`RequestManager::add_requests_batched`](super::request_queue::RequestManager::add_requests_batched).
@@ -147,6 +147,25 @@ where
     Ok((added, over_limit))
 }
 
+/// Batches added in the background that failed (JS's `AggregateError`); the batches after a
+/// failed one were still added.
+#[derive(Debug)]
+pub struct BackgroundBatchesError {
+    pub errors: Vec<StorageError>,
+}
+
+impl std::fmt::Display for BackgroundBatchesError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} batch(es) of requests could not be added to the queue", self.errors.len())?;
+        if let Some(first) = self.errors.first() {
+            write!(f, "; first: {first}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BackgroundBatchesError {}
+
 /// Adds `requests` in batches of [`batch_size`](AddRequestsBatchedOptions::batch_size) with
 /// `process_chunk`: the first before returning, the rest in a background task paced by
 /// [`wait_between_batches`](AddRequestsBatchedOptions::wait_between_batches) and counted in
@@ -197,20 +216,34 @@ where
 
     let guard = in_progress.start();
     let wait_between_batches = options.wait_between_batches;
+    let awaits_remainder = options.wait_for_all_requests_to_be_added;
     let remainder = tokio::spawn(async move {
         let _guard = guard;
         let mut added = Vec::new();
+        let mut failures = Vec::new();
         let mut rest = rest;
         while !rest.is_empty() {
             let chunk = take_chunk(&mut rest, batch_size);
-            added.extend(process_chunk(chunk, false).await?);
+            match process_chunk(chunk, false).await {
+                Ok(processed) => added.extend(processed),
+                Err(error) if awaits_remainder => return Err(error),
+                Err(error) => {
+                    // Nobody waits for this batch, and losing it must not cost the ones after it.
+                    tracing::error!("A batch of requests could not be added to the queue in the background: {error}");
+                    failures.push(error);
+                }
+            }
             tokio::time::sleep(wait_between_batches).await;
+        }
+        // Whoever does await the remainder still learns that it was not added in full.
+        if !failures.is_empty() {
+            return Err(StorageError::Backend(Box::new(BackgroundBatchesError { errors: failures })));
         }
         Ok(added)
     });
 
     if options.wait_for_all_requests_to_be_added {
-        let rest_added = remainder.await.map_err(|err| crate::errors::StorageError::Backend(Box::new(err)))??;
+        let rest_added = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
         added_requests.extend(rest_added);
         return Ok(AddRequestsBatchedResult { added_requests, ..Default::default() });
     }
@@ -273,6 +306,44 @@ mod tests {
         let result = queue.add_requests_batched(requests(&["f"]), options).await.unwrap();
         assert!(result.added_requests.is_empty());
         assert_eq!(result.requests_over_limit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_background_batch_does_not_stop_the_rest() {
+        let added = Arc::new(Mutex::new(Vec::new()));
+        let process = {
+            let added = added.clone();
+            move |chunk: Vec<Request>, _first: bool| {
+                let added = added.clone();
+                async move {
+                    if chunk.iter().any(|request| request.url.ends_with("/b")) {
+                        return Err(StorageError::InvalidArgument("rejected".into()));
+                    }
+                    added.lock().extend(chunk.iter().map(|request| request.url.clone()));
+                    Ok(chunk
+                        .iter()
+                        .map(|request| ProcessedRequest {
+                            unique_key: request.unique_key.clone(),
+                            request_id: String::new(),
+                            was_already_present: false,
+                            was_already_handled: false,
+                        })
+                        .collect())
+                }
+            }
+        };
+        let options =
+            AddRequestsBatchedOptions { batch_size: 1, wait_between_batches: Duration::ZERO, ..Default::default() };
+        let result =
+            drain_request_batches(requests(&["a", "b", "c"]), &options, &InProgressBatches::default(), process)
+                .await
+                .unwrap();
+        let err = result.wait_for_all_requests_to_be_added.unwrap().await.unwrap().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "storage backend error: 1 batch(es) of requests could not be added to the queue; first: rejected"
+        );
+        assert_eq!(*added.lock(), ["https://example.com/a", "https://example.com/c"]);
     }
 
     #[tokio::test]

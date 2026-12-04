@@ -602,8 +602,8 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
 }
 
 #[tokio::test]
-/// A session that cannot be created (here, its proxy) is tried again while the session is fetched,
-/// as `timeoutAndRetry` of `resolveSession` does in JS.
+/// A session that cannot be created (here, its proxy) fails the attempt, which is retried, as in
+/// JS (fetching the session is not retried).
 async fn an_async_proxy_function_that_fails_is_tried_again() {
     use crawlee_basic::ProxyConfiguration;
 
@@ -634,7 +634,7 @@ async fn an_async_proxy_function_that_fails_is_tried_again() {
         .build()
         .unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_retries), (1, 0));
+    assert_eq!((stats.requests_succeeded, stats.requests_retries), (1, 1));
     assert_eq!(*seen.lock(), ["proxy.test"]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -1832,7 +1832,8 @@ impl crawlee_core::RequestManager for FlakyMarks {
 }
 
 #[tokio::test]
-async fn storage_operations_of_a_request_are_retried() {
+/// Request manager calls are not retried: a failed mark fails the attempt, which is retried.
+async fn a_request_whose_marking_fails_is_retried() {
     let services = services();
     let queue = services.open_request_queue(&crawlee_core::StorageIdentifier::Default).await.unwrap();
     let crawler = BasicCrawler::builder()
@@ -1842,7 +1843,9 @@ async fn storage_operations_of_a_request_are_retried() {
         .build()
         .unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 0, 0));
+    // Two failed marks, two retries of the one request (counted once in `requests_retries`).
+    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 0, 1));
+    assert_eq!(stats.retry_histogram, [0, 0, 1]);
 }
 
 #[tokio::test]
