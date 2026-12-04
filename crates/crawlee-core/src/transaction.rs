@@ -7,6 +7,7 @@
 //! Items are journaled already serialized, so committing is a move, not a copy: there is no
 //! `structuredClone` equivalent on this path.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -19,8 +20,8 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::errors::{AfterCommitError, NonRetryableError, StorageResult};
-use crate::storage::backend::{DatasetItem, KeyValueStoreRecord};
-use crate::storage::dataset::{Dataset, serialize_items};
+use crate::storage::backend::{DatasetItem, DatasetListOptions, KeyValueStoreRecord};
+use crate::storage::dataset::{Dataset, DatasetPage, serialize_items};
 use crate::storage::key_value_store::{KeyValueStore, read_typed, serialize_value, validate_key};
 
 /// A key-value write recorded in a transaction. `value: None` is a deletion.
@@ -67,6 +68,8 @@ const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Default)]
 struct Journal {
     datasets: Vec<(Dataset, Vec<DatasetItem>)>,
+    /// The URLs and labels of the requests added during the transaction, under either policy.
+    enqueued: Vec<EnqueuedUrl>,
     key_value: Vec<KeyValueWrite>,
     /// Requests to add on commit, and their unique keys.
     request_adds: Vec<DeferredAdd>,
@@ -74,15 +77,33 @@ struct Journal {
     after_commit: Vec<AfterCommit>,
 }
 
+/// Where a transaction is in its life (`StorageTransactionState`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransactionState {
+    /// Recording writes.
+    #[default]
+    Open,
+    Committing,
+    Committed,
+    /// The commit failed.
+    Failed,
+    RolledBack,
+}
+
 /// The journal of one request handler attempt.
 pub struct StorageTransaction {
     journal: Mutex<Journal>,
     commit_timeout: Mutex<Duration>,
+    state: Mutex<TransactionState>,
 }
 
 impl Default for StorageTransaction {
     fn default() -> Self {
-        StorageTransaction { journal: Mutex::default(), commit_timeout: Mutex::new(DEFAULT_COMMIT_TIMEOUT) }
+        StorageTransaction {
+            journal: Mutex::default(),
+            commit_timeout: Mutex::new(DEFAULT_COMMIT_TIMEOUT),
+            state: Mutex::default(),
+        }
     }
 }
 
@@ -92,12 +113,39 @@ impl std::fmt::Debug for StorageTransaction {
     }
 }
 
-/// Read-only view of what a transaction would write, for comparing attempts (used by the adaptive
-/// crawler to check whether an HTTP-only run produced the same result as a browser run).
+/// A read-only view of a transaction (`StorageTransactionView`): its state and what it recorded,
+/// for example to compare two attempts at a request.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TransactionView {
-    pub dataset_items: Vec<serde_json::Value>,
-    pub key_value_writes: Vec<(String, Option<Bytes>)>,
+    pub state: TransactionState,
+    /// The items pushed to datasets, in push order.
+    pub dataset_items: Vec<TransactionDatasetItem>,
+    /// The requests added to the request queue, as they were added: filtered, but with duplicates
+    /// and requests already in the queue.
+    pub enqueued_urls: Vec<EnqueuedUrl>,
+    /// The key-value store changes, by store id and key, the last one of each key.
+    pub key_value_store_changes: BTreeMap<String, BTreeMap<String, KeyValueChange>>,
+}
+
+/// An item pushed to a dataset during a transaction.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransactionDatasetItem {
+    pub item: serde_json::Value,
+    pub dataset_id: String,
+}
+
+/// A request added during a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnqueuedUrl {
+    pub url: String,
+    pub label: Option<String>,
+}
+
+/// A key-value store change made during a transaction: the value written and its content type,
+/// or `None` for a deletion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyValueChange {
+    pub value: Option<(Bytes, String)>,
 }
 
 impl StorageTransaction {
@@ -201,21 +249,100 @@ impl StorageTransaction {
         journal.datasets.is_empty() && journal.key_value.is_empty() && journal.request_adds.is_empty()
     }
 
+    /// Where the transaction is in its life.
+    pub fn state(&self) -> TransactionState {
+        *self.state.lock()
+    }
+
+    /// What the transaction recorded so far (`StorageTransactionView`). A commit or a rollback
+    /// empties it.
     pub fn view(&self) -> TransactionView {
         let journal = self.journal.lock();
+        let mut key_value_store_changes: BTreeMap<String, BTreeMap<String, KeyValueChange>> = BTreeMap::new();
+        for write in &journal.key_value {
+            key_value_store_changes
+                .entry(write.store.id().to_owned())
+                .or_default()
+                .insert(write.key.clone(), KeyValueChange { value: write.value.clone() });
+        }
         TransactionView {
+            state: self.state(),
             dataset_items: journal
                 .datasets
                 .iter()
-                .flat_map(|(_, items)| items.iter())
-                .filter_map(|item| serde_json::from_str(item.get()).ok())
+                .flat_map(|(dataset, items)| items.iter().map(move |item| (dataset, item)))
+                .filter_map(|(dataset, item)| {
+                    let item = serde_json::from_str(item.get()).ok()?;
+                    Some(TransactionDatasetItem { item, dataset_id: dataset.id().to_owned() })
+                })
                 .collect(),
-            key_value_writes: journal
-                .key_value
-                .iter()
-                .map(|write| (write.key.clone(), write.value.as_ref().map(|(bytes, _)| bytes.clone())))
-                .collect(),
+            enqueued_urls: journal.enqueued.clone(),
+            key_value_store_changes,
         }
+    }
+
+    /// Records requests added to the request queue during the transaction, for
+    /// [`view`](Self::view). The crawler records the requests its context adds.
+    pub fn record_enqueued(&self, urls: impl IntoIterator<Item = EnqueuedUrl>) {
+        self.journal.lock().enqueued.extend(urls);
+    }
+
+    /// A page of `dataset` as [`Dataset::get_data`] reads it, followed by the items this
+    /// transaction pushed to it (newest first with `desc`), `offset` and `limit` applying across
+    /// both, as `getData()` reads within a transaction in JS. The pushed items are not shaped by
+    /// `fields`, `unwind` or `clean`.
+    pub async fn get_data<T: DeserializeOwned>(
+        &self,
+        dataset: &Dataset,
+        options: DatasetListOptions,
+    ) -> StorageResult<DatasetPage<T>> {
+        let buffered: Vec<T> = {
+            let journal = self.journal.lock();
+            let items = journal
+                .datasets
+                .iter()
+                .filter(|(pushed_to, _)| pushed_to.same_storage(dataset))
+                .flat_map(|(_, items)| items.iter());
+            items.map(|item| serde_json::from_str(item.get())).collect::<Result<_, _>>()?
+        };
+        if buffered.is_empty() {
+            return dataset.get_data(options).await;
+        }
+        let (offset, limit, desc) = (options.offset, options.limit, options.desc);
+        if !desc {
+            let mut page: DatasetPage<T> = dataset.get_data(options).await?;
+            // The pushed items come after the stored ones.
+            let start = offset.saturating_sub(page.total).min(buffered.len());
+            let end = limit.map_or(buffered.len(), |limit| (offset + limit).saturating_sub(page.total));
+            let end = end.clamp(start, buffered.len());
+            let total = page.total + buffered.len();
+            page.items.extend(buffered.into_iter().skip(start).take(end - start));
+            return Ok(DatasetPage {
+                total,
+                offset,
+                count: page.items.len(),
+                limit: limit.or(page.limit),
+                desc,
+                items: page.items,
+            });
+        }
+        // Newest first: the pushed items, reversed, then the stored ones.
+        let pushed = buffered.len();
+        let mut items: Vec<T> = buffered.into_iter().rev().skip(offset).collect();
+        if let Some(limit) = limit {
+            items.truncate(limit);
+        }
+        let needed = limit.map(|limit| limit - items.len());
+        if needed == Some(0) {
+            let stored = usize::try_from(dataset.get_info().await?.item_count).unwrap_or(usize::MAX);
+            return Ok(DatasetPage { total: stored + pushed, offset, count: items.len(), limit, desc, items });
+        }
+        let page: DatasetPage<T> = dataset
+            .get_data(DatasetListOptions { offset: offset.saturating_sub(pushed), limit: needed, ..options })
+            .await?;
+        let total = page.total + pushed;
+        items.extend(page.items);
+        Ok(DatasetPage { total, offset, count: items.len(), limit: limit.or(page.limit), desc, items })
     }
 
     /// Applies the journal to the storages: key-value stores first, one write per key (the last
@@ -226,6 +353,7 @@ impl StorageTransaction {
     /// Then runs the [`after_commit`](Self::after_commit) callbacks. A commit that takes longer
     /// than the commit timeout fails.
     pub async fn commit(&self) -> anyhow::Result<()> {
+        *self.state.lock() = TransactionState::Committing;
         let mut journal = std::mem::take(&mut *self.journal.lock());
         let callbacks = std::mem::take(&mut journal.after_commit);
         let timeout = *self.commit_timeout.lock();
@@ -236,6 +364,7 @@ impl StorageTransaction {
                 timeout.as_secs_f64()
             )),
         };
+        *self.state.lock() = if flushed.is_ok() { TransactionState::Committed } else { TransactionState::Failed };
         match flushed {
             Err(error) => {
                 let error = Arc::new(error);
@@ -307,6 +436,7 @@ impl StorageTransaction {
     /// Discards the journal and the commit callbacks.
     pub fn rollback(&self) {
         *self.journal.lock() = Journal::default();
+        *self.state.lock() = TransactionState::RolledBack;
     }
 }
 
@@ -351,12 +481,50 @@ mod tests {
             flag.store(true, Ordering::SeqCst);
             Ok(())
         });
-        assert_eq!(tx.view().dataset_items, vec![json!({ "attempt": 2 })]);
+        tx.record_enqueued([EnqueuedUrl { url: "https://a.dev/".into(), label: Some("DETAIL".into()) }]);
+        let view = tx.view();
+        assert_eq!(view.state, TransactionState::Open);
+        let pushed = TransactionDatasetItem { item: json!({ "attempt": 2 }), dataset_id: dataset.id().to_owned() };
+        assert_eq!(view.dataset_items, vec![pushed]);
+        assert_eq!(view.enqueued_urls[0].label.as_deref(), Some("DETAIL"));
+        let changes = &view.key_value_store_changes[store.id()];
+        assert_eq!(changes["GONE"], KeyValueChange { value: None }, "the last write of a key");
+        assert_eq!(changes["NOTE"].value, Some((Bytes::from_static(b"hi"), "text/plain".to_owned())));
 
         tx.commit().await.unwrap();
+        assert_eq!(tx.state(), TransactionState::Committed);
         assert!(committed.load(Ordering::SeqCst));
         assert_eq!(dataset.get_all::<serde_json::Value>().await.unwrap(), vec![json!({ "attempt": 2 })]);
         assert_eq!(store.get_value::<serde_json::Value>("STATE").await.unwrap(), Some(json!({ "n": 1 })));
+    }
+
+    /// Reads see the items the transaction pushed after the stored ones, `offset` and `limit`
+    /// applying across both, as `getData()` within a transaction in JS.
+    #[tokio::test]
+    async fn dataset_reads_see_the_pushed_items() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        dataset.push_data(&json!([{ "n": 1 }, { "n": 2 }])).await.unwrap();
+        let tx = StorageTransaction::new();
+        tx.push_data(&dataset, &json!([{ "n": 3 }, { "n": 4 }])).unwrap();
+        let read = |offset, limit, desc| {
+            let tx = &tx;
+            let dataset = &dataset;
+            async move {
+                let options = DatasetListOptions { offset, limit, desc, ..Default::default() };
+                let page: DatasetPage<serde_json::Value> = tx.get_data(dataset, options).await.unwrap();
+                (page.total, page.items.iter().map(|item| item["n"].as_u64().unwrap()).collect::<Vec<_>>())
+            }
+        };
+        assert_eq!(read(0, None, false).await, (4, vec![1, 2, 3, 4]));
+        assert_eq!(read(1, Some(2), false).await, (4, vec![2, 3]));
+        assert_eq!(read(3, Some(5), false).await, (4, vec![4]));
+        assert_eq!(read(0, Some(1), true).await, (4, vec![4]));
+        assert_eq!(read(1, Some(2), true).await, (4, vec![3, 2]));
+        assert_eq!(read(3, None, true).await, (4, vec![1]));
+        tx.rollback();
+        assert_eq!(tx.state(), TransactionState::RolledBack);
+        assert_eq!(read(0, None, false).await, (2, vec![1, 2]));
     }
 
     /// A dataset whose pushes fail, or never finish.

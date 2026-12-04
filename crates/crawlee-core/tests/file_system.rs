@@ -60,7 +60,7 @@ async fn key_value_store_records_and_adopted_files() {
     assert_eq!(read_json(default.join("OUTPUT.__metadata__.json"))["contentType"], "application/json; charset=utf-8");
     assert_eq!(store.get_text("notes").await.unwrap().as_deref(), Some("hello"));
 
-    let keys: Vec<String> = store.keys(None).await.unwrap().into_iter().map(|item| item.key).collect();
+    let keys: Vec<String> = store.keys(None).await.unwrap();
     assert_eq!(keys, ["INPUT.json", "OUTPUT", "notes"]);
 
     store.delete_value("notes").await.unwrap();
@@ -152,7 +152,7 @@ async fn input_keys_are_adopted_and_kept_on_purge() {
     assert_eq!(store.get_value::<Value>("INPUT").await.unwrap(), Some(json!({ "start": "https://crawlee.dev" })));
     let custom = store.get_record("CUSTOM_INPUT").await.unwrap().unwrap();
     assert_eq!((&custom.value[..], custom.content_type.as_deref()), (&b"raw"[..], Some("application/octet-stream")));
-    let keys: Vec<String> = store.keys(None).await.unwrap().into_iter().map(|item| item.key).collect();
+    let keys: Vec<String> = store.keys(None).await.unwrap();
     assert_eq!(keys, ["CUSTOM_INPUT", "INPUT"], "everything else was purged");
 
     // Only the default store treats them as input.

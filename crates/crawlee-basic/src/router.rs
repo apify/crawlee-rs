@@ -166,6 +166,12 @@ impl<C: CrawlingContext> Router<C> {
         self
     }
 
+    /// The handler of requests labeled `label` (`getHandler`): its route's, else the default
+    /// route's. Its timeout is [`timeout_for`](RequestHandler::timeout_for).
+    pub fn get_handler(&self, label: Option<&str>) -> Result<Arc<dyn RequestHandler<C>>, MissingRouteError> {
+        self.route_for(label).cloned()
+    }
+
     fn route_for(&self, label: Option<&str>) -> Result<&Route<C>, MissingRouteError> {
         label
             .and_then(|label| self.routes.get(label))

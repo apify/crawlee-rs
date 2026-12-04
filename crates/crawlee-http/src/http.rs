@@ -11,7 +11,6 @@ use parking_lot::Mutex;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use encoding_rs::{Encoding, UTF_8};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use serde::de::DeserializeOwned;
 use tracing::Instrument as _;
@@ -28,7 +27,8 @@ use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionErro
 use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
 
-use crate::body::{Body, encoding_for_label};
+use crate::body::Body;
+use crate::charset::Charset;
 use crate::html::{Document, Element, Selection};
 
 type HookFuture<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
@@ -105,9 +105,9 @@ pub struct HttpCrawlerOptions {
     /// [`RETRY_CSS_SELECTORS`], or a blocked status code (`retryOnBlocked`, default `false`).
     pub retry_on_blocked: bool,
     /// Decode every body with this encoding, whatever the response says.
-    pub force_response_encoding: Option<&'static Encoding>,
+    pub force_response_encoding: Option<Charset>,
     /// Encoding used when the response does not declare one.
-    pub suggest_response_encoding: Option<&'static Encoding>,
+    pub suggest_response_encoding: Option<Charset>,
     /// Store `Set-Cookie` of responses in the session.
     pub save_response_cookies: bool,
     /// Ignore TLS certificate errors (default `false`: certificates are verified, as in Crawlee
@@ -124,7 +124,7 @@ impl Default for HttpCrawlerOptions {
             additional_mime_types: Vec::new(),
             additional_http_error_status_codes: Vec::new(),
             ignore_http_error_status_codes: Vec::new(),
-            blocked_status_codes: vec![401, 403, 429],
+            blocked_status_codes: crawlee_basic::BLOCKED_STATUS_CODES.to_vec(),
             retry_on_blocked: false,
             force_response_encoding: None,
             suggest_response_encoding: None,
@@ -455,7 +455,8 @@ impl HttpContext {
         &self.navigated("headers").headers
     }
 
-    /// The URL the body came from, after redirects (also stored as `request.loaded_url`).
+    /// The URL the body came from, after redirects. `request.loaded_url` holds the URL of the
+    /// response the navigation got, before the post-navigation hooks.
     #[track_caller]
     pub fn url(&self) -> &Url {
         &self.navigated("url").url
@@ -499,6 +500,28 @@ impl HttpContext {
         R: Send + 'static,
     {
         self.query("query_selector_one", selector, |matches| f(matches.first().expect("not empty"))).await
+    }
+
+    /// Runs `f` with the parsed document (`parseWithCheerio`), on the blocking thread pool; with a
+    /// `selector`, fails first unless an element matches it, as
+    /// [`wait_for_selector`](Self::wait_for_selector). The document of an HTTP response does not
+    /// change, so `timeout` is not waited for, as in JS; it is there for the same signature as
+    /// the crawlers whose documents do change.
+    pub async fn parse_with_document<R, F>(
+        &self,
+        selector: Option<&str>,
+        timeout: Option<std::time::Duration>,
+        f: F,
+    ) -> anyhow::Result<R>
+    where
+        F: FnOnce(&Document) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        let _ = timeout;
+        if let Some(selector) = selector {
+            self.query("parse_with_document", selector, |_| ()).await?;
+        }
+        self.with_document("parse_with_document", f).await
     }
 
     /// Fails unless an element matches `selector` (`waitForSelector`). The document of an HTTP
@@ -559,23 +582,17 @@ impl HttpContext {
 pub struct HttpPipeline {
     options: Arc<HttpCrawlerOptions>,
     supported_mime_types: Arc<HashSet<String>>,
+    /// Why the options are not valid, which fails the crawler's `build()`.
+    invalid: Option<Arc<str>>,
 }
 
 impl HttpPipeline {
-    /// # Panics
-    ///
-    /// On an `additional_mime_types` entry that is not a valid type, as the JS constructor
-    /// throws. See [`try_new`](Self::try_new).
+    /// The pipeline. An `additional_mime_types` entry that is not a valid type fails the
+    /// crawler's `build()`, as the JS constructor throws; [`try_new`](Self::try_new) fails at once.
     pub fn new(options: HttpCrawlerOptions) -> Self {
-        Self::try_new(options).unwrap_or_else(|err| panic!("{err}"))
-    }
-
-    /// The pipeline, or an error for an `additional_mime_types` entry that is not a valid type.
-    /// Each entry is parsed as a `Content-Type`, as in JS: `text/plain; charset=utf-8` adds
-    /// `text/plain`.
-    pub fn try_new(options: HttpCrawlerOptions) -> Result<Self, anyhow::Error> {
         let mut supported: HashSet<String> =
             [MIME_HTML, MIME_XHTML, MIME_XML, MIME_TEXT_XML, MIME_JSON].into_iter().map(str::to_owned).collect();
+        let mut invalid = None;
         for mime_type in &options.additional_mime_types {
             if mime_type == "*/*" {
                 supported.insert(mime_type.clone());
@@ -583,11 +600,36 @@ impl HttpPipeline {
             }
             let parsed = parse_content_type(mime_type);
             if !is_type_valid(&parsed.mime) {
-                anyhow::bail!("Can not parse mime type {mime_type} from \"options.additionalMimeTypes\".");
+                invalid.get_or_insert_with(|| {
+                    format!("Can not parse mime type {mime_type} from \"options.additionalMimeTypes\".").into()
+                });
+                continue;
             }
             supported.insert(parsed.mime);
         }
-        Ok(HttpPipeline { options: Arc::new(options), supported_mime_types: Arc::new(supported) })
+        if invalid.is_none() && options.force_response_encoding.is_some() && options.suggest_response_encoding.is_some()
+        {
+            tracing::warn!(
+                "Both forceResponseEncoding and suggestResponseEncoding options are set. Using forceResponseEncoding."
+            );
+        }
+        HttpPipeline { options: Arc::new(options), supported_mime_types: Arc::new(supported), invalid }
+    }
+
+    /// The pipeline, or an error for an `additional_mime_types` entry that is not a valid type.
+    /// Each entry is parsed as a `Content-Type`, as in JS: `text/plain; charset=utf-8` adds
+    /// `text/plain`.
+    pub fn try_new(options: HttpCrawlerOptions) -> Result<Self, anyhow::Error> {
+        let pipeline = Self::new(options);
+        pipeline.validate_options()?;
+        Ok(pipeline)
+    }
+
+    fn validate_options(&self) -> anyhow::Result<()> {
+        match &self.invalid {
+            Some(message) => Err(anyhow::anyhow!("{message}")),
+            None => Ok(()),
+        }
     }
 
     pub fn options(&self) -> &HttpCrawlerOptions {
@@ -647,33 +689,28 @@ impl HttpPipeline {
 
     /// The encoding the response declares, else the suggested one (`encodeResponse`). An encoding
     /// that does not exist fails the request.
-    fn declared_encoding(&self, request_url: &str, content_type: &ContentType) -> anyhow::Result<&'static Encoding> {
+    fn declared_encoding(&self, request_url: &str, content_type: &ContentType) -> anyhow::Result<Charset> {
         if let Some(forced) = self.options.force_response_encoding {
             return Ok(forced);
         }
         match content_type.charset.as_deref() {
-            Some(charset) => encoding_for_label(charset).ok_or_else(|| {
+            Some(charset) => Charset::for_label(charset).ok_or_else(|| {
                 anyhow::anyhow!("Resource {request_url} served with unsupported charset/encoding: {charset}")
             }),
-            None => Ok(self.options.suggest_response_encoding.unwrap_or(UTF_8)),
+            None => Ok(self.options.suggest_response_encoding.unwrap_or_default()),
         }
     }
 
     /// The encoding of the body (`parseResponse`): an HTML or XML document without a declared
     /// charset is decoded with the charset of its `<meta>` tag (UTF-8 when that one is unknown).
-    fn resolve_encoding(
-        &self,
-        request_url: &str,
-        content_type: &ContentType,
-        body: &[u8],
-    ) -> anyhow::Result<&'static Encoding> {
+    fn resolve_encoding(&self, request_url: &str, content_type: &ContentType, body: &[u8]) -> anyhow::Result<Charset> {
         if content_type.is_html_or_xml()
             && content_type.charset.is_none()
             && self.options.force_response_encoding.is_none()
         {
             return Ok(match extract_charset_from_html_bytes(body) {
-                Some(meta) => encoding_for_label(&meta).unwrap_or(UTF_8),
-                None => self.options.suggest_response_encoding.unwrap_or(UTF_8),
+                Some(meta) => Charset::for_label(&meta).unwrap_or_default(),
+                None => self.options.suggest_response_encoding.unwrap_or_default(),
             });
         }
         self.declared_encoding(request_url, content_type)
@@ -790,6 +827,10 @@ impl Middleware<BasicContext> for HttpPipeline {
         Some(ConcurrencyOptions::http_optimized())
     }
 
+    fn validate(&self) -> anyhow::Result<()> {
+        self.validate_options()
+    }
+
     async fn run(&self, mut ctx: BasicContext) -> anyhow::Result<HttpContext> {
         // Nothing is fetched: the hooks and the navigation are skipped, and the handler gets a
         // context without a response (`skipNavigation`).
@@ -820,7 +861,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             // A man-in-the-middle proxy can only turn verification off.
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
+            fingerprint: ctx.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
 
@@ -832,6 +873,9 @@ impl Middleware<BasicContext> for HttpPipeline {
         }
         drop(span);
         let response = sent.map_err(|err| self.map_client_error(err))?;
+        // Right after the navigation, so that the post-navigation hooks and every error after it
+        // see it, as in JS.
+        ctx.request_mut().loaded_url = Some(response.url.to_string());
         ctx.request_mut().set_state(RequestState::AfterNav);
         let request_url = ctx.request().url.clone();
 
@@ -843,7 +887,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             navigated = self.within_window(&window, hook(navigated)).await?;
         }
         // A hook may have replaced the response, or extended the window the body is read in.
-        let PostNavigationContext { context: mut ctx, mut response } = navigated;
+        let PostNavigationContext { context: ctx, mut response } = navigated;
         response.body.set_deadline(window.deadline(), self.options.navigation_timeout);
         let status = response.status.as_u16();
         let content_type = ContentType::from_response(&response.headers, &response.url);
@@ -867,7 +911,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         if self.is_error_status(status) {
             let encoding = self.declared_encoding(&request_url, &content_type)?;
             let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
-            return Err(self.error_status(status, &content_type, &encoding.decode(&body).0));
+            return Err(self.error_status(status, &content_type, &encoding.decode(&body)));
         }
         let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
         let encoding = self.resolve_encoding(&request_url, &content_type, &body)?;
@@ -882,7 +926,6 @@ impl Middleware<BasicContext> for HttpPipeline {
             Url::parse(&request_url).is_ok_and(|original| !matches_enqueue_strategy(strategy, &url, &original))
         });
 
-        ctx.request_mut().loaded_url = Some(url.to_string());
         let response =
             Response { status: status_code, headers, url, content_type, body: Arc::new(Body::new(body, encoding)) };
         // `context.body` is a string, which error snapshots save, only for HTML and XML in JS.
@@ -957,8 +1000,13 @@ mod tests {
 
         let invalid =
             HttpCrawlerOptions { additional_mime_types: vec!["plain".into()], ..HttpCrawlerOptions::default() };
-        let err = HttpPipeline::try_new(invalid).unwrap_err();
+        let err = HttpPipeline::try_new(invalid.clone()).unwrap_err();
         assert_eq!(err.to_string(), "Can not parse mime type plain from \"options.additionalMimeTypes\".");
+        // A build error of the crawler, as the JS constructor throws.
+        let built = HttpCrawler::builder_with_options(invalid)
+            .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+            .build();
+        assert!(matches!(built, Err(crawlee_basic::BuildError::InvalidOptions(_))));
     }
 
     fn content_type(header: Option<&str>, url: &str) -> (String, Option<String>) {

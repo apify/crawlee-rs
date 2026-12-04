@@ -12,7 +12,7 @@ use url::Url;
 use crawlee_core::request::unique_key_to_request_id;
 use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
-use crawlee_core::{Request, StorageTransaction};
+use crawlee_core::{EnqueuedUrl, Request, StorageTransaction};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};
@@ -33,16 +33,40 @@ pub struct SkippedRequest {
     pub message: Option<String>,
 }
 
-/// Called with each request that is not added or not crawled (`onSkippedRequest`).
-pub type SkippedRequestCallback = Arc<dyn Fn(SkippedRequest) -> BoxFuture<()> + Send + Sync>;
+/// Called with each request that is not added or not crawled (`onSkippedRequest`). An error
+/// fails the call that skipped the request: `add_requests` and `enqueue_links` return it, and a
+/// request skipped while it was crawled is retried, as when the callback throws in JS.
+pub type SkippedRequestCallback = Arc<dyn Fn(SkippedRequest) -> BoxFuture<anyhow::Result<()>> + Send + Sync>;
 
-/// A [`SkippedRequestCallback`] from an async closure.
+/// What a [`SkippedRequestCallback`] returns: `()`, or a `Result` whose error fails the call.
+pub trait SkippedRequestOutput: Send + 'static {
+    fn into_result(self) -> anyhow::Result<()>;
+}
+
+impl SkippedRequestOutput for () {
+    fn into_result(self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+impl<E: Into<anyhow::Error> + Send + 'static> SkippedRequestOutput for Result<(), E> {
+    fn into_result(self) -> anyhow::Result<()> {
+        self.map_err(Into::into)
+    }
+}
+
+/// A [`SkippedRequestCallback`] from an async closure returning `()` or a `Result`.
 pub fn skipped_request_callback<F, Fut>(callback: F) -> SkippedRequestCallback
 where
     F: Fn(SkippedRequest) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
+    Fut: Future + Send + 'static,
+    Fut::Output: SkippedRequestOutput,
 {
-    Arc::new(move |skipped| Box::pin(callback(skipped)))
+    let callback = Arc::new(callback);
+    Arc::new(move |skipped| {
+        let future = callback(skipped);
+        Box::pin(async move { future.await.into_result() })
+    })
 }
 
 /// Options of `enqueue_links`, mirroring `EnqueueLinksOptions` of Crawlee for JS.
@@ -175,7 +199,8 @@ impl EnqueueLinksOptions {
     pub fn on_skipped_request<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(SkippedRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: SkippedRequestOutput,
     {
         self.on_skipped_request = Some(skipped_request_callback(callback));
         self
@@ -328,7 +353,8 @@ impl CrawlerAddRequestsOptions {
     pub fn on_skipped_request<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(SkippedRequest) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = ()> + Send + 'static,
+        Fut: Future + Send + 'static,
+        Fut::Output: SkippedRequestOutput,
     {
         self.on_skipped_request = Some(skipped_request_callback(callback));
         self
@@ -364,6 +390,9 @@ pub enum EnqueueError {
     Validation(#[source] crawlee_core::errors::RequestValidationError),
     #[error(transparent)]
     Storage(#[from] anyhow::Error),
+    /// The error of an `on_skipped_request` callback.
+    #[error(transparent)]
+    OnSkippedRequest(anyhow::Error),
 }
 
 impl CrawlerShared {
@@ -380,8 +409,8 @@ impl CrawlerShared {
     }
 
     /// Reports a skipped request: logs the limits once and calls the crawler's callback
-    /// (`#handleSkippedRequest`).
-    pub(crate) async fn handle_skipped_request(&self, skipped: SkippedRequest) {
+    /// (`#handleSkippedRequest`). Returns the callback's error.
+    pub(crate) async fn handle_skipped_request(&self, skipped: SkippedRequest) -> anyhow::Result<()> {
         match skipped.reason {
             SkipReason::Limit => self.info_once("limit", || {
                 format!(
@@ -398,23 +427,29 @@ impl CrawlerShared {
             }),
             _ => {}
         }
-        if let Some(callback) = &self.on_skipped_request {
-            callback(skipped).await;
+        match &self.on_skipped_request {
+            Some(callback) => callback(skipped).await,
+            None => Ok(()),
         }
     }
 
     /// `crawler.addRequests()`: filters `requests` by depth, patterns, strategy, robots.txt and
     /// transform, then adds them in batches within the `max_requests_per_crawl` budget. Returns
     /// the result of the add and the skipped requests, already reported.
+    /// `transaction` records the requests that passed the filters.
     pub(crate) async fn add_requests_filtered(
         &self,
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
+        transaction: Option<&StorageTransaction>,
     ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
         let (accepted, mut skipped, request_limit) = self.filter_requests(requests, options).await?;
+        if let Some(transaction) = transaction {
+            record_enqueued(transaction, &accepted);
+        }
         let result = self.add_accepted(accepted, options, request_limit).await?;
         skipped.extend(result.requests_over_limit.iter().map(|request| (request.clone(), SkipReason::Limit)));
-        self.report_skipped_requests(&skipped, options, request_limit).await;
+        self.report_skipped_requests(&skipped, options, request_limit).await.map_err(EnqueueError::OnSkippedRequest)?;
         Ok((result, skipped))
     }
 
@@ -430,7 +465,8 @@ impl CrawlerShared {
         transaction: &StorageTransaction,
     ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
         let (accepted, skipped, request_limit) = self.filter_requests(requests, options).await?;
-        self.report_skipped_requests(&skipped, options, request_limit).await;
+        record_enqueued(transaction, &accepted);
+        self.report_skipped_requests(&skipped, options, request_limit).await.map_err(EnqueueError::OnSkippedRequest)?;
         if accepted.is_empty() {
             return Ok((AddRequestsBatchedResult::default(), skipped));
         }
@@ -454,8 +490,7 @@ impl CrawlerShared {
             let result = shared.add_accepted(accepted, &options, request_limit).await?;
             let over_limit: Vec<(Request, SkipReason)> =
                 result.requests_over_limit.into_iter().map(|request| (request, SkipReason::Limit)).collect();
-            shared.report_skipped_requests(&over_limit, &options, request_limit).await;
-            Ok(())
+            shared.report_skipped_requests(&over_limit, &options, request_limit).await
         });
         let result = AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() };
         Ok((result, skipped))
@@ -578,7 +613,7 @@ impl CrawlerShared {
         skipped: &[(Request, SkipReason)],
         options: &CrawlerAddRequestsOptions,
         request_limit: Option<usize>,
-    ) {
+    ) -> anyhow::Result<()> {
         let robots: Vec<&str> = skipped
             .iter()
             .filter(|(_, reason)| *reason == SkipReason::RobotsTxt)
@@ -604,14 +639,26 @@ impl CrawlerShared {
                 );
             }
         }
-        for (request, reason) in skipped {
+        // Every callback runs, and the first error is returned, as `Promise.all` in JS rejects.
+        let reports = skipped.iter().map(|(request, reason)| async move {
             let skipped = SkippedRequest { request: request.clone(), reason: *reason, message: None };
-            self.handle_skipped_request(skipped.clone()).await;
-            if let Some(callback) = &options.on_skipped_request {
-                callback(skipped).await;
+            self.handle_skipped_request(skipped.clone()).await?;
+            match &options.on_skipped_request {
+                Some(callback) => callback(skipped).await,
+                None => Ok(()),
             }
-        }
+        });
+        futures::future::join_all(reports).await.into_iter().collect()
     }
+}
+
+/// Records requests in a transaction's [`view`](StorageTransaction::view).
+fn record_enqueued(transaction: &StorageTransaction, requests: &[Request]) {
+    transaction.record_enqueued(
+        requests
+            .iter()
+            .map(|request| EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) }),
+    );
 }
 
 impl BasicContext {

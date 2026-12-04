@@ -40,11 +40,34 @@ macro_rules! marker_error {
     };
 }
 
-marker_error!(
-    /// The session (and thus its proxy and cookies) got blocked. The session is retired and the
-    /// request is retried with another one.
-    SessionError
-);
+/// The session (and thus its proxy and cookies) got blocked. The session is retired and the
+/// request is retried with another one. Shown as `Detected a session error, retiring session...`
+/// and the message on the next line, as in Crawlee for JS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionError(pub String);
+
+impl SessionError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    /// The message it was created with, without the prefix.
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SessionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Detected a session error, retiring session... ")?;
+        if !self.0.is_empty() {
+            write!(f, "\n{}", self.0)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for SessionError {}
 marker_error!(
     /// The request must not be retried.
     NonRetryableError

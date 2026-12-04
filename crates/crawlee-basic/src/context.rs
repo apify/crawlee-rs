@@ -15,8 +15,9 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 
 use crawlee_core::request::crypto_random_object_id;
-use crawlee_core::storage::backend::StorageIdentifier;
+use crawlee_core::storage::backend::{DatasetListOptions, StorageIdentifier};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
+use crawlee_core::storage::dataset::DatasetPage;
 use crawlee_core::{
     Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services, StorageRef,
     StorageTransaction,
@@ -424,6 +425,18 @@ impl BasicContext {
         Ok(())
     }
 
+    /// The dataset `id` (the crawler's own with [`StorageIdentifier::Default`]), opened through
+    /// the crawler's services, for a handler: its [`push_data`](ContextDataset::push_data) is part
+    /// of this attempt's transaction, and its reads see the attempt's own pushes, as reads of a
+    /// dataset within a transaction do in JS.
+    pub async fn get_dataset(&self, id: impl Into<StorageRef>) -> anyhow::Result<ContextDataset> {
+        let dataset = match id.into() {
+            StorageRef::Identifier(StorageIdentifier::Default) => self.scope.shared.dataset.clone(),
+            id => self.scope.shared.services.open_dataset(id).await?,
+        };
+        Ok(ContextDataset { dataset, scope: self.scope.clone() })
+    }
+
     /// The key-value store `id` (the crawler's own with [`StorageIdentifier::Default`]), opened
     /// through the crawler's services, as `getKeyValueStore()` hands it to a handler: its
     /// [`set_value`](ContextKeyValueStore::set_value) is part of this attempt's transaction, and
@@ -499,7 +512,7 @@ impl BasicContext {
         if self.scope.shared.transactional_storage.defers_requests() {
             return self.scope.shared.defer_requests_filtered(requests, options, &self.scope.transaction).await;
         }
-        self.scope.shared.add_requests_filtered(requests, options).await
+        self.scope.shared.add_requests_filtered(requests, options, Some(&self.scope.transaction)).await
     }
 
     /// State shared by every request of the crawl and saved with it, like `useState()` in JS.
@@ -536,7 +549,7 @@ impl BasicContext {
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
             timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
         self.scope.shared.http_client.send_request(request, &options).await
@@ -556,11 +569,12 @@ impl BasicContext {
             timeout: Some(options.timeout.unwrap_or(SEND_REQUEST_TIMEOUT)),
             ignore_tls_errors: options.ignore_tls_errors
                 || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: self.session().and_then(|session| session.fingerprint_handle().cloned()),
+            fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
             redirect: match options.follow_redirect {
                 Some(false) => RedirectMode::Manual,
                 _ => RedirectMode::Follow,
             },
+            ..SendOptions::default()
         };
         Ok(self.scope.shared.http_client.send_request(request, &send_options).await?)
     }
@@ -580,6 +594,46 @@ impl CrawlingContext for BasicContext {
 
     fn basic_mut(&mut self) -> &mut BasicContext {
         self
+    }
+}
+
+/// A dataset as [`BasicContext::get_dataset`] hands it to a handler: reads see the attempt's own
+/// pushes, after the stored items, and pushes are part of its transaction.
+#[derive(Clone)]
+pub struct ContextDataset {
+    dataset: Dataset,
+    scope: Arc<RequestScope>,
+}
+
+impl std::fmt::Debug for ContextDataset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContextDataset").finish_non_exhaustive()
+    }
+}
+
+impl ContextDataset {
+    /// The dataset itself. Its own methods read and write right away, outside the attempt's
+    /// transaction.
+    pub fn dataset(&self) -> &Dataset {
+        &self.dataset
+    }
+
+    /// Appends one object (or each object of an array) once the attempt's transaction is
+    /// committed, as [`BasicContext::push_data`] does.
+    pub fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
+        self.scope.transaction.push_data(&self.dataset, data)?;
+        Ok(())
+    }
+
+    /// A page of items, as [`Dataset::get_data`] reads it, with this attempt's pushes after the
+    /// stored items (see [`StorageTransaction::get_data`]).
+    pub async fn get_data<T: DeserializeOwned>(&self, options: DatasetListOptions) -> anyhow::Result<DatasetPage<T>> {
+        Ok(self.scope.transaction.get_data(&self.dataset, options).await?)
+    }
+
+    /// Every item, with this attempt's pushes last.
+    pub async fn get_all<T: DeserializeOwned>(&self) -> anyhow::Result<Vec<T>> {
+        Ok(self.get_data(DatasetListOptions::default()).await?.items)
     }
 }
 

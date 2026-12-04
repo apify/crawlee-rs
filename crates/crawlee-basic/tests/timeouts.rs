@@ -143,7 +143,8 @@ async fn without_an_extension_the_handler_times_out() {
         .build()
         .unwrap();
     crawler.run(["https://a.test/"]).await.unwrap();
-    assert_eq!(*failed.lock(), ["requestHandler timed out after 10 seconds."]);
+    let id = crawlee_core::request::unique_key_to_request_id(&crawlee_core::Request::new("https://a.test/").unique_key);
+    assert_eq!(*failed.lock(), [format!("requestHandler timed out after 10 seconds ({id}).")]);
 }
 
 /// A request queue passes the extension on to a backend that locks requests.

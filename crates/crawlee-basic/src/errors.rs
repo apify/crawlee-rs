@@ -8,7 +8,10 @@ use crawlee_core::errors::{
 /// No route matches the request's label and there is no default route. Like in Crawlee for JS,
 /// this is a critical error: it stops the crawl, because every such request would fail.
 #[derive(Debug, thiserror::Error)]
-#[error("Route not found for label '{label}'. You must set up a route for this label or a default route.")]
+#[error(
+    "Route not found for label '{label}'. You must set up a route for this label or a default route. Use \
+     `request_handler`, `router.add_handler` or `router.add_default_handler`."
+)]
 pub struct MissingRouteError {
     pub label: String,
 }
@@ -30,11 +33,14 @@ pub struct SkipRequestError {
 }
 
 /// A request is pinned to a session (`session_id`) that the session pool does not have, or that is
-/// no longer usable.
+/// no longer usable; or the pool gave no session.
 #[derive(Debug, thiserror::Error)]
-#[error("The current SessionPool instance couldn't find a valid session for the following id: {session_id}.")]
+#[error(
+    "The current SessionPool instance couldn't find a valid session{}",
+    match session_id { Some(id) => format!(" for the following id: {id}."), None => ".".to_owned() }
+)]
 pub struct MissingSessionError {
-    pub session_id: String,
+    pub session_id: Option<String>,
 }
 
 /// A member of the context that needs the response was used on a request with `skip_navigation`
@@ -74,9 +80,11 @@ pub struct PersistentRateLimitError {
 
 /// The request handler did not finish in time.
 #[derive(Debug, thiserror::Error)]
-#[error("requestHandler timed out after {secs} seconds.")]
+#[error("requestHandler timed out after {secs} seconds ({request_id}).")]
 pub struct RequestHandlerTimeout {
     pub secs: f64,
+    /// The id of the request, `undefined` without one, as in JS.
+    pub request_id: String,
 }
 
 /// The request handler panicked. The panic is caught and handled like an error.
@@ -153,7 +161,7 @@ mod tests {
         assert_eq!(ErrorKind::of(&wrapped), ErrorKind::Session);
         assert_eq!(ErrorKind::of(&anyhow::anyhow!("plain")), ErrorKind::Other);
         assert_eq!(ErrorKind::of(&MissingRouteError { label: "X".into() }.into()), ErrorKind::Critical);
-        assert_eq!(error_message(&wrapped), "while fetching: blocked");
+        assert_eq!(error_message(&wrapped), "while fetching: Detected a session error, retiring session... \nblocked");
     }
 
     #[test]

@@ -489,8 +489,14 @@ impl KeyValueStore {
         self.backend.get_public_url(key).await
     }
 
-    /// Every key (optionally with a prefix), following the backend's pagination cursor.
-    pub async fn keys(&self, prefix: Option<&str>) -> StorageResult<Vec<KeyValueStoreItemData>> {
+    /// Every key starting with `prefix` (all keys for `None`), in key order (`keys()` in JS).
+    pub async fn keys(&self, prefix: Option<&str>) -> StorageResult<Vec<String>> {
+        Ok(self.list_all_keys(prefix).await?.into_iter().map(|item| item.key).collect())
+    }
+
+    /// Every key starting with `prefix`, with the size of its record, following the backend's
+    /// pagination cursor.
+    async fn list_all_keys(&self, prefix: Option<&str>) -> StorageResult<Vec<KeyValueStoreItemData>> {
         let mut out = Vec::new();
         let mut cursor = None;
         loop {
@@ -524,10 +530,10 @@ impl KeyValueStore {
     /// (`entries()` in JS).
     pub async fn entries<T: DeserializeOwned>(&self, prefix: Option<&str>) -> StorageResult<Vec<(String, T)>> {
         let mut entries = Vec::new();
-        for item in self.keys(prefix).await? {
+        for key in self.keys(prefix).await? {
             // A record deleted since the keys were listed is left out.
-            if let Some(value) = self.get_value(&item.key).await? {
-                entries.push((item.key, value));
+            if let Some(value) = self.get_value(&key).await? {
+                entries.push((key, value));
             }
         }
         Ok(entries)
@@ -541,7 +547,7 @@ impl KeyValueStore {
         Fut: std::future::Future<Output = Result<(), E>>,
         E: From<StorageError>,
     {
-        for (index, item) in self.keys(prefix).await?.into_iter().enumerate() {
+        for (index, item) in self.list_all_keys(prefix).await?.into_iter().enumerate() {
             f(item.key, index, item.size).await?;
         }
         Ok(())
@@ -609,7 +615,7 @@ mod tests {
         store.set_bytes("blob", Bytes::from_static(&[0, 1, 2]), None).await.unwrap();
         assert!(store.get_text("blob").await.is_err());
 
-        let keys: Vec<String> = store.keys(None).await.unwrap().into_iter().map(|k| k.key).collect();
+        let keys: Vec<String> = store.keys(None).await.unwrap();
         assert_eq!(keys, ["STATE", "blob", "note"]);
 
         assert!(store.set_value("bad key", &1).await.is_err());

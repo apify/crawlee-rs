@@ -6,6 +6,7 @@
 //!   [`HtmlContext::enqueue_links`], which extracts links by streaming, without a DOM.
 
 pub mod body;
+pub mod charset;
 pub mod dom;
 pub mod extract;
 pub mod file_download;

@@ -216,7 +216,7 @@ async fn links_resolve_against_the_given_base_url() {
         .request_handler(move |ctx: HtmlContext| {
             let (base, out) = (base.clone(), out.clone());
             async move {
-                let extracted = ctx.extract_links_with_base_url(None, &base).await?;
+                let extracted = ctx.extract_links(None, Some(&base)).await?;
                 // Dropped by the transform, so nothing is crawled; the dropped links are reported.
                 let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
                 let log = skipped.clone();
@@ -436,7 +436,10 @@ async fn blocked_unsupported_and_error_statuses() {
         let item = items.iter().find(|i| i["failed"].as_str().is_some_and(|u| u.ends_with(suffix))).unwrap();
         serde_json::from_value(item["errors"].clone()).unwrap()
     };
-    assert_eq!(errors_of("/blocked")[0], "Request blocked - received 403 status code.");
+    assert_eq!(
+        errors_of("/blocked")[0],
+        "Detected a session error, retiring session... \nRequest blocked - received 403 status code."
+    );
     assert!(errors_of("/image.png")[0].contains("served Content-Type image/png"));
     assert_eq!(errors_of("/api/error")[0], "503 - try later");
     assert!(items.iter().any(|i| i["path"] == "/missing" && i["status"] == 404));

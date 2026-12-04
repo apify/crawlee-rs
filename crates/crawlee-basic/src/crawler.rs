@@ -388,6 +388,9 @@ pub enum BuildError {
         if *holder_explicit { "a different `id`" } else { "an `id` that is not a plain number" }
     )]
     DuplicateId { id: String, holder_explicit: bool },
+    /// Options of the context pipeline that are not valid (see [`Middleware::validate`]).
+    #[error("{0:#}")]
+    InvalidOptions(anyhow::Error),
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -548,7 +551,8 @@ where
     pub fn on_skipped_request<F, Fut>(mut self, callback: F) -> Self
     where
         F: Fn(SkippedRequest) -> Fut + Send + Sync + 'static,
-        Fut: std::future::Future<Output = ()> + Send + 'static,
+        Fut: std::future::Future + Send + 'static,
+        Fut::Output: crate::enqueue::SkippedRequestOutput,
     {
         self.on_skipped_request = Some(skipped_request_callback(callback));
         self
@@ -763,6 +767,7 @@ where
     pub fn build(self) -> Result<BasicCrawler<P>, BuildError> {
         let concurrency_options = self.default_concurrency_options();
         let handler = self.handler.ok_or(BuildError::MissingRequestHandler)?;
+        self.pipeline.validate().map_err(BuildError::InvalidOptions)?;
         if self.request_list.is_some() && self.request_manager.is_some() {
             return Err(BuildError::RequestListWithRequestManager);
         }
@@ -959,7 +964,7 @@ where
     {
         let shared = self.shared().await?;
         let requests: Vec<Request> = requests.into_iter().map(Into::into).collect();
-        let (result, _) = shared.add_requests_filtered(requests, &options.into()).await?;
+        let (result, _) = shared.add_requests_filtered(requests, &options.into(), None).await?;
         Ok(result)
     }
 
@@ -1035,22 +1040,26 @@ where
         }));
     }
 
-    /// Stops starting new requests and waits (up to `timeout`) for the running ones to finish.
-    /// [`run`](Self::run) keeps going once [`resume`](Self::resume) is called.
     /// Stops starting requests and waits for the running ones to finish (`pause(timeoutSecs)`);
-    /// with a `timeout`, fails once it passes first. Unlike [`stop`](Self::stop), the run does
-    /// not end: it waits for [`resume`](Self::resume).
+    /// with a `timeout`, fails once it passes first (a zero one is none, as in JS). Unlike
+    /// [`stop`](Self::stop), the run does not end: it waits for [`resume`](Self::resume). A crawler
+    /// already paused returns at once.
     pub async fn pause(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
         let Some(run) = self.live_run() else {
             tracing::warn!("Cannot pause a crawler that is not running.");
             return Ok(());
         };
         let shared = self.shared().await?;
-        run.paused.store(true, Ordering::Release);
-        match timeout {
-            Some(timeout) => tokio::time::timeout(timeout, shared.wait_until_drained())
-                .await
-                .map_err(|_| anyhow::anyhow!("pausing the crawler timed out: running tasks did not finish in time")),
+        if run.paused.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        match timeout.filter(|timeout| !timeout.is_zero()) {
+            Some(timeout) => tokio::time::timeout(timeout, shared.wait_until_drained()).await.map_err(|_| {
+                anyhow::anyhow!(
+                    "The pool's running tasks did not finish in {} secs after pool.pause() invocation.",
+                    timeout.as_secs_f64()
+                )
+            }),
             None => {
                 shared.wait_until_drained().await;
                 Ok(())
@@ -1083,11 +1092,28 @@ where
     /// request starts, and the running ones are cancelled at their next `.await`, without waiting
     /// for them, as in JS (where they are left to the process exit). Their requests are not given
     /// back to the queue, and requests still in the queue are left there. To let the running
-    /// requests finish instead, use [`stop`](Self::stop). Without a run, there is nothing to do.
+    /// requests finish instead, use [`stop`](Self::stop). Without a run, a session pool the crawler
+    /// built is torn down and the state saved.
     pub async fn teardown(&self) {
-        let Some(run) = self.live_run() else { return };
-        run.abort();
-        run.wait_finished().await;
+        match self.live_run() {
+            Some(run) => {
+                run.abort();
+                run.wait_finished().await;
+            }
+            // Without a run, an owned session pool is torn down and the state saved, as in JS.
+            None => self.tear_down_owned_state().await,
+        }
+    }
+
+    /// Tears down a session pool the crawler built, then saves every state (`teardown()` of JS,
+    /// less the run).
+    async fn tear_down_owned_state(&self) {
+        let inner = &self.inner;
+        if let Some(pool) = inner.session_pool.as_ref().filter(|_| inner.owns_session_pool) {
+            pool.teardown().await;
+        }
+        inner.services.events.emit(Event::PersistState { is_migrating: false });
+        inner.services.events.wait_for_all_listeners_to_complete().await;
     }
 
     /// Whether [`run`](Self::run) is in progress.
@@ -1355,16 +1381,11 @@ where
                     );
                 });
             }
+            // A borrowed one that is not running is rejected by the task loop.
             if let Some(system) = &owned_concurrency {
                 system.start(&inner.services)?;
-            } else if !concurrency.is_running() {
-                return Err(anyhow::Error::from(CriticalError::new(
-                    "The ConcurrencySystem this crawler borrows has not been started, so system load would not be \
-                     monitored and the concurrency would never be adjusted. Whoever creates a ConcurrencySystem owns \
-                     its lifecycle: start it before running the crawlers that use it, and stop it once they are all \
-                     done.",
-                )));
             }
+            self.warn_of_a_short_internal_timeout();
             Ok::<_, anyhow::Error>(shared)
         };
         let shared = match started.await {
@@ -1377,15 +1398,17 @@ where
                 if capturing.load(Ordering::Acquire) {
                     inner.statistics.stop_capturing().await;
                 }
+                // `teardown()`: an owned session pool and the state of the run, as in JS.
+                self.tear_down_owned_state().await;
                 return Err(err);
             }
         };
 
-        tracing::info!(
+        tracing::debug!(
             min_concurrency = owned_concurrency.as_ref().map(|system| system.min_concurrency()),
             max_concurrency = owned_concurrency.as_ref().map(|system| system.max_concurrency()),
             desired_concurrency = concurrency.desired_concurrency(),
-            "Starting the crawler."
+            "Concurrency of the run."
         );
         let status_logger = self.spawn_status_logger(shared.clone(), concurrency.clone());
         self.set_status_message(
@@ -1452,12 +1475,14 @@ where
         tracing::info!(
             requests_succeeded = stats.requests_succeeded,
             requests_failed = stats.requests_failed,
-            requests_retries = stats.requests_retries,
-            request_avg_succeeded_duration_millis = stats.request_avg_succeeded_duration_millis,
+            retry_histogram = ?stats.retry_histogram,
             request_avg_failed_duration_millis = stats.request_avg_failed_duration_millis,
+            request_avg_succeeded_duration_millis = stats.request_avg_succeeded_duration_millis,
+            requests_succeeded_per_minute = stats.requests_succeeded_per_minute,
+            requests_failed_per_minute = stats.requests_failed_per_minute,
+            request_total_duration_millis = stats.request_total_duration_millis,
             requests_total = stats.requests_total,
             crawler_runtime_millis = stats.crawler_runtime_millis,
-            retry_histogram = ?stats.retry_histogram,
             "Final request statistics:"
         );
         if stats.requests_total == 0 {
@@ -1488,7 +1513,16 @@ where
             );
         }
 
-        if let Err(err) = inner.services.storage.teardown().await {
+        let teardown = inner.services.storage.teardown();
+        tokio::pin!(teardown);
+        let torn_down = tokio::select! {
+            torn_down = &mut teardown => torn_down,
+            () = tokio::time::sleep(Duration::from_secs(1)) => {
+                tracing::info!("Waiting for the storage to write its state to file system.");
+                teardown.await
+            }
+        };
+        if let Err(err) = torn_down {
             tracing::warn!("Failed to tear down the storage: {err}");
             result = result.and(Err(err.into()));
         }
@@ -1498,13 +1532,7 @@ where
         }
         inner.has_finished_before.store(true, Ordering::Release);
 
-        match result {
-            Ok(()) => Ok(stats),
-            Err(err) => {
-                tracing::error!("Crawler stopped by a critical error: {err:#}");
-                Err(err)
-            }
-        }
+        result.map(|()| stats)
     }
 
     /// The task loop (`AutoscaledPool` of Crawlee for JS): while there is capacity and a request
@@ -1515,6 +1543,13 @@ where
     /// request manager is finished.
     async fn task_loop(&self, shared: &Arc<CrawlerShared>, run: &RunState) -> anyhow::Result<()> {
         let concurrency = &run.concurrency;
+        if !concurrency.is_running() {
+            return Err(anyhow::Error::from(CriticalError::new(
+                "The ConcurrencySystem this crawler borrows has not been started, so system load would not be \
+                 monitored and the concurrency would never be adjusted. Whoever creates a ConcurrencySystem owns its \
+                 lifecycle: start it before running the crawlers that use it, and stop it once they are all done.",
+            )));
+        }
         let mut tasks: JoinSet<anyhow::Result<()>> = JoinSet::new();
         let mut wake_at: Option<tokio::time::Instant> = None;
 
@@ -1534,7 +1569,9 @@ where
                 // booking, which applies the cap (`maybeRunTask`).
                 let consumer = self.inner.identity.id.as_str();
                 let ready = concurrency.has_capacity_for_task(consumer)
-                    && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await?;
+                    && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await.inspect_err(|err| {
+                        tracing::error!(error = %format!("{err:#}"), "isTaskReadyFunction failed");
+                    })?;
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
                 if ready && concurrency.try_register_task_start(consumer, &task_id) {
                     let crawler = self.clone();
@@ -1554,7 +1591,12 @@ where
                     continue;
                 }
                 // `maybeFinish`
-                if !ready && tasks.is_empty() && self.is_finished(shared, run).await? {
+                let finished = || async {
+                    self.is_finished(shared, run).await.inspect_err(|err| {
+                        tracing::error!(error = %format!("{err:#}"), "isFinishedFunction failed.");
+                    })
+                };
+                if !ready && tasks.is_empty() && finished().await? {
                     return Ok(());
                 }
             }
@@ -1688,6 +1730,21 @@ where
     /// request as a whole (`internalTimeoutMillis`): the configured
     /// [`internal_timeout`](crawlee_core::Configuration::internal_timeout), or twice the handler
     /// timeout, at least 5 min.
+    /// Warns when the internal timeout is shorter than the navigation and the request handler
+    /// together: it is raised per request, so the configured value is in effect ignored (`init`).
+    fn warn_of_a_short_internal_timeout(&self) {
+        let internal_timeout = self.internal_timeout();
+        let phases = self.inner.pipeline.navigation_timeout() + self.handler_timeout(None);
+        if internal_timeout < phases {
+            tracing::warn!(
+                "CRAWLEE_INTERNAL_TIMEOUT ({}s) is shorter than the navigation and request handler timeouts combined \
+                 ({}s); it will be raised per request so it does not cut them short.",
+                internal_timeout.as_secs_f64(),
+                phases.as_secs_f64()
+            );
+        }
+    }
+
     fn internal_timeout(&self) -> Duration {
         self.inner
             .services
@@ -1708,14 +1765,20 @@ where
     ) -> anyhow::Result<()> {
         match joined {
             Ok(Ok(())) => Ok(()),
-            Ok(Err(critical)) => {
+            Ok(Err(err)) => {
                 tasks.abort_all();
-                Err(critical)
+                // A critical error is not logged here, as in JS: the caller of `run` gets it.
+                if ErrorKind::of(&err) != ErrorKind::Critical {
+                    tracing::error!(error = %format!("{err:#}"), "runTaskFunction failed.");
+                }
+                Err(err)
             }
             Err(join_error) if join_error.is_cancelled() => Ok(()),
             Err(join_error) => {
                 tasks.abort_all();
-                Err(anyhow::anyhow!("request task failed: {join_error}"))
+                let err = anyhow::anyhow!("request task failed: {join_error}");
+                tracing::error!(error = %err, "runTaskFunction failed.");
+                Err(err)
             }
         }
     }
@@ -1725,8 +1788,7 @@ where
     /// is a session that could not be created.
     async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<Session>> {
         let session = self.inner.sessions.get_session(request.session_id()).await?;
-        // A request with no session id is named "undefined", as in JS.
-        let missing = || MissingSessionError { session_id: request.session_id().unwrap_or("undefined").to_owned() };
+        let missing = || MissingSessionError { session_id: request.session_id().map(str::to_owned) };
         Ok(session.ok_or_else(missing)?)
     }
 
@@ -1869,11 +1931,12 @@ where
         let span = handle.in_scope(|| telemetry::request_span(RequestSpan::RunRequestHandler, ctx.basic().request()));
         let timeout = self.handler_timeout(ctx.basic().request().label());
         let window = ctx.basic().timeout_window(timeout);
+        let request_id = ctx.basic().request().id.clone().unwrap_or_else(|| "undefined".to_owned());
         let handled = AssertUnwindSafe(self.inner.handler.handle(ctx)).catch_unwind().instrument(span.clone());
         let result = match window.run(handled).await {
             Some(Ok(result)) => result,
             Some(Err(panic)) => Err(panic_error(panic)),
-            None => Err(RequestHandlerTimeout { secs: timeout.as_secs_f64() }.into()),
+            None => Err(RequestHandlerTimeout { secs: timeout.as_secs_f64(), request_id }.into()),
         };
         telemetry::record_result(&span, &result);
         result
@@ -1911,15 +1974,17 @@ where
     ) -> Result<(), Box<(Request, anyhow::Error)>> {
         let internal_timeout = self.internal_timeout();
         let mut request = skipped.request.clone();
-        // Neither succeeded nor failed (`discardRequestRecord`).
-        shared.statistics.discard_request_record(statistics_id(&request));
         let description = format!("{} ({})", request.url, request.id.as_deref().unwrap_or_default());
-        if tokio::time::timeout(internal_timeout, shared.handle_skipped_request(skipped)).await.is_err() {
-            let message = format!(
-                "onSkippedRequest for {description} timed out after {} seconds.",
-                internal_timeout.as_secs_f64()
-            );
-            return Err(Box::new((request, anyhow::anyhow!(message))));
+        match tokio::time::timeout(internal_timeout, shared.handle_skipped_request(skipped)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return Err(Box::new((request, err))),
+            Err(_) => {
+                let message = format!(
+                    "onSkippedRequest for {description} timed out after {} seconds.",
+                    internal_timeout.as_secs_f64()
+                );
+                return Err(Box::new((request, anyhow::anyhow!(message))));
+            }
         }
         request.set_state(RequestState::Skipped);
         request.no_retry = true;
@@ -1930,10 +1995,10 @@ where
             Ok(())
         })
         .await;
-        match marked {
-            Ok(()) => Ok(()),
-            Err(err) => Err(Box::new((request, err))),
-        }
+        marked.map_err(|err| Box::new((request, err)))?;
+        // Neither succeeded nor failed (`discardRequestRecord`), once it is settled.
+        shared.statistics.discard_request_record(statistics_id(&marking));
+        Ok(())
     }
 
     /// Runs the error handling with the internal timeout (`runErrorHandler`). An error handling
@@ -1978,9 +2043,9 @@ where
                     request.id.as_deref().unwrap_or_default(),
                     internal_timeout.as_secs_f64()
                 );
+                // Not registered with the statistics, as in JS: no reclaim of the error handling did.
                 if request.retry_count == retry_count_before {
                     request.retry_count += 1;
-                    shared.statistics.register_retry(request.retry_count);
                 }
                 None
             }

@@ -569,21 +569,11 @@ impl HtmlContext {
         with_document(self.http.body_handle(), xml, self.http.document_slot(), f)
     }
 
-    /// Absolute URLs of the `href`s of elements matching `selector` (default `a`), honoring
-    /// `<base href>`.
-    pub async fn extract_links(&self, selector: Option<&str>) -> anyhow::Result<Vec<Url>> {
-        self.links("extract_links", selector, None).await
-    }
-
-    /// Like [`extract_links`](Self::extract_links), with relative links resolved against
-    /// `base_url` instead of the loaded URL (`extractLinks({ baseUrl })`). A `<base href>` still
-    /// applies, resolved against `base_url`.
-    pub async fn extract_links_with_base_url(
-        &self,
-        selector: Option<&str>,
-        base_url: &Url,
-    ) -> anyhow::Result<Vec<Url>> {
-        self.links("extract_links", selector, Some(base_url)).await
+    /// Absolute URLs of the `href`s of elements matching `selector` (default `a`), resolved
+    /// against `base_url`, else the loaded URL (`extractLinks({ selector, baseUrl })`). A
+    /// `<base href>` applies, resolved against that URL.
+    pub async fn extract_links(&self, selector: Option<&str>, base_url: Option<&Url>) -> anyhow::Result<Vec<Url>> {
+        self.links("extract_links", selector, base_url).await
     }
 
     /// The links found by `selector`, resolved against `base_url`, else the loaded URL, as JS
