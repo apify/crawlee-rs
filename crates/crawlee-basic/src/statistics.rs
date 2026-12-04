@@ -84,8 +84,10 @@ struct Detail {
 }
 
 impl Default for Statistics {
+    /// Statistics with the next process-wide id: `"0"` for the first one, as in JS.
     fn default() -> Self {
-        Statistics::with_id("0")
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Statistics::with_id(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string())
     }
 }
 
@@ -969,6 +971,13 @@ pub struct FinalStatistics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn statistics_number_themselves() {
+        let (first, second) = (Statistics::new(), Statistics::new());
+        assert_ne!(first.id(), second.id());
+        assert_eq!(second.persist_state_key(), format!("CRAWLEE_CRAWLER_STATISTICS_{}", second.id()));
+    }
     use serde_json::json;
 
     #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]

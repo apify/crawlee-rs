@@ -2369,7 +2369,7 @@ async fn an_abort_saves_all_state_once_the_running_requests_finished() {
     // it: the list has it handled, not in progress, so a resurrected run does not crawl it again,
     // and the state it changed is saved too.
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-    let saved: RequestListState = store.get_value("CRAWLEE_INPUTS").await.unwrap().unwrap();
+    let saved: RequestListState = store.get_value("INPUTS").await.unwrap().unwrap();
     assert_eq!((saved.next_index, saved.in_progress), (1, Vec::<String>::new()));
     assert_eq!(store.get_value::<Value>("CRAWLEE_STATE_abort").await.unwrap(), Some(json!({ "pages": 1 })));
     run.abort();
@@ -2825,7 +2825,9 @@ async fn after_a_migration_the_next_run_does_not_crawl_the_handled_requests_agai
     assert_eq!(first.requests_succeeded as usize, before);
     assert!(before < 3, "the migration came before the end of the crawl");
 
-    // On the new host the run goes on with its storages, without purging them.
+    // On the new host the run goes on with its storages, without purging them. The first crawler
+    // holds the id until it is dropped.
+    drop(crawler);
     let (_, crawler) = crawler_on(false);
     crawler.run(Vec::<Request>::new()).await.unwrap();
     let mut urls = handled.lock().clone();
@@ -3494,4 +3496,105 @@ async fn pause_without_a_timeout_waits_for_the_running_requests() {
     crawler.resume().await.unwrap();
     assert_eq!(run.await.unwrap().requests_succeeded, 2);
     assert!(crawler.has_finished_before());
+}
+
+/// Two live crawlers cannot share an id, explicit or generated; dropping one frees its id.
+#[test]
+fn crawler_ids_are_unique_while_the_crawlers_live() {
+    use crawlee_basic::BuildError;
+
+    let first = noop_crawler().id("unique-id-test").build().unwrap();
+    let error = noop_crawler().id("unique-id-test").build().err().unwrap();
+    assert!(matches!(error, BuildError::DuplicateId { holder_explicit: true, .. }));
+    assert!(
+        error.to_string().starts_with(
+            "Crawler ID \"unique-id-test\" is already in use by another crawler instance. A crawler keeps its \
+             persisted state under its ID (e.g. the \"CRAWLEE_STATE_unique-id-test\" record of `use_state()`)"
+        ),
+        "{error}"
+    );
+    drop(first);
+    let _again = noop_crawler().id("unique-id-test").build().unwrap();
+
+    // A generated id is taken too, and generated ids skip the explicit ones.
+    let anonymous = noop_crawler().build().unwrap();
+    let error = noop_crawler().id(anonymous.id()).build().err().unwrap();
+    assert!(matches!(error, BuildError::DuplicateId { holder_explicit: false, .. }));
+    let next: u64 = anonymous.id().parse().unwrap();
+    let explicit: Vec<_> =
+        (next + 1..next + 100).map(|id| noop_crawler().id(id.to_string()).build().unwrap()).collect();
+    let generated = noop_crawler().build().unwrap();
+    assert!(explicit.iter().all(|crawler| crawler.id() != generated.id()), "{}", generated.id());
+
+    // A failed build frees the id it claimed.
+    let proxies = crawlee_basic::ProxyConfiguration::new(["http://proxy.test:8000"]).unwrap();
+    let built = noop_crawler()
+        .id("failed-build-id")
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(Default::default(), None)))
+        .proxy_configuration(Arc::new(proxies))
+        .build();
+    assert!(matches!(built, Err(BuildError::SessionPoolWithProxyConfiguration)));
+    let _freed = noop_crawler().id("failed-build-id").build().unwrap();
+}
+
+/// The id ends up in key-value store keys, so it must be a valid key.
+#[test]
+fn an_invalid_crawler_id_is_rejected() {
+    let error = noop_crawler().id("my crawler").build().err().unwrap();
+    assert!(matches!(error, crawlee_basic::BuildError::InvalidId(_)));
+    assert!(error.to_string().contains("a-zA-Z0-9!-_.'()"), "{error}");
+    noop_crawler().id("Crawler-(1)_v2.0!'").build().unwrap();
+}
+
+/// Crawlers without an id keep their states apart, under `CRAWLEE_STATE_{id}`.
+#[tokio::test]
+async fn crawlers_without_an_id_have_their_own_state() {
+    let services = services();
+    let first = BasicCrawler::builder()
+        .services(services.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    let second = BasicCrawler::builder()
+        .services(services.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    let a = first.use_state(|| json!({})).await.unwrap();
+    let b = second.use_state(|| json!({})).await.unwrap();
+    assert!(!Arc::ptr_eq(&a, &b));
+    let key = format!("CRAWLEE_STATE_{}", first.id());
+    assert!(Arc::ptr_eq(&a, &services.auto_saved_value(&key, || json!({})).await.unwrap()));
+}
+
+/// A run that ended while paused does not leave the crawler paused for the next one.
+#[tokio::test]
+async fn the_run_after_a_paused_one_is_not_paused() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let counter = started.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_concurrency(1)
+        .request_handler(move |_ctx: BasicContext| {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let run = tokio::spawn({
+        let crawler = crawler.clone();
+        async move { crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap() }
+    });
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    crawler.pause(None).await.unwrap();
+    crawler.stop(None);
+    run.await.unwrap();
+
+    let next = tokio::time::timeout(Duration::from_secs(5), crawler.run(["https://a.dev/3"])).await;
+    assert!(next.expect("the next run does not hang").unwrap().requests_succeeded >= 1);
 }

@@ -110,8 +110,74 @@ type SuppliedSessions = (Arc<dyn SessionSource>, Option<Arc<SessionPool>>);
 const SAFE_MIGRATION_WAIT: Duration = Duration::from_secs(20);
 const CRAWLEE_STATE_KEY: &str = "CRAWLEE_STATE";
 
+/// The id a crawler holds until it is dropped (`#claimIdentity` in Crawlee for JS). Explicit
+/// and generated ids share one namespace, so two live crawlers never share persisted state.
+struct CrawlerIdentity {
+    id: String,
+    has_explicit_id: bool,
+    instance_index: u64,
+    /// Tells this claim apart from a newer one of the same id.
+    token: Arc<()>,
+}
+
+/// Ids of live crawlers, with the claim holding each and whether it was explicit.
+type IdsInUse = std::collections::HashMap<String, (std::sync::Weak<()>, bool)>;
+static IDS_IN_USE: std::sync::Mutex<Option<IdsInUse>> = std::sync::Mutex::new(None);
+
+impl CrawlerIdentity {
+    fn claim(id: Option<String>) -> Result<Self, BuildError> {
+        static INSTANCE_COUNT: AtomicU64 = AtomicU64::new(0);
+        if let Some(id) = &id
+            && !is_valid_key(id)
+        {
+            return Err(BuildError::InvalidId(id.clone()));
+        }
+        let mut ids = IDS_IN_USE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let ids = ids.get_or_insert_with(Default::default);
+        let in_use = |ids: &IdsInUse, id: &str| {
+            ids.get(id).filter(|(holder, _)| holder.strong_count() > 0).map(|(_, explicit)| *explicit)
+        };
+        if let Some(id) = &id
+            && let Some(holder_explicit) = in_use(ids, id)
+        {
+            return Err(BuildError::DuplicateId { id: id.clone(), holder_explicit });
+        }
+        let instance_index = INSTANCE_COUNT.fetch_add(1, Ordering::Relaxed);
+        let has_explicit_id = id.is_some();
+        let id = id.unwrap_or_else(|| {
+            let mut generated = instance_index;
+            while in_use(ids, &generated.to_string()).is_some() {
+                generated += 1;
+            }
+            generated.to_string()
+        });
+        let token = Arc::new(());
+        ids.insert(id.clone(), (Arc::downgrade(&token), has_explicit_id));
+        Ok(CrawlerIdentity { id, has_explicit_id, instance_index, token })
+    }
+}
+
+impl Drop for CrawlerIdentity {
+    /// Frees the id, unless a newer crawler holds it.
+    fn drop(&mut self) {
+        let mut ids = IDS_IN_USE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ids) = ids.as_mut()
+            && ids.get(&self.id).is_some_and(|(holder, _)| std::ptr::eq(holder.as_ptr(), Arc::as_ptr(&self.token)))
+        {
+            ids.remove(&self.id);
+        }
+    }
+}
+
+/// Whether `key` is a valid key-value store key (`KEY_VALUE_STORE_KEY_REGEX`).
+fn is_valid_key(key: &str) -> bool {
+    (1..=256).contains(&key.len())
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '-' | '_' | '.' | '\'' | '(' | ')'))
+}
+
 /// Records that the crawler `id`, which has no explicit id, calls `use_state()`. True the first
-/// time a second such crawler does: they share one state, which JS warns about once.
+/// time a second such crawler does: their state keys then depend on the order they were created
+/// in, which JS warns about once.
 fn anonymous_use_state(id: &str) -> bool {
     static CRAWLERS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
     static WARNED: AtomicBool = AtomicBool::new(false);
@@ -142,9 +208,16 @@ pub struct CrawlerOptions {
     pub max_crawl_depth: Option<u32>,
     /// Timeout of the request handler alone (`requestHandlerTimeoutSecs`).
     pub request_handler_timeout: Duration,
-    /// Identifies the crawler in its persisted state (`CRAWLEE_CRAWLER_STATISTICS_{id}`,
-    /// `CRAWLEE_STATE_{id}`) and in status messages. Defaults to the crawler's instantiation
-    /// index in the process: `"0"` for the first one.
+    /// Identifies the crawler: [`use_state`](BasicCrawler::use_state) stores its state under
+    /// `CRAWLEE_STATE_{id}`, and an explicit id also names the default statistics
+    /// (`CRAWLEE_CRAWLER_STATISTICS_{id}`), session pool and throttler. Defaults to the crawler's
+    /// instantiation index in the process: `"0"` for the first one. To find its state again after
+    /// a restart (an Apify migration, say), give each crawler a stable, unique id.
+    ///
+    /// Two live crawlers cannot share an id: [`build`](BasicCrawlerBuilder::build) fails with
+    /// [`BuildError::DuplicateId`] until the other crawler is dropped. Explicit ids share one
+    /// namespace with the generated ones, so avoid ids like `"0"` or `"1"`. The id may only
+    /// contain `a-zA-Z0-9!-_.'()`.
     pub id: Option<String>,
     /// How often the status message is updated (`statusMessageLoggingInterval`).
     pub status_message_interval: Duration,
@@ -297,6 +370,24 @@ pub enum BuildError {
          replaces. Pass them to the `ConcurrencySystem` constructor instead."
     )]
     ConcurrencyShortcutsWithSystem,
+    #[error(
+        "Both `session_pool` and `proxy_configuration` were provided to the crawler, but a supplied pool ignores \
+         `proxy_configuration`. Configure proxies on the pool instead, e.g. via `SessionPool::new(options, proxies)` \
+         or a custom `create_session_function`."
+    )]
+    SessionPoolWithProxyConfiguration,
+    #[error(
+        "Invalid crawler id {0:?}: must be at most 256 characters long and only contain the following characters: a-zA-Z0-9!-_.'()"
+    )]
+    InvalidId(String),
+    #[error(
+        "Crawler ID \"{id}\" is already in use by {}. A crawler keeps its persisted state under its ID (e.g. the \
+         \"CRAWLEE_STATE_{id}\" record of `use_state()`), so two crawlers cannot share one. Pass {}, or drop the \
+         other crawler first.",
+        if *holder_explicit { "another crawler instance" } else { "a crawler created without an `id`, which uses its creation index as its ID" },
+        if *holder_explicit { "a different `id`" } else { "an `id` that is not a plain number" }
+    )]
+    DuplicateId { id: String, holder_explicit: bool },
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -308,10 +399,8 @@ struct Inner<P: Middleware<BasicContext>> {
     status_message_callback: Option<StatusMessageCallback>,
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
-    /// The explicit id, or the instantiation index.
-    id: String,
-    has_explicit_id: bool,
-    instance_index: u64,
+    /// The explicit id, or the instantiation index; held until the crawler is dropped.
+    identity: CrawlerIdentity,
     services: Services,
     request_manager: Option<Arc<dyn RequestManager>>,
     request_list: Option<Arc<dyn RequestLoader>>,
@@ -698,33 +787,36 @@ where
             // Validated here; the system itself is built for every run.
             ConcurrencySystem::new(concurrency_options.clone())?;
         }
-        static INSTANCE_COUNT: AtomicU64 = AtomicU64::new(0);
-        let instance_index = INSTANCE_COUNT.fetch_add(1, Ordering::Relaxed);
-        let has_explicit_id = self.options.id.is_some();
-        let id = self.options.id.clone().unwrap_or_else(|| instance_index.to_string());
+        if self.session_pool.is_some() && self.proxies.is_some() {
+            return Err(BuildError::SessionPoolWithProxyConfiguration);
+        }
+        let identity = CrawlerIdentity::claim(self.options.id.clone())?;
 
         let services = self.services.unwrap_or_else(|| Services::global().clone()).with_parts(
             self.configuration,
             self.storage_backend,
             self.event_manager,
         );
-        if self.session_pool.is_some() && self.proxies.is_some() {
-            tracing::warn!(
-                "Both `session_pool` and `proxy_configuration` were provided to the crawler. The \
-                 `proxy_configuration` is ignored - sessions from the supplied pool keep whatever proxy they were \
-                 created with. Configure proxies on the pool instead."
-            );
-        }
         let owns_session_pool = self.session_pool.is_none();
+        // The pool and the statistics take only an explicit id, as the instantiation index would
+        // collide with their own generated ids.
         let (sessions, session_pool) = self.session_pool.unwrap_or_else(|| {
-            let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), self.proxies.clone()));
+            let options = SessionPoolOptions::default();
+            let pool = Arc::new(match &self.options.id {
+                Some(id) => SessionPool::with_id(id.clone(), options, self.proxies.clone()),
+                None => SessionPool::new(options, self.proxies.clone()),
+            });
             (pool.clone(), Some(pool))
         });
         let (statistics, owned_statistics): (Arc<dyn StatisticsRecorder>, _) = match self.statistics {
             Some(statistics) => (statistics, None),
             None => {
                 let message = format!("{} request statistics:", crawler_name::<P::Out>());
-                let statistics = Arc::new(Statistics::with_id(id.clone()).with_log_message(message));
+                let statistics = match &self.options.id {
+                    Some(id) => Statistics::with_id(id.clone()),
+                    None => Statistics::new(),
+                };
+                let statistics = Arc::new(statistics.with_log_message(message));
                 (statistics.clone(), Some(statistics))
             }
         };
@@ -738,9 +830,7 @@ where
                 status_message_callback: self.status_message_callback,
                 task_loop: self.task_loop,
                 options: self.options,
-                id,
-                has_explicit_id,
-                instance_index,
+                identity,
                 services,
                 request_manager: self.request_manager,
                 request_list: self.request_list,
@@ -779,9 +869,9 @@ where
                     // The first crawler of the process uses the default queue, the others queues of
                     // their own, so that they do not collide.
                     None => {
-                        let identifier = match inner.instance_index {
+                        let identifier = match inner.identity.instance_index {
                             0 => StorageIdentifier::Default,
-                            _ => StorageIdentifier::Alias(format!("__default_{}__", inner.id)),
+                            _ => StorageIdentifier::Alias(format!("__default_{}__", inner.identity.id)),
                         };
                         let queue = inner.services.open_request_queue(&identifier).await?;
                         // So that `add_requests_from_url` downloads with the crawler's HTTP client.
@@ -803,7 +893,9 @@ where
                             domains: ThrottledDomains::All,
                             throttle_by: ThrottleBy::RegistrableDomain,
                             min_crawl_delay: delay,
-                            persist_state_key: format!("CRAWLEE_THROTTLED_DOMAINS_{}", inner.id),
+                            // Only an explicit id: the instantiation index would collide with the
+                            // manager's own generated ids.
+                            id: inner.identity.has_explicit_id.then(|| inner.identity.id.clone()),
                             ..ThrottlingOptions::default()
                         };
                         request_manager =
@@ -836,13 +928,7 @@ where
                     user_data_validator: inner.handler.user_data_validator(),
                     transactional_storage: inner.options.transactional_storage,
                     requests_added: Notify::new(),
-                    state_key: if inner.has_explicit_id {
-                        format!("{CRAWLEE_STATE_KEY}_{}", inner.id)
-                    } else {
-                        CRAWLEE_STATE_KEY.to_owned()
-                    },
-                    paused: Default::default(),
-                    resumed: Notify::new(),
+                    state_key: format!("{CRAWLEE_STATE_KEY}_{}", inner.identity.id),
                     in_flight: AtomicUsize::new(0),
                     drained: Notify::new(),
                     robots: inner
@@ -905,7 +991,7 @@ where
 
     /// The crawler's id; see [`CrawlerOptions::id`].
     pub fn id(&self) -> &str {
-        &self.inner.id
+        &self.inner.identity.id
     }
 
     /// The proxy source given to the builder (`proxyConfiguration`); `None` without one.
@@ -927,10 +1013,11 @@ where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
         let shared = self.shared().await?;
-        if !self.inner.has_explicit_id && anonymous_use_state(&self.inner.id) {
+        if !self.inner.identity.has_explicit_id && anonymous_use_state(&self.inner.identity.id) {
             tracing::warn!(
                 "Multiple crawler instances are calling use_state() without an explicit `id` option. \n\
-                 This means they will share the same state object, which is likely unintended. \n\
+                 The crawler states are separate, but Crawlee cannot ensure correct storage mapping in case of a \
+                 reboot or storage reuse. \n\
                  To fix this, provide a unique `id` option to each crawler instance. \n\
                  Example: BasicCrawler::builder().id(\"my-crawler-1\")"
             );
@@ -951,7 +1038,7 @@ where
             StatusLevel::Error => tracing::error!(terminal = is_terminal, "{message}"),
         }
         self.inner.services.events.emit(Event::StatusMessage(StatusMessage {
-            crawler_id: self.inner.id.clone(),
+            crawler_id: self.inner.identity.id.clone(),
             message,
             is_terminal,
             level,
@@ -964,12 +1051,12 @@ where
     /// with a `timeout`, fails once it passes first. Unlike [`stop`](Self::stop), the run does
     /// not end: it waits for [`resume`](Self::resume).
     pub async fn pause(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
-        if self.live_run().is_none() {
+        let Some(run) = self.live_run() else {
             tracing::warn!("Cannot pause a crawler that is not running.");
             return Ok(());
-        }
+        };
         let shared = self.shared().await?;
-        shared.paused.store(true, Ordering::Release);
+        run.paused.store(true, Ordering::Release);
         match timeout {
             Some(timeout) => tokio::time::timeout(timeout, shared.wait_until_drained())
                 .await
@@ -982,13 +1069,12 @@ where
     }
 
     pub async fn resume(&self) -> anyhow::Result<()> {
-        if self.live_run().is_none() {
+        let Some(run) = self.live_run() else {
             tracing::warn!("Cannot resume a crawler that is not running.");
             return Ok(());
-        }
-        let shared = self.shared().await?;
-        shared.paused.store(false, Ordering::Release);
-        shared.resumed.notify_waiters();
+        };
+        run.paused.store(false, Ordering::Release);
+        run.resumed.notify_waiters();
         Ok(())
     }
 
@@ -1463,10 +1549,10 @@ where
             }
 
             // `maybeRunTask`; a paused crawler starts nothing and does not finish.
-            if !shared.paused.load(Ordering::Acquire) {
+            if !run.paused.load(Ordering::Acquire) {
                 // The capacity first, without the per-minute cap, then a ready request, then the
                 // booking, which applies the cap (`maybeRunTask`).
-                let consumer = self.inner.id.as_str();
+                let consumer = self.inner.identity.id.as_str();
                 let ready = concurrency.has_capacity_for_task(consumer)
                     && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await?;
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
@@ -1494,7 +1580,7 @@ where
             }
 
             let added = shared.requests_added.notified();
-            let resumed = shared.resumed.notified();
+            let resumed = run.resumed.notified();
             let nudged = run.nudge.notified();
             let wake = async {
                 match wake_at {
@@ -2181,6 +2267,10 @@ struct RunState {
     aborted: std::sync::atomic::AtomicBool,
     /// Wakes the task loop.
     nudge: Notify,
+    /// Set by [`pause`](BasicCrawler::pause): the loop starts nothing until
+    /// [`resume`](BasicCrawler::resume). Per run, so the next run starts unpaused.
+    paused: std::sync::atomic::AtomicBool,
+    resumed: Notify,
     logged: parking_lot::Mutex<std::collections::HashSet<&'static str>>,
     /// Set once [`run`](BasicCrawler::run) is over, its state saved, and [`finished`] notified.
     done: std::sync::atomic::AtomicBool,
@@ -2196,6 +2286,8 @@ impl RunState {
             stop_requested: Default::default(),
             aborted: Default::default(),
             nudge: Notify::new(),
+            paused: Default::default(),
+            resumed: Notify::new(),
             logged: Default::default(),
             done: Default::default(),
             finished: Notify::new(),

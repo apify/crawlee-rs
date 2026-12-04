@@ -4,7 +4,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -55,13 +55,8 @@ pub struct CrawlerShared {
     pub(crate) transactional_storage: crate::crawler::TransactionalStorage,
     /// Woken when requests are added, so an idle crawler picks them up immediately.
     pub requests_added: Notify,
-    /// Key of [`BasicContext::use_state`]: `CRAWLEE_STATE`, or `CRAWLEE_STATE_{id}` for a crawler
-    /// with an explicit id.
+    /// Key of [`BasicContext::use_state`]: `CRAWLEE_STATE_{id}`.
     pub(crate) state_key: String,
-    /// Set by `pause()`: the task loop starts no new requests.
-    pub(crate) paused: AtomicBool,
-    /// Woken by `resume()`.
-    pub(crate) resumed: Notify,
     /// Requests being processed right now.
     pub(crate) in_flight: AtomicUsize,
     /// Woken when `in_flight` drops to zero.
@@ -508,9 +503,10 @@ impl BasicContext {
     }
 
     /// State shared by every request of the crawl and saved with it, like `useState()` in JS.
-    /// It lives in the default key-value store under `CRAWLEE_STATE` (`CRAWLEE_STATE_{id}` for a
-    /// crawler with an explicit id), is saved on every `PersistState` event and loaded when a
-    /// crawl resumes.
+    /// It lives in the default key-value store under `CRAWLEE_STATE_{id}`, with the crawler's
+    /// [`id`](crate::CrawlerOptions::id), is saved on every `PersistState` event and loaded when a
+    /// crawl resumes. To share state between crawlers, use
+    /// [`Services::auto_saved_value`](crawlee_core::Services::auto_saved_value) with a key of your own.
     ///
     /// ```no_run
     /// # async fn handler(ctx: crawlee_basic::BasicContext) -> anyhow::Result<()> {
