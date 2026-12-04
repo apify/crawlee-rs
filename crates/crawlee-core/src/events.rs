@@ -1,14 +1,23 @@
 //! [`EventManager`]: process-wide events, the counterpart of `EventManager` and
 //! `LocalEventManager` in Crawlee for JS.
 //!
-//! Once [`init`](EventManager::init)ialized, the manager emits:
+//! The manager starts itself with its first listener (the first [`on`](EventManager::on) called
+//! within a tokio runtime), and then emits:
 //! - [`Event::PersistState`] every [`persist_state_interval`](crate::Configuration::persist_state_interval)
 //!   (60 s by default), so that components save their state;
 //! - [`Event::SystemInfo`] every [`system_info_interval`](crate::Configuration::system_info_interval)
-//!   (1 s by default), which autoscaling reads.
+//!   (1 s by default), which autoscaling reads, but only while something listens to it, as
+//!   measuring it is not free.
 //!
 //! Both are also emitted right away. Other events (`Migrating`, `Aborting`, `Exit`) come from the
 //! platform. A future Apify SDK crate will emit them, as the JS SDK does.
+//!
+//! One manager serves every crawler of a [`Services`](crate::Services), and outlives their runs: a
+//! crawler neither starts nor closes it, it emits `PersistState` at the end of each run. Whoever
+//! calls [`init`](EventManager::init) takes over the lifecycle and calls
+//! [`close`](EventManager::close) as well. Unlike JS, a manager that started itself does not
+//! emit a final `PersistState` before the process exits: a Rust process has no `beforeExit`, so
+//! state kept outside a crawler (a `RequestList`, say) is saved last by `close()`.
 //!
 //! Listeners are async. Each emitted event runs its listeners concurrently, on the tokio runtime.
 //! [`close`](EventManager::close) emits a final `PersistState` and waits until every listener has
@@ -134,7 +143,12 @@ struct Inner {
     /// Listener invocations that have not finished yet.
     in_flight: AtomicUsize,
     idle: Notify,
-    intervals: Mutex<Option<JoinHandle<()>>>,
+    /// Emits the periodic `PersistState` events, once the manager started.
+    persist_state_task: Mutex<Option<JoinHandle<()>>>,
+    /// Emits the `SystemInfo` events, while the manager runs and something listens to them.
+    system_info_task: Mutex<Option<JoinHandle<()>>>,
+    /// Set by `init()`: whoever called it closes the manager.
+    initialized: AtomicBool,
     /// Set by `stop_periodic_persist_state`: periodic `PersistState` events stop.
     persist_state_stopped: AtomicBool,
     persist_state_interval: Duration,
@@ -161,7 +175,9 @@ impl EventManager {
                 next_id: AtomicU64::new(0),
                 in_flight: AtomicUsize::new(0),
                 idle: Notify::new(),
-                intervals: Mutex::new(None),
+                persist_state_task: Mutex::new(None),
+                system_info_task: Mutex::new(None),
+                initialized: AtomicBool::new(false),
                 persist_state_stopped: AtomicBool::new(false),
                 persist_state_interval,
                 system_info,
@@ -188,7 +204,8 @@ impl EventManager {
         )
     }
 
-    /// Adds a listener for events of `kind`.
+    /// Adds a listener for events of `kind`, and starts the manager if it has not started yet
+    /// (outside a tokio runtime, the next `on` within one does).
     pub fn on<F, Fut>(&self, kind: EventKind, listener: F) -> ListenerId
     where
         F: Fn(Event) -> Fut + Send + Sync + 'static,
@@ -197,16 +214,19 @@ impl EventManager {
         let id = ListenerId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let listener: Listener = Arc::new(move |event| Box::pin(listener(event)));
         self.inner.listeners.lock().push(Registered { id, kind, listener });
+        self.start();
         id
     }
 
     pub fn off(&self, id: ListenerId) {
         self.inner.listeners.lock().retain(|registered| registered.id != id);
+        self.stop_system_info_if_unheard();
     }
 
     /// Removes every listener of `kind` (`off(event)` without a listener in JS).
     pub fn off_all(&self, kind: EventKind) {
         self.inner.listeners.lock().retain(|registered| registered.kind != kind);
+        self.stop_system_info_if_unheard();
     }
 
     pub fn listener_count(&self, kind: EventKind) -> usize {
@@ -257,55 +277,65 @@ impl EventManager {
         }
     }
 
+    /// Whether [`init`](Self::init) was called, and [`close`](Self::close) not since.
     pub fn is_initialized(&self) -> bool {
-        self.inner.intervals.lock().is_some()
+        self.inner.initialized.load(Ordering::Acquire)
     }
 
-    /// Starts the periodic events. Does nothing when already initialized.
+    /// Takes over the lifecycle of the manager: whoever calls this calls [`close`](Self::close)
+    /// as well. Starts the periodic events now, rather than with the first listener.
     pub async fn init(&self) {
-        let mut intervals = self.inner.intervals.lock();
-        if intervals.is_some() {
+        if self.inner.initialized.swap(true, Ordering::AcqRel) {
             return;
         }
-        let manager = self.clone();
-        *intervals = Some(tokio::spawn(async move { manager.emit_periodically().await }));
+        self.start();
     }
 
-    async fn emit_periodically(self) {
-        let mut persist = tokio::time::interval(self.inner.persist_state_interval.max(Duration::from_millis(1)));
-        persist.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let system_info = self.inner.system_info;
-        let mut sampler = system_info.map(|options| {
-            (
-                SystemInfoSampler::new(options.containerized, options.max_used_cpu_ratio),
-                tokio::time::interval(options.interval.max(Duration::from_millis(1))),
-            )
-        });
-        if let Some((_, interval)) = &mut sampler {
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        }
-
-        loop {
-            tokio::select! {
-                _ = persist.tick() => {
-                    if !self.inner.persist_state_stopped.load(Ordering::Acquire) {
-                        self.emit(Event::PersistState { is_migrating: false });
-                    }
-                }
-                Some(sampler) = async {
-                    match &mut sampler {
-                        Some((sampler, interval)) => {
-                            interval.tick().await;
-                            Some(sampler)
-                        }
-                        None => std::future::pending().await,
-                    }
-                } => {
-                    // Reading /proc takes a few hundred microseconds; not worth a blocking thread.
-                    let info = sampler.sample();
-                    self.emit(Event::SystemInfo(info));
-                }
+    /// Starts the periodic `PersistState` events, and the `SystemInfo` events if something
+    /// listens to them. Does nothing outside a tokio runtime.
+    fn start(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut task = self.inner.persist_state_task.lock();
+            if task.is_none() {
+                let inner = Arc::downgrade(&self.inner);
+                let interval = self.inner.persist_state_interval;
+                *task = Some(runtime.spawn(emit_persist_state(inner, interval)));
             }
+        }
+        // Checked on every start, so that listeners which outlived a `close()` are served again.
+        if let Some(options) = self.inner.system_info
+            && self.listener_count(EventKind::SystemInfo) > 0
+        {
+            let mut task = self.inner.system_info_task.lock();
+            if task.is_none() {
+                *task = Some(runtime.spawn(emit_system_info(Arc::downgrade(&self.inner), options)));
+            }
+        }
+    }
+
+    fn stop_system_info_if_unheard(&self) {
+        if self.listener_count(EventKind::SystemInfo) == 0
+            && let Some(task) = self.inner.system_info_task.lock().take()
+        {
+            task.abort();
+        }
+    }
+
+    /// Stops the periodic events without a final `PersistState`. The next `on` starts them again.
+    /// Returns whether they were running.
+    fn stop(&self) -> bool {
+        if let Some(task) = self.inner.system_info_task.lock().take() {
+            task.abort();
+        }
+        match self.inner.persist_state_task.lock().take() {
+            Some(task) => {
+                task.abort();
+                true
+            }
+            None => false,
         }
     }
 
@@ -316,14 +346,45 @@ impl EventManager {
     }
 
     /// Stops the periodic events, emits a final `PersistState` and waits for all listeners.
-    /// Does nothing when not initialized.
+    /// Does nothing when the manager has not started. The next [`on`](Self::on) starts it again.
     pub async fn close(&self) {
-        let Some(intervals) = self.inner.intervals.lock().take() else {
+        if !self.stop() {
+            return;
+        }
+        self.emit(Event::PersistState { is_migrating: false });
+        self.inner.initialized.store(false, Ordering::Release);
+        self.wait_for_all_listeners_to_complete().await;
+    }
+}
+
+/// Emits `PersistState` right away, then every `interval`, until the manager is dropped.
+async fn emit_persist_state(inner: std::sync::Weak<Inner>, interval: Duration) {
+    let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let Some(inner) = inner.upgrade() else {
             return;
         };
-        intervals.abort();
-        self.emit(Event::PersistState { is_migrating: false });
-        self.wait_for_all_listeners_to_complete().await;
+        if !inner.persist_state_stopped.load(Ordering::Acquire) {
+            EventManager { inner }.emit(Event::PersistState { is_migrating: false });
+        }
+    }
+}
+
+/// Emits `SystemInfo` right away, then every `options.interval`, until the manager is dropped.
+async fn emit_system_info(inner: std::sync::Weak<Inner>, options: SystemInfoOptions) {
+    let mut sampler = SystemInfoSampler::new(options.containerized, options.max_used_cpu_ratio);
+    let mut ticks = tokio::time::interval(options.interval.max(Duration::from_millis(1)));
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        ticks.tick().await;
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        // Reading /proc takes a few hundred microseconds; not worth a blocking thread.
+        let info = sampler.sample();
+        EventManager { inner }.emit(Event::SystemInfo(info));
     }
 }
 
@@ -390,6 +451,58 @@ mod tests {
         events.close().await;
         assert_eq!(persisted.load(Ordering::SeqCst), 2, "close() waits for the final PersistState");
         assert!(!events.is_initialized());
+    }
+
+    /// The first listener starts the manager; `SystemInfo` is measured only while something
+    /// listens to it; `close()` stops it until the next listener.
+    #[tokio::test(start_paused = true)]
+    async fn the_manager_starts_with_its_first_listener() {
+        let configuration = Configuration {
+            persist_state_interval: Duration::from_secs(10),
+            system_info_interval: Duration::from_secs(1),
+            ..Configuration::default()
+        };
+        let events = EventManager::local(&configuration);
+        let persisted = Arc::new(AtomicUsize::new(0));
+        let counter = persisted.clone();
+        events.on(EventKind::PersistState, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        assert!(!events.is_initialized(), "started, but nobody took over its lifecycle");
+        tokio::time::sleep(Duration::from_secs(15)).await;
+        assert_eq!(persisted.load(Ordering::SeqCst), 2, "right away and after 10 s");
+        assert!(events.inner.system_info_task.lock().is_none(), "nothing listens to SystemInfo");
+
+        let infos = Arc::new(AtomicUsize::new(0));
+        let counter = infos.clone();
+        let info_listener = events.on(EventKind::SystemInfo, move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async {}
+        });
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(infos.load(Ordering::SeqCst), 3);
+        events.off(info_listener);
+        assert!(events.inner.system_info_task.lock().is_none(), "stopped with its last listener");
+
+        events.close().await;
+        assert_eq!(persisted.load(Ordering::SeqCst), 3, "close() saves once more");
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        assert_eq!(persisted.load(Ordering::SeqCst), 3, "and stops the periodic events");
+        events.on(EventKind::Exit, |_| async {});
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(persisted.load(Ordering::SeqCst), 4, "until the next listener starts it again");
+    }
+
+    /// A dropped manager stops its periodic events.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_manager_stops_emitting() {
+        let events = EventManager::new(Duration::from_secs(1));
+        events.on(EventKind::PersistState, |_| async {});
+        let task = events.inner.persist_state_task.lock().take().unwrap();
+        drop(events);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        assert!(task.is_finished());
     }
 
     #[tokio::test]

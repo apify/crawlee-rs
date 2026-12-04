@@ -132,10 +132,17 @@ storage/
 
 ## Events and saved state
 
-`Services` also holds the `EventManager`, as in JS. It emits:
-- `PersistState` every 60 s and at the end of a run;
-- `SystemInfo` every second: CPU and memory, read from cgroups in a container;
+`Services` also holds the `EventManager`, which every crawler of the services shares, as JS
+shares one per process. It starts with its first listener, and outlives the crawler runs: a
+crawler neither starts nor closes it. It emits:
+- `PersistState` every 60 s, and at the end of every run;
+- `SystemInfo` every second while something listens to it (autoscaling does, during a run): CPU
+  and memory, against the tightest cgroup limits of the process and its ancestors;
 - `StatusMessage`.
+
+Whoever calls `events.init()` takes over its lifecycle and calls `events.close()` too, which
+saves the state once more. Unlike JS, a Rust process has no `beforeExit` hook, so state kept
+outside a crawler, such as a standalone `RequestList`, is saved last by `close()`.
 
 `Migrating` and `Aborting` pause the crawl and save the statistics, and `Migrating` stops the
 request queues from handing out requests; the Apify SDK will emit them, and `Exit` with its exit

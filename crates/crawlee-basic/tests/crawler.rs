@@ -3598,3 +3598,30 @@ async fn the_run_after_a_paused_one_is_not_paused() {
     let next = tokio::time::timeout(Duration::from_secs(5), crawler.run(["https://a.dev/3"])).await;
     assert!(next.expect("the next run does not hang").unwrap().requests_succeeded >= 1);
 }
+
+/// A crawler neither starts nor closes the event manager: the periodic events go on after its
+/// run, for the other crawlers of the services.
+#[tokio::test]
+async fn a_finished_run_leaves_the_event_manager_running() {
+    let configuration = Configuration { persist_state_interval: Duration::from_millis(20), ..Configuration::default() };
+    let services = Services::with_configuration(
+        configuration,
+        Arc::new(crawlee_core::storage::memory::MemoryStorageBackend::new()),
+    );
+    let persisted = Arc::new(AtomicUsize::new(0));
+    let counter = persisted.clone();
+    services.events.on(crawlee_core::EventKind::PersistState, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        async {}
+    });
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/1"]).await.unwrap();
+    assert!(!services.events.is_initialized(), "the crawler did not take over its lifecycle");
+    let after_run = persisted.load(Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(persisted.load(Ordering::SeqCst) > after_run, "still emitted periodically");
+}

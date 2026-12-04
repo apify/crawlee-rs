@@ -89,15 +89,11 @@ impl Services {
     }
 
     /// These services with some parts replaced; the others stay those of `self`. A crawler's own
-    /// `configuration`, `storageBackend` and `eventManager` options scope the service locator
-    /// this way in JS, each falling back to the ambient one. Storages opened through both are
-    /// still shared per backend, as JS's one `StorageInstanceManager` shares them.
-    pub fn with_parts(
-        &self,
-        configuration: Option<Configuration>,
-        storage: Option<Arc<dyn StorageBackend>>,
-        events: Option<EventManager>,
-    ) -> Self {
+    /// `configuration` and `storageBackend` options scope the service locator this way in JS,
+    /// each falling back to the ambient one. The event manager stays the one of `self`, which
+    /// all crawlers share, as JS's single event manager. Storages opened through both are still
+    /// shared per backend, as JS's one `StorageInstanceManager` shares them.
+    pub fn with_parts(&self, configuration: Option<Configuration>, storage: Option<Arc<dyn StorageBackend>>) -> Self {
         let mut services = self.clone();
         if let Some(configuration) = configuration {
             services.configuration = Arc::new(configuration);
@@ -105,9 +101,6 @@ impl Services {
         if let Some(storage) = storage {
             services.purged = purge_mark(&storage);
             services.storage = storage;
-        }
-        if let Some(events) = events {
-            services.events = events;
         }
         services
     }

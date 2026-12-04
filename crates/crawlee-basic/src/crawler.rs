@@ -15,9 +15,9 @@ use crate::telemetry::{self, RequestSpan};
 use crawlee_core::storage::backend::{StorageBackend, StorageRef};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, EventManager, KeyValueStore,
-    PacingScope, PacingSignal, PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem,
-    RequestSourceStatus, RequestState, SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
+    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, KeyValueStore, PacingScope,
+    PacingSignal, PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus,
+    RequestState, SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -482,7 +482,6 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     services: Option<Services>,
     configuration: Option<Configuration>,
     storage_backend: Option<Arc<dyn StorageBackend>>,
-    event_manager: Option<EventManager>,
     request_manager: Option<Arc<dyn RequestManager>>,
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Option<Arc<dyn HttpClient>>,
@@ -510,7 +509,6 @@ where
             services: None,
             configuration: None,
             storage_backend: None,
-            event_manager: None,
             request_manager: None,
             request_list: None,
             http_client: None,
@@ -709,13 +707,6 @@ where
         self
     }
 
-    /// The events this crawler listens to and emits (`eventManager`); the rest of its services
-    /// stay those of [`services`](Self::services) (or of [`Services::global`]).
-    pub fn event_manager(mut self, events: EventManager) -> Self {
-        self.event_manager = Some(events);
-        self
-    }
-
     /// Where requests come from. Defaults to the default request queue of the services.
     pub fn request_manager(mut self, manager: Arc<dyn RequestManager>) -> Self {
         self.request_manager = Some(manager);
@@ -792,11 +783,10 @@ where
         }
         let identity = CrawlerIdentity::claim(self.options.id.clone())?;
 
-        let services = self.services.unwrap_or_else(|| Services::global().clone()).with_parts(
-            self.configuration,
-            self.storage_backend,
-            self.event_manager,
-        );
+        let services = self
+            .services
+            .unwrap_or_else(|| Services::global().clone())
+            .with_parts(self.configuration, self.storage_backend);
         let owns_session_pool = self.session_pool.is_none();
         // The pool and the statistics take only an explicit id, as the instantiation index would
         // collide with their own generated ids.
@@ -1326,7 +1316,6 @@ where
         let concurrency = run.concurrency.clone();
         let owned_concurrency = run.owned_concurrency.clone();
         let events = &inner.services.events;
-        let owns_event_manager = !events.is_initialized();
 
         // Whether this run started capturing the statistics, which a failed start then stops.
         let capturing = AtomicBool::new(false);
@@ -1343,9 +1332,6 @@ where
                 }
             }
             let shared = self.shared().await?.clone();
-            if owns_event_manager {
-                events.init().await;
-            }
             // Loads the state of a previous run, if the crawl is resuming. A pool or statistics
             // another crawler uses as well are set up once (a second capture of the same
             // statistics at once fails, as in JS).
@@ -1390,9 +1376,6 @@ where
                 }
                 if capturing.load(Ordering::Acquire) {
                     inner.statistics.stop_capturing().await;
-                }
-                if owns_event_manager && events.is_initialized() {
-                    events.close().await;
                 }
                 return Err(err);
             }
@@ -1459,13 +1442,10 @@ where
                 pool.teardown().await;
             }
         };
+        // The event manager outlives the run, so the state of the run is saved by an explicit event.
         let others = async {
-            if owns_event_manager {
-                events.close().await;
-            } else {
-                events.emit(Event::PersistState { is_migrating: false });
-                events.wait_for_all_listeners_to_complete().await;
-            }
+            events.emit(Event::PersistState { is_migrating: false });
+            events.wait_for_all_listeners_to_complete().await;
         };
         tokio::join!(biased; inner.statistics.stop_capturing(), sessions, others);
 
