@@ -163,7 +163,7 @@ fn detect_utf32_big_endian(bytes: &[u8]) -> bool {
         _ => {}
     }
     let (mut score_be, mut score_le) = (0i32, 0i32);
-    for b in bytes.chunks_exact(4).take(100) {
+    for b in bytes.as_chunks::<4>().0.iter().take(100) {
         if b[0] != 0 || b[1] > 0x10 {
             score_be -= 1;
         }
@@ -182,11 +182,11 @@ fn detect_utf32_big_endian(bytes: &[u8]) -> bool {
 
 fn decode_utf32(bytes: &[u8], big_endian: Option<bool>) -> String {
     let big_endian = big_endian.unwrap_or_else(|| detect_utf32_big_endian(bytes));
-    let chunks = bytes.chunks_exact(4);
-    let incomplete = !chunks.remainder().is_empty();
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    let incomplete = !remainder.is_empty();
     let mut text: String = chunks
-        .map(|b| {
-            let b = [b[0], b[1], b[2], b[3]];
+        .iter()
+        .map(|&b| {
             let code = if big_endian { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) };
             char::from_u32(code).unwrap_or('\u{FFFD}')
         })
