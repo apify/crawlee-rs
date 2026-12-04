@@ -12,6 +12,7 @@ use crawlee_http_client::{HttpClient, HttpRequest, SendOptions};
 use crawlee_utils::RobotsTxt;
 
 use crate::session::{Session, SessionSource};
+use crate::sitemap::{Sitemap, SitemapOptions};
 
 /// How many origins' robots.txt files a crawler keeps (`LruCache({ maxLength: 1000 })` in JS).
 const CACHE_SIZE: usize = 1000;
@@ -34,6 +35,19 @@ pub enum RobotsTxtError {
     Session(String),
 }
 
+/// How [`RobotsTxtFile::find`] fetches a robots.txt.
+#[derive(Clone, Copy, Default)]
+pub struct FindRobotsTxtOptions<'a> {
+    /// The proxy to fetch through; by default the session's, if any (`proxyUrl`).
+    pub proxy_url: Option<&'a Url>,
+    /// `None` leaves the timeout to the HTTP client (`timeoutMillis`).
+    pub timeout: Option<Duration>,
+    /// Fetch the way a page request of this session is made: with its proxy, cookies and
+    /// browser fingerprint (`session`). Sites with bot protection answer a bare request with a
+    /// 4xx or 5xx, which would then decide alone whether everything is allowed.
+    pub session: Option<&'a Session>,
+}
+
 /// Loads robots.txt files.
 pub struct RobotsTxtFile;
 
@@ -47,32 +61,40 @@ impl RobotsTxtFile {
         Ok(robots)
     }
 
-    /// Fetches the robots.txt of the site `url` belongs to.
+    /// Fetches the robots.txt of the site `url` belongs to (`RobotsTxtFile.find(url, options)`).
     ///
     /// As in RFC 9309 (and Crawlee for JS), a 4xx answer (no robots.txt) allows everything and a
     /// 5xx answer (unreachable) disallows everything. Other statuses are errors.
-    pub async fn find(url: &str, client: &dyn HttpClient, proxy_url: Option<Url>) -> Result<RobotsTxt, RobotsTxtError> {
-        let options = SendOptions { proxy_url, timeout: Some(FETCH_TIMEOUT), ..SendOptions::default() };
+    pub async fn find(
+        url: &str,
+        client: &dyn HttpClient,
+        options: FindRobotsTxtOptions<'_>,
+    ) -> Result<RobotsTxt, RobotsTxtError> {
+        let FindRobotsTxtOptions { proxy_url, timeout, session } = options;
+        let proxy = session.and_then(Session::proxy_info);
+        let options = SendOptions {
+            proxy_url: proxy_url.or(proxy.map(|proxy| &proxy.url)).cloned(),
+            cookie_jar: session.map(|session| session.cookie_jar().clone()),
+            timeout,
+            ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
+            fingerprint: session.and_then(|session| session.fingerprint_handle().cloned()),
+        };
         Self::find_with_options(url, client, &options).await
     }
 
-    /// Like [`find`](Self::find), but the way a page request of `session` is made: with its
-    /// proxy, cookies and browser fingerprint. Sites with bot protection answer a bare request
-    /// with a 4xx or 5xx, which would then decide alone whether everything is allowed.
-    pub async fn find_with_session(
-        url: &str,
+    /// The sitemaps the robots.txt lists, matching `options.enqueue_strategy` relative to it, and
+    /// the pages in them (`parseSitemaps(options)`).
+    pub async fn parse_sitemaps(robots: &RobotsTxt, client: &dyn HttpClient, options: &SitemapOptions) -> Sitemap {
+        Sitemap::load(&robots.sitemaps_matching(options.enqueue_strategy), client, options).await
+    }
+
+    /// The page URLs of [`parse_sitemaps`](Self::parse_sitemaps) (`parseUrlsFromSitemaps`).
+    pub async fn parse_urls_from_sitemaps(
+        robots: &RobotsTxt,
         client: &dyn HttpClient,
-        session: &Session,
-    ) -> Result<RobotsTxt, RobotsTxtError> {
-        let proxy = session.proxy_info();
-        let options = SendOptions {
-            proxy_url: proxy.map(|proxy| proxy.url.clone()),
-            cookie_jar: Some(session.cookie_jar().clone()),
-            timeout: Some(FETCH_TIMEOUT),
-            ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: session.fingerprint_handle().cloned(),
-        };
-        Self::find_with_options(url, client, &options).await
+        options: &SitemapOptions,
+    ) -> Vec<String> {
+        Self::parse_sitemaps(robots, client, options).await.urls
     }
 
     pub(crate) async fn find_with_options(
@@ -93,6 +115,11 @@ impl RobotsTxtFile {
             _ => Err(RobotsTxtError::Status { url: robots_url.to_string(), status }),
         }
     }
+}
+
+/// How a crawler fetches robots.txt files: with a timeout of 30 s, as in JS.
+fn crawler_fetch<'a>() -> FindRobotsTxtOptions<'a> {
+    FindRobotsTxtOptions { timeout: Some(FETCH_TIMEOUT), ..FindRobotsTxtOptions::default() }
 }
 
 /// One origin's robots.txt: loaded once even when several requests ask at the same time.
@@ -124,12 +151,10 @@ impl RobotsCache {
                 let session =
                     pool.get_session(None).await.map_err(|error| RobotsTxtError::Session(error.to_string()))?;
                 // Without a session from the pool, fetched without one, as in JS.
-                match session {
-                    Some(session) => RobotsTxtFile::find_with_session(url, client, &session).await,
-                    None => RobotsTxtFile::find(url, client, None).await,
-                }
+                let options = FindRobotsTxtOptions { session: session.as_deref(), ..crawler_fetch() };
+                RobotsTxtFile::find(url, client, options).await
             }
-            None => RobotsTxtFile::find(url, client, None).await,
+            None => RobotsTxtFile::find(url, client, crawler_fetch()).await,
         }
     }
 
@@ -195,15 +220,15 @@ mod tests {
     async fn missing_robots_txt_allows_all_and_unreachable_one_disallows_all() {
         let page = "https://a.test/some/page.html";
         for status in [401, 403, 404, 410] {
-            let robots = RobotsTxtFile::find(page, &Status(status), None).await.unwrap();
+            let robots = RobotsTxtFile::find(page, &Status(status), Default::default()).await.unwrap();
             assert_eq!(robots.check(page, "bot"), Some(true), "HTTP {status}");
         }
         for status in [500, 503] {
-            let robots = RobotsTxtFile::find(page, &Status(status), None).await.unwrap();
+            let robots = RobotsTxtFile::find(page, &Status(status), Default::default()).await.unwrap();
             assert_eq!(robots.check(page, "bot"), Some(false), "HTTP {status}");
         }
         assert!(matches!(
-            RobotsTxtFile::find(page, &Status(304), None).await,
+            RobotsTxtFile::find(page, &Status(304), Default::default()).await,
             Err(RobotsTxtError::Status { status: 304, .. })
         ));
     }
@@ -254,5 +279,39 @@ mod tests {
         assert!(sent[0].cookie_jar.is_some());
         assert_eq!(sent[0].timeout, Some(FETCH_TIMEOUT));
         assert_eq!(pool.usable_count(), 1, "a pooled session");
+    }
+
+    /// Serves a robots.txt listing two sitemaps, one on another host, and a sitemap.
+    struct Site;
+
+    #[async_trait::async_trait]
+    impl HttpClient for Site {
+        async fn send_request(&self, request: HttpRequest, _: &SendOptions) -> Result<HttpResponse, HttpClientError> {
+            let body = match request.url.path() {
+                "/robots.txt" => {
+                    "Sitemap: https://a.test/sitemap.xml\nSitemap: https://b.test/sitemap.xml\n".to_owned()
+                }
+                _ => format!(
+                    r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>https://{}/page</loc></url></urlset>"#,
+                    request.url.host_str().unwrap()
+                ),
+            };
+            Ok(HttpResponse {
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                url: request.url,
+                body: body.into(),
+                redirects: Vec::new(),
+            })
+        }
+    }
+
+    /// `parseSitemaps()` loads the sitemaps on the robots.txt's hostname, by default.
+    #[tokio::test]
+    async fn the_sitemaps_of_a_robots_txt_are_parsed() {
+        let robots = RobotsTxtFile::find("https://a.test/x", &Site, Default::default()).await.unwrap();
+        let options = SitemapOptions::default();
+        let urls = RobotsTxtFile::parse_urls_from_sitemaps(&robots, &Site, &options).await;
+        assert_eq!(urls, ["https://a.test/page"]);
     }
 }
