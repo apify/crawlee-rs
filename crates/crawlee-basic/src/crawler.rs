@@ -259,6 +259,22 @@ pub struct StatusMessageInfo {
     pub previous_state: FinalStatistics,
 }
 
+/// The file format of [`BasicCrawler::export_data`] (`'json' | 'csv'`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Csv,
+}
+
+/// How [`BasicCrawler::set_status_message`] logs and emits a message (`SetStatusMessageOptions`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SetStatusMessageOptions {
+    /// The log level, `Debug` by default, as in JS.
+    pub level: StatusLevel,
+    /// The last message of the run (`isStatusMessageTerminal`).
+    pub is_terminal: bool,
+}
+
 /// Called instead of [`BasicCrawler::set_status_message`] every
 /// [`status_message_interval`](CrawlerOptions::status_message_interval).
 pub type StatusMessageCallback = Arc<dyn Fn(StatusMessageInfo) -> BoxFuture<()> + Send + Sync>;
@@ -306,6 +322,8 @@ struct Inner<P: Middleware<BasicContext>> {
     session_pool: Option<Arc<SessionPool>>,
     /// The session pool was built by the crawler, not supplied.
     owns_session_pool: bool,
+    /// The proxy source given to the builder (`proxyConfiguration`).
+    proxies: Option<Arc<dyn ProxySource>>,
     /// What the crawler records its requests in: its own statistics, or the recorder supplied.
     statistics: Arc<dyn StatisticsRecorder>,
     /// The statistics the crawler built, which it resets when it runs again; `None` for supplied
@@ -621,6 +639,10 @@ where
     /// [`RequestManagerTandem`]). Cannot be combined with
     /// [`request_manager`](Self::request_manager); pass a tandem of the two as the request
     /// manager instead.
+    #[deprecated(
+        note = "Use `request_manager` instead: pass a tandem of the list and a queue (`to_tandem`), as JS v4 deprecates \
+                `requestList`."
+    )]
     pub fn request_list(mut self, list: Arc<dyn RequestLoader>) -> Self {
         self.request_list = Some(list);
         self
@@ -695,7 +717,7 @@ where
         }
         let owns_session_pool = self.session_pool.is_none();
         let (sessions, session_pool) = self.session_pool.unwrap_or_else(|| {
-            let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), self.proxies));
+            let pool = Arc::new(SessionPool::new(SessionPoolOptions::default(), self.proxies.clone()));
             (pool.clone(), Some(pool))
         });
         let (statistics, owned_statistics): (Arc<dyn StatisticsRecorder>, _) = match self.statistics {
@@ -726,6 +748,7 @@ where
                 sessions,
                 session_pool,
                 owns_session_pool,
+                proxies: self.proxies,
                 statistics,
                 owned_statistics,
                 injected_concurrency: self.concurrency_system,
@@ -885,6 +908,16 @@ where
         &self.inner.id
     }
 
+    /// The proxy source given to the builder (`proxyConfiguration`); `None` without one.
+    pub fn proxy_configuration(&self) -> Option<&Arc<dyn ProxySource>> {
+        self.inner.proxies.as_ref()
+    }
+
+    /// Whether a run of this crawler has finished (`hasFinishedBefore`).
+    pub fn has_finished_before(&self) -> bool {
+        self.inner.has_finished_before.load(Ordering::Acquire)
+    }
+
     /// State shared by the crawl and saved with it; see [`BasicContext::use_state`].
     pub async fn use_state<T>(
         &self,
@@ -908,7 +941,8 @@ where
     /// Logs a status message and emits it as [`Event::StatusMessage`] (which the Apify SDK
     /// forwards to the platform). The crawler sets one every
     /// [`status_message_interval`](CrawlerOptions::status_message_interval).
-    pub fn set_status_message(&self, message: impl Into<String>, level: StatusLevel, is_terminal: bool) {
+    pub fn set_status_message(&self, message: impl Into<String>, options: SetStatusMessageOptions) {
+        let SetStatusMessageOptions { level, is_terminal } = options;
         let message = message.into();
         match level {
             StatusLevel::Debug => tracing::debug!(terminal = is_terminal, "{message}"),
@@ -926,16 +960,25 @@ where
 
     /// Stops starting new requests and waits (up to `timeout`) for the running ones to finish.
     /// [`run`](Self::run) keeps going once [`resume`](Self::resume) is called.
-    pub async fn pause(&self, timeout: Duration) -> anyhow::Result<()> {
+    /// Stops starting requests and waits for the running ones to finish (`pause(timeoutSecs)`);
+    /// with a `timeout`, fails once it passes first. Unlike [`stop`](Self::stop), the run does
+    /// not end: it waits for [`resume`](Self::resume).
+    pub async fn pause(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
         if self.live_run().is_none() {
             tracing::warn!("Cannot pause a crawler that is not running.");
             return Ok(());
         }
         let shared = self.shared().await?;
         shared.paused.store(true, Ordering::Release);
-        tokio::time::timeout(timeout, shared.wait_until_drained())
-            .await
-            .map_err(|_| anyhow::anyhow!("pausing the crawler timed out: running tasks did not finish in time"))
+        match timeout {
+            Some(timeout) => tokio::time::timeout(timeout, shared.wait_until_drained())
+                .await
+                .map_err(|_| anyhow::anyhow!("pausing the crawler timed out: running tasks did not finish in time")),
+            None => {
+                shared.wait_until_drained().await;
+                Ok(())
+            }
+        }
     }
 
     pub async fn resume(&self) -> anyhow::Result<()> {
@@ -989,7 +1032,7 @@ where
     /// again. The saves are not awaited here, in a listener: whoever waits for the listeners (the
     /// Apify SDK's exit and reboot) waits for them too.
     async fn pause_on_migration(&self, is_migrating: bool) {
-        if self.pause(SAFE_MIGRATION_WAIT).await.is_err() {
+        if self.pause(Some(SAFE_MIGRATION_WAIT)).await.is_err() {
             tracing::error!(
                 "The crawler was paused due to migration to another host, but some requests did not finish in \
                  time. Those requests' results may be duplicated."
@@ -1034,7 +1077,7 @@ where
                 let previous_state = std::mem::replace(&mut previous, state.clone());
                 match &crawler.inner.status_message_callback {
                     Some(callback) => callback(StatusMessageInfo { message, state, previous_state }).await,
-                    None => crawler.set_status_message(message, StatusLevel::Debug, false),
+                    None => crawler.set_status_message(message, SetStatusMessageOptions::default()),
                 }
             }
         })
@@ -1080,29 +1123,32 @@ where
         Ok(self.dataset().await?.get_data(options).await?)
     }
 
-    /// Writes the default dataset to a file, like `crawler.exportData()` in Crawlee for JS, in
-    /// the format of the extension (any case): a JSON array (indented by 4 spaces, as JS writes
-    /// it) for `.json` and CSV for `.csv`. Returns the number of items.
-    pub async fn export_data(&self, path: impl AsRef<std::path::Path>) -> anyhow::Result<usize> {
-        self.export_data_with_options(path, DatasetExportOptions::default()).await
-    }
-
-    /// [`export_data`](Self::export_data) with the options of the export (fields, order,
-    /// `collect_all_keys` for the CSV columns, ...).
-    pub async fn export_data_with_options(
+    /// Writes the default dataset to a file (`crawler.exportData(path, format, options)`): a
+    /// JSON array (indented by 4 spaces, as JS writes it) or CSV. Without a `format`, the
+    /// extension of `path` (any case) decides. `options` choose the fields, the order and, for
+    /// CSV, whether every key becomes a column (`collect_all_keys`). Returns the items written.
+    pub async fn export_data(
         &self,
         path: impl AsRef<std::path::Path>,
+        format: Option<ExportFormat>,
         options: DatasetExportOptions,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<Vec<serde_json::Value>> {
         let path = path.as_ref();
-        let extension = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase);
-        if !matches!(extension.as_deref(), Some("json" | "csv")) {
-            anyhow::bail!("Failed to infer format from the path: '{}'. Supported formats: json, csv", path.display());
-        }
+        let format = match format {
+            Some(format) => format,
+            None => match path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase).as_deref() {
+                Some("json") => ExportFormat::Json,
+                Some("csv") => ExportFormat::Csv,
+                _ => anyhow::bail!(
+                    "Failed to infer format from the path: '{}'. Supported formats: json, csv",
+                    path.display()
+                ),
+            },
+        };
         let items: Vec<serde_json::Value> = self.dataset().await?.export(&options).await?;
 
-        let content = match extension.as_deref() {
-            Some("json") => {
+        let content = match format {
+            ExportFormat::Json => {
                 let mut out = Vec::new();
                 let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
                 let mut serializer = serde_json::Serializer::with_formatter(&mut out, formatter);
@@ -1110,7 +1156,7 @@ where
                 out.push(b'\n');
                 String::from_utf8(out)?
             }
-            _ => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
+            ExportFormat::Csv => crawlee_core::storage::dataset::items_to_csv(&items, options.collect_all_keys),
         };
 
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -1118,7 +1164,7 @@ where
         }
         tokio::fs::write(path, content).await?;
         tracing::info!("Export to {} finished!", path.display());
-        Ok(items.len())
+        Ok(items)
     }
 
     /// Adds `requests` and crawls until the queue is finished (or a limit is reached, or
@@ -1273,7 +1319,10 @@ where
             "Starting the crawler."
         );
         let status_logger = self.spawn_status_logger(shared.clone(), concurrency.clone());
-        self.set_status_message("Starting the crawler.", StatusLevel::Info, false);
+        self.set_status_message(
+            "Starting the crawler.",
+            SetStatusMessageOptions { level: StatusLevel::Info, ..Default::default() },
+        );
 
         let pause_listeners = [EventKind::Migrating, EventKind::Aborting].map(|kind| {
             let crawler = self.clone();
@@ -1311,8 +1360,7 @@ where
                 "Finished! Total {} requests: {} succeeded, {} failed.",
                 stats.requests_total, stats.requests_succeeded, stats.requests_failed
             ),
-            StatusLevel::Info,
-            true,
+            SetStatusMessageOptions { level: StatusLevel::Info, is_terminal: true },
         );
 
         // Save the final state: the statistics, the sessions and everything else that listens to

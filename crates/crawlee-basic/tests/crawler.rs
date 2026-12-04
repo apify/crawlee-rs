@@ -1025,14 +1025,18 @@ async fn export_data_writes_json_and_rejects_other_formats() {
 
     let dir = std::env::temp_dir().join(format!("crawlee-export-{}", std::process::id()));
     let json_path = dir.join("nested").join("results.json");
-    assert_eq!(crawler.export_data(&json_path).await.unwrap(), 2);
+    assert_eq!(crawler.export_data(&json_path, None, Default::default()).await.unwrap().len(), 2);
     let exported: Vec<Value> = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
     assert_eq!(exported, vec![json!({ "url": "https://a.dev/1" }), json!({ "url": "https://a.dev/2" })]);
 
     for other in ["results.jsonl", "results.xml"] {
-        let err = crawler.export_data(dir.join(other)).await.unwrap_err().to_string();
+        let err = crawler.export_data(dir.join(other), None, Default::default()).await.unwrap_err().to_string();
         assert!(err.ends_with("Supported formats: json, csv"), "{err}");
     }
+    // A format given explicitly needs no extension.
+    let lines = dir.join("results.jsonl");
+    crawler.export_data(&lines, Some(crawlee_basic::ExportFormat::Csv), Default::default()).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&lines).unwrap(), "url\nhttps://a.dev/1\nhttps://a.dev/2\n");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1560,14 +1564,14 @@ async fn the_crawler_reads_and_writes_datasets_as_in_js() {
 
     let dir = tempfile::tempdir().unwrap();
     let csv = dir.path().join("out/items.CSV");
-    assert_eq!(crawler.export_data(&csv).await.unwrap(), 2);
+    assert_eq!(crawler.export_data(&csv, None, Default::default()).await.unwrap().len(), 2);
     assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b\n1,\"x,y\"\n2,\n");
     let all_keys = crawlee_core::DatasetExportOptions { collect_all_keys: true, ..Default::default() };
-    crawler.export_data_with_options(&csv, all_keys).await.unwrap();
+    crawler.export_data(&csv, None, all_keys).await.unwrap();
     assert_eq!(std::fs::read_to_string(&csv).unwrap(), "a,b,c\n1,\"x,y\",\n2,,1\n");
 
     let json_path = dir.path().join("items.json");
-    crawler.export_data(&json_path).await.unwrap();
+    crawler.export_data(&json_path, None, Default::default()).await.unwrap();
     let text = std::fs::read_to_string(&json_path).unwrap();
     assert!(text.starts_with("[\n    {\n        \"a\": 1,"), "4-space indent, as JS: {text}");
     assert!(text.ends_with("]\n"));
@@ -2270,6 +2274,8 @@ async fn the_internal_timeout_comes_from_the_configuration() {
 }
 
 #[tokio::test]
+// `request_list` is deprecated, as `requestList` is in v4, but still works.
+#[allow(deprecated)]
 async fn crawls_a_request_list_through_the_queue() {
     use crawlee_core::RequestList;
     use crawlee_core::storage::request_loader::RequestLoader;
@@ -3448,4 +3454,44 @@ async fn a_crawler_can_have_its_own_storage_backend_and_configuration() {
     let ambient_items =
         ambient.open_dataset(&StorageIdentifier::Default).await.unwrap().get_all::<Value>().await.unwrap();
     assert!(ambient_items.is_empty(), "the ambient storage is not used");
+}
+
+/// `pause(None)` waits for the running requests however long they take; the crawler tells
+/// whether a run finished and which proxy source it was given.
+#[tokio::test]
+async fn pause_without_a_timeout_waits_for_the_running_requests() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let finished = Arc::new(AtomicUsize::new(0));
+    let (counter, done) = (started.clone(), finished.clone());
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_concurrency(1)
+        .request_handler(move |_ctx: BasicContext| {
+            let (counter, done) = (counter.clone(), done.clone());
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                done.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    assert!(crawler.proxy_configuration().is_none());
+    assert!(!crawler.has_finished_before());
+
+    let run = tokio::spawn({
+        let crawler = crawler.clone();
+        async move { crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap() }
+    });
+    while started.load(Ordering::SeqCst) == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    crawler.pause(None).await.unwrap();
+    assert_eq!(finished.load(Ordering::SeqCst), 1, "the running request finished");
+    assert_eq!(started.load(Ordering::SeqCst), 1, "and no other started");
+
+    crawler.resume().await.unwrap();
+    assert_eq!(run.await.unwrap().requests_succeeded, 2);
+    assert!(crawler.has_finished_before());
 }

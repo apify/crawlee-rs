@@ -10,13 +10,13 @@
 //!   `SITEMAP_REQUEST_LOADER_STATE` on every `PersistState`, so a resumed crawl continues where
 //!   it stopped.
 //!
-//! Crawl it through a [`RequestManagerTandem`](crawlee_core::RequestManagerTandem) with a request
-//! queue, which handles retries:
+//! Crawl it through a [`RequestManagerTandem`] with a request queue, which handles retries
+//! ([`to_tandem`](SitemapRequestLoader::to_tandem), by default with the default queue):
 //!
 //! ```no_run
 //! # use std::sync::Arc;
 //! # use crawlee_basic::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};
-//! # use crawlee_core::{RequestManagerTandem, Services, StorageIdentifier};
+//! # use crawlee_core::Services;
 //! # async fn run(services: Services) -> anyhow::Result<()> {
 //! let loader = SitemapRequestLoader::open(
 //!     SitemapRequestLoaderOptions::new(["https://crawlee.dev/sitemap.xml"]),
@@ -24,8 +24,7 @@
 //!     crawlee_http_client::default_client(),
 //! )
 //! .await?;
-//! let queue = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await?);
-//! let manager = Arc::new(RequestManagerTandem::new(loader, queue));
+//! let manager = Arc::new(loader.to_tandem(None).await?);
 //! # Ok(()) }
 //! ```
 
@@ -45,7 +44,10 @@ use tokio::task::JoinHandle;
 
 use crawlee_core::recoverable_state::{BoxError, PersistedState};
 use crawlee_core::storage::backend::QueueOperationInfo;
-use crawlee_core::{RecoverableState, Request, RequestLoader, RequestSourceStatus, Services, StorageResult};
+use crawlee_core::{
+    RecoverableState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, Services,
+    StorageIdentifier, StorageResult,
+};
 use crawlee_http_client::HttpClient;
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern};
@@ -330,6 +332,8 @@ impl Shared {
 
 /// Crawls the pages of sitemaps; see the [module documentation](self).
 pub struct SitemapRequestLoader {
+    /// Where [`to_tandem`](Self::to_tandem) opens the default request queue.
+    services: Services,
     shared: Arc<Shared>,
     persistence: RecoverableState<Shared>,
     tasks: Vec<JoinHandle<()>>,
@@ -372,7 +376,20 @@ impl SitemapRequestLoader {
                 shared.state.lock().abort_loading = true;
             }));
         }
-        Ok(Arc::new(SitemapRequestLoader { shared, persistence, tasks }))
+        Ok(Arc::new(SitemapRequestLoader { services: services.clone(), shared, persistence, tasks }))
+    }
+
+    /// The loader in front of `manager` (by default, the default request queue), which keeps
+    /// the retries and the new requests (`toTandem`).
+    pub async fn to_tandem(
+        self: &Arc<Self>,
+        manager: Option<Arc<dyn RequestManager>>,
+    ) -> StorageResult<RequestManagerTandem> {
+        let manager = match manager {
+            Some(manager) => manager,
+            None => Arc::new(self.services.open_request_queue(&StorageIdentifier::Default).await?),
+        };
+        Ok(RequestManagerTandem::new(self.clone(), manager))
     }
 
     /// Whether every sitemap has been loaded.

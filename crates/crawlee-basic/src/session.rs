@@ -258,6 +258,45 @@ impl Session {
         self.state.lock().retired
     }
 
+    /// The error score at which the session counts as blocked (`maxErrorScore`).
+    pub fn max_error_score(&self) -> f64 {
+        self.options.max_error_score
+    }
+
+    /// How much a success lowers the error score (`errorScoreDecrement`).
+    pub fn error_score_decrement(&self) -> f64 {
+        self.options.error_score_decrement
+    }
+
+    /// How many uses the session has (`maxUsageCount`).
+    pub fn max_usage_count(&self) -> u32 {
+        self.options.max_usage_count
+    }
+
+    /// When the session was created (`createdAt`).
+    pub fn created_at(&self) -> DateTime<Utc> {
+        self.created_at
+    }
+
+    /// When the session expires (`expiresAt`).
+    pub fn expires_at(&self) -> DateTime<Utc> {
+        self.expires_at
+    }
+
+    /// The cookies of the session for `url`, as a `Cookie` header value (`getCookieString`);
+    /// empty when none applies.
+    pub fn get_cookie_string(&self, url: &Url) -> String {
+        self.cookie_jar.cookie_header(url).unwrap_or_default()
+    }
+
+    /// Stores a cookie given in `Set-Cookie` syntax, as if `url` had set it (`setCookie`). A
+    /// cookie that cannot be stored is logged, as in JS.
+    pub fn set_cookie(&self, raw_cookie: &str, url: &Url) {
+        if !self.cookie_jar.set_cookie(raw_cookie, url) {
+            tracing::warn!(url = %url, "Could not set cookie.");
+        }
+    }
+
     pub fn is_expired(&self) -> bool {
         Utc::now() >= self.expires_at
     }
@@ -762,6 +801,22 @@ impl PersistedState for SessionPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_tells_its_limits_and_cookies() {
+        let options = SessionOptions { max_usage_count: 7, max_error_score: 2.0, ..SessionOptions::default() };
+        let session = Session::new("s".into(), None, options);
+        assert_eq!((session.max_usage_count(), session.max_error_score()), (7, 2.0));
+        assert!(session.created_at() < session.expires_at());
+
+        let url = Url::parse("https://a.test/page").unwrap();
+        assert_eq!(session.get_cookie_string(&url), "");
+        session.set_cookie("sid=1; Path=/", &url);
+        session.set_cookie("theme=dark", &url);
+        assert_eq!(session.get_cookie_string(&url), "sid=1; theme=dark");
+        session.set_cookie("not a cookie", &url);
+        assert_eq!(session.get_cookie_string(&url), "sid=1; theme=dark");
+    }
 
     #[test]
     fn proxy_ports_are_saved_as_js_does() {

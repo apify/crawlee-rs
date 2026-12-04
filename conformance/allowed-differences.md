@@ -144,6 +144,22 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Event manager | An abstract `EventManager`, with `LocalEventManager` and the Apify SDK's platform event manager as subclasses; the latter clears the protected `persistState` interval on a migration | One concrete `EventManager` (`EventManager::new`) that the platform layer feeds; `stop_periodic_persist_state` is public for that | Rust has no subclassing or protected members across crates |
 | Input files of the file-system storage | The Apify SDK subclasses the file-system backend to read `INPUT` files | `FileSystemStorageBackend::with_input_keys` names the records read from such files and kept on purge | Rust has no subclassing; the SDK sets the keys instead |
 | Custom session pools | `sessionPool` takes any `ISessionPool`, whose `getSession(sessionId?)` may hand out its own `ISession` implementation | `session_pool` takes any `SessionSource`, whose `get_session(session_id)` hands out crawlee-rs `Session`s. `BasicCrawler::session_pool()` is the `SessionPool`, if the source is one; `sessions()` is the source | The crawler reads and scores a session through its fields and methods; making `Session` a trait object as well would put dynamic dispatch on every request for no use seen so far |
+| Requests in handlers | v4 hands handlers a `CrawlingRequest`, a `Request` subclass whose getters expose the crawler's state kept in `userData.__crawlee` | One `Request` type, whose accessors (`crawl_depth()`, `state()`, …) read the same `__crawlee` data | No subclassing in Rust; one owned value moves between the queue, the crawler and the handler without conversions |
+| Default router | `crawler.router` is created with every crawler and is the handler when none is given; routes can be added after construction | `router(Router)` or `request_handler(…)` on the builder; the handler is fixed by `build()` | The handler's context type is checked at compile time, so it is set before the crawler exists |
+| Storages in options | Some options take opened storages: the `keyValueStore` of the statistics and of a `RecoverableState` | They take a `StorageIdentifier`, opened through the crawler's services | Opening is async and goes through the per-crawler services, which a builder does not have yet |
+| Response members of the context | `response`, `body`, `contentType` are properties of the context | Methods of the context (`status()`, `body()`, `content_type()`, `text()`, …) | Accessors are how Rust exposes fields of a nested context |
+| `pushData` to another dataset in a handler | `context.pushData(data, datasetIdOrName)` | `ctx.push_data_to(&dataset, data)`, with a `Dataset` opened before (for example with `crawler.get_dataset`) | A push in a handler is buffered synchronously into the attempt's transaction; opening a dataset is async |
+
+## Extras
+
+Things crawlee-rs has that Crawlee for JS does not, kept because they are worth having.
+
+| Extra | What it does | Why keep it |
+|---|---|---|
+| `SessionPool::new(options, proxies)` | Builds a pool that is not tied to a crawler, with the proxy source its sessions take their proxies from | Several crawlers can share one pool; JS gets the proxy configuration from the crawler instead |
+| `ProxyInfo::session_specific` | Marks a proxy URL that only one session uses, so the HTTP client can drop what it keeps for it once the attempt is over | Without it, clients for one-off proxy URLs pile up (see the impit client cache) |
+| Extra `FinalStatistics` fields | Besides JS's ten fields: retries, min/max durations, status codes, errors and retry errors with their snapshots | They are in the saved statistics anyway; a run's result is the natural place to read them |
+| Builder `services()` and `options()`, crawler `dataset()`, `key_value_store()`, `sessions()`, `id()` | Pass all the services or all the options at once; reach the crawler's storages, sessions and id | Rust has no options object to spread, and the crawler's storages are opened once per run |
 
 ## Behavior differences not yet covered by golden cases
 
