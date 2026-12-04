@@ -149,6 +149,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Storages in options | Some options take opened storages: the `keyValueStore` of the statistics and of a `RecoverableState` | They take a `StorageIdentifier`, opened through the crawler's services | Opening is async and goes through the per-crawler services, which a builder does not have yet |
 | Response members of the context | `response`, `body`, `contentType` are properties of the context | Methods of the context (`status()`, `body()`, `content_type()`, `text()`, …) | Accessors are how Rust exposes fields of a nested context |
 | `pushData` to another dataset in a handler | `context.pushData(data, datasetIdOrName)` | `ctx.push_data_to(&dataset, data)`, with a `Dataset` opened before (for example with `crawler.get_dataset`) | A push in a handler is buffered synchronously into the attempt's transaction; opening a dataset is async |
+| Freeing a crawler id | `crawler.destroy()` (or `await using`) ends an abandoned run and frees the crawler's `id` | Dropping the last clone of the crawler frees its id; there is no `destroy()` | Dropping is how Rust releases what an object holds, and a dropped crawler cannot keep a run going |
 
 ## Extras
 

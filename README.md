@@ -146,9 +146,16 @@ keys and in the record formats of Crawlee for JS:
 |---|---|
 | `CRAWLEE_CRAWLER_STATISTICS_{id}` | Statistics. A resumed crawl continues its counters and runtime |
 | `CRAWLEE_SESSION_POOL_STATE_{id}` | Sessions, with their cookies in tough-cookie's JSON |
-| `CRAWLEE_STATE` / `CRAWLEE_STATE_{id}` | `ctx.use_state(default)` / `crawler.use_state(default)` |
+| `CRAWLEE_STATE_{id}` | `ctx.use_state(default)` / `crawler.use_state(default)` |
+| `CRAWLEE_REQUEST_LIST_STATE_{name}`, `CRAWLEE_REQUEST_LIST_REQUESTS_{name}` | Progress and requests of a named `RequestList` |
+| `CRAWLEE_SITEMAP_REQUEST_LOADER_STATE` | Progress of a `SitemapRequestLoader` |
+| `CRAWLEE_THROTTLED_DOMAINS_{id}` | Domains a `ThrottlingRequestManager` discovered |
 
-`RecoverableState` is the building block for all three, and is public for custom state. Unlike in
+The crawler's `{id}` is its `.id(..)`, or its creation index (`0` for the first crawler of the
+process). The statistics, session pool and throttler a crawler creates take its id only when it
+was set explicitly, and number themselves otherwise. Two live crawlers cannot share an id.
+
+`RecoverableState` is the building block for all of them, and is public for custom state. Unlike in
 JS, it does not write a record equal to the one it last saved or restored, and
 `persist_every(interval)` also saves it on an interval of its own.
 

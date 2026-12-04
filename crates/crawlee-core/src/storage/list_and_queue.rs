@@ -371,7 +371,7 @@ mod tests {
         // Handled and untouched requests are not stored, as in JS: only the position, the requests
         // in progress, and the retry counts.
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        let saved: Value = store.get_value("CRAWLEE_LIST").await.unwrap().unwrap();
+        let saved: Value = store.get_value("LIST").await.unwrap().unwrap();
         assert_eq!(
             saved,
             json!({

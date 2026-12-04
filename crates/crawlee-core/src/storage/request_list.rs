@@ -34,10 +34,12 @@ use crate::recoverable_state::{BoxError, PersistedState, RecoverableState};
 use crate::request::{CrawleeRequestData, Request, compute_unique_key};
 use crate::services::Services;
 
-/// The key the state is saved under, after the list name (`STATE_PERSISTENCE_KEY`).
-pub const STATE_PERSISTENCE_KEY: &str = "REQUEST_LIST_STATE";
-/// The key the requests are saved under, after the list name (`REQUESTS_PERSISTENCE_KEY`).
-pub const REQUESTS_PERSISTENCE_KEY: &str = "REQUEST_LIST_REQUESTS";
+/// The key the state of a named list is saved under, before the list name
+/// (`STATE_PERSISTENCE_KEY`).
+pub const STATE_PERSISTENCE_KEY: &str = "CRAWLEE_REQUEST_LIST_STATE";
+/// The key the requests of a named list are saved under, before the list name
+/// (`REQUESTS_PERSISTENCE_KEY`).
+pub const REQUESTS_PERSISTENCE_KEY: &str = "CRAWLEE_REQUEST_LIST_REQUESTS";
 
 const CONTENT_TYPE_BINARY: &str = "application/octet-stream";
 
@@ -115,10 +117,10 @@ pub struct RequestListOptions {
     /// were not restored from [`persist_requests_key`](Self::persist_requests_key). Remote lists
     /// are not downloaded from what it returns.
     pub sources_function: Option<SourcesFunction>,
-    /// Save the crawling position under `CRAWLEE_<key>` in the default key-value store on every
+    /// Save the crawling position under `<key>` in the default key-value store on every
     /// `PersistState` event, and continue from it when the list is opened again.
     pub persist_state_key: Option<String>,
-    /// Save the requests under `CRAWLEE_<key>` when the list is opened, and open it from them the
+    /// Save the requests under `<key>` when the list is opened, and open it from them the
     /// next time instead of from the sources, which may have changed.
     pub persist_requests_key: Option<String>,
     /// Where to start when no saved state is restored.
@@ -333,9 +335,9 @@ impl std::fmt::Debug for RequestList {
 
 impl RequestList {
     /// Opens a list of `sources` (`RequestList.open(name, sources)`). With a `list_name`, its
-    /// state and its requests are saved under `<list_name>-REQUEST_LIST_STATE` and
-    /// `<list_name>-REQUEST_LIST_REQUESTS` (both prefixed with `CRAWLEE_`), so that a restarted
-    /// crawl continues where it left off.
+    /// state and its requests are saved under `CRAWLEE_REQUEST_LIST_STATE_<list_name>` and
+    /// `CRAWLEE_REQUEST_LIST_REQUESTS_<list_name>`, so that a restarted crawl continues where it
+    /// left off.
     pub async fn open<I, S>(services: &Services, list_name: Option<&str>, sources: I) -> StorageResult<Self>
     where
         I: IntoIterator<Item = S>,
@@ -343,8 +345,8 @@ impl RequestList {
     {
         let options = RequestListOptions {
             sources: sources.into_iter().map(Into::into).collect(),
-            persist_state_key: list_name.map(|name| format!("{name}-{STATE_PERSISTENCE_KEY}")),
-            persist_requests_key: list_name.map(|name| format!("{name}-{REQUESTS_PERSISTENCE_KEY}")),
+            persist_state_key: list_name.map(|name| format!("{STATE_PERSISTENCE_KEY}_{name}")),
+            persist_requests_key: list_name.map(|name| format!("{REQUESTS_PERSISTENCE_KEY}_{name}")),
             ..RequestListOptions::default()
         };
         Self::open_with_options(services, options).await
@@ -354,8 +356,8 @@ impl RequestList {
     /// from the sources, downloading the remote lists), restores the saved state, and saves the
     /// requests if they were not saved yet.
     pub async fn open_with_options(services: &Services, options: RequestListOptions) -> StorageResult<Self> {
-        let persist_state_key = options.persist_state_key.as_ref().map(|key| format!("CRAWLEE_{key}"));
-        let persist_requests_key = options.persist_requests_key.as_ref().map(|key| format!("CRAWLEE_{key}"));
+        let persist_state_key = options.persist_state_key.clone();
+        let persist_requests_key = options.persist_requests_key.clone();
         services.purge_on_start().await?;
 
         let RequestListOptions {
@@ -782,7 +784,7 @@ mod tests {
         services.events.emit(crate::Event::PersistState { is_migrating: false });
         services.events.wait_for_all_listeners_to_complete().await;
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        let saved: RequestListState = store.get_value("CRAWLEE_some-key").await.unwrap().unwrap();
+        let saved: RequestListState = store.get_value("some-key").await.unwrap().unwrap();
         assert_eq!(saved, list.get_state());
         list.teardown().await;
         assert_eq!(services.events.listener_count(crate::EventKind::PersistState), 0);
@@ -806,7 +808,7 @@ mod tests {
         let sources = || urls(&["1", "2", "3"]).into_iter().map(RequestListSource::from).collect();
         store
             .set_value(
-                "CRAWLEE_state-key",
+                "state-key",
                 &RequestListState {
                     next_index: 1,
                     next_unique_key: Some("https://example.com/3".into()),
@@ -827,7 +829,7 @@ mod tests {
         // A saved state takes precedence over the `state` option.
         store
             .set_value(
-                "CRAWLEE_state-key",
+                "state-key",
                 &RequestListState {
                     next_index: 2,
                     next_unique_key: Some("https://example.com/3".into()),
@@ -931,7 +933,7 @@ mod tests {
 
         // Saved as JS saves them: a gzipped JSON array.
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        let record = store.get_record("CRAWLEE_some-key").await.unwrap().unwrap();
+        let record = store.get_record("some-key").await.unwrap().unwrap();
         assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_BINARY));
         let saved: Vec<Value> = serde_json::from_slice(&{
             let mut json = Vec::new();
@@ -953,8 +955,8 @@ mod tests {
         list.fetch_next_request().await.unwrap();
         list.persist_state().await.unwrap();
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        assert!(store.record_exists("CRAWLEE_my-list-REQUEST_LIST_STATE").await.unwrap());
-        assert!(store.record_exists("CRAWLEE_my-list-REQUEST_LIST_REQUESTS").await.unwrap());
+        assert!(store.record_exists("CRAWLEE_REQUEST_LIST_STATE_my-list").await.unwrap());
+        assert!(store.record_exists("CRAWLEE_REQUEST_LIST_REQUESTS_my-list").await.unwrap());
         list.teardown().await;
     }
 
