@@ -19,5 +19,6 @@ pub use crate::patterns::{UrlFilter, UrlPattern};
 pub use crate::robots::RobotsTxt;
 pub use crate::sitemap::{SitemapItem, SitemapUrl};
 pub use crate::url::{
-    EnqueueStrategy, encode_uri_component, filter_url, matches_enqueue_strategy, normalize_url, registrable_domain,
+    EnqueueStrategy, UNSUPPORTED_SCHEME_MESSAGE, encode_uri_component, filter_url, is_allowed_url_scheme,
+    matches_enqueue_strategy, normalize_url, registrable_domain,
 };

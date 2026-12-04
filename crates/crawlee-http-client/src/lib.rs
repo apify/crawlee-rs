@@ -227,9 +227,23 @@ impl StreamingResponse {
     }
 }
 
+/// What a client does with a redirect response (the `redirect` mode of a `fetch` request).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RedirectMode {
+    /// Follow it, up to the redirect limit.
+    #[default]
+    Follow,
+    /// Return the redirect response as it is, with its status, headers and body.
+    Manual,
+    /// Fail with [`HttpClientError::UnexpectedRedirect`].
+    Error,
+}
+
 /// Per-request options.
 #[derive(Clone, Debug, Default)]
 pub struct SendOptions {
+    /// What to do with a redirect response; followed by default.
+    pub redirect: RedirectMode,
     pub proxy_url: Option<Url>,
     /// Cookies are read from and written to this jar. Without one, cookies still flow across
     /// redirects within the request.
@@ -259,6 +273,12 @@ pub enum HttpClientError {
     TooManyRedirects { max: usize, url: Url },
     #[error("Invalid redirect location '{location}' from {url}")]
     InvalidRedirect { location: String, url: Url },
+    /// A redirect with [`RedirectMode::Error`].
+    #[error("Unexpected redirect while requesting {0}")]
+    UnexpectedRedirect(Url),
+    /// The request, or a redirect, goes to another scheme than `http` or `https`.
+    #[error("Invalid request URL '{0}': unsupported URL scheme (only http and https are allowed).")]
+    UnsupportedScheme(Url),
     #[error("Response body exceeds the limit of {limit} bytes")]
     BodyTooLarge { limit: usize },
     #[error("Proxy error: {0}")]
@@ -348,6 +368,9 @@ impl<T: Transport> RedirectingClient<T> {
         let mut redirects = Vec::new();
 
         loop {
+            if !matches!(current.url.scheme(), "http" | "https") {
+                return Err(HttpClientError::UnsupportedScheme(current.url));
+            }
             let mut hop = current.clone();
             apply_cookies(&mut hop, &jar);
 
@@ -363,7 +386,14 @@ impl<T: Transport> RedirectingClient<T> {
                 response.redirects = redirects;
                 return Ok(response);
             };
+            if options.redirect == RedirectMode::Manual {
+                response.redirects = redirects;
+                return Ok(response);
+            }
             drain_redirect_body(response.body).await;
+            if options.redirect == RedirectMode::Error {
+                return Err(HttpClientError::UnexpectedRedirect(current.url));
+            }
 
             if redirects.len() >= MAX_REDIRECTS {
                 return Err(HttpClientError::TooManyRedirects { max: MAX_REDIRECTS, url: current.url });
@@ -604,5 +634,50 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, HttpClientError::TooManyRedirects { max: MAX_REDIRECTS, .. }));
+    }
+
+    #[tokio::test]
+    async fn the_redirect_mode_decides_what_a_redirect_does() {
+        let start = Url::parse("https://example.com/start").unwrap();
+
+        let transport = Scripted::default();
+        *transport.responses.lock() = vec![(302, vec![("location", "/next")])];
+        let client = RedirectingClient::new(transport);
+        let options = SendOptions { redirect: RedirectMode::Manual, ..Default::default() };
+        let response = client.send_request(HttpRequest::get(start.clone()), &options).await.unwrap();
+        assert_eq!(response.status, StatusCode::FOUND, "manual: the redirect response itself");
+        assert_eq!(response.headers.get(LOCATION).unwrap(), "/next");
+        assert_eq!(client.transport().seen.lock().len(), 1);
+
+        let transport = Scripted::default();
+        *transport.responses.lock() = vec![(302, vec![("location", "/next")])];
+        let client = RedirectingClient::new(transport);
+        let options = SendOptions { redirect: RedirectMode::Error, ..Default::default() };
+        let err = client.send_request(HttpRequest::get(start.clone()), &options).await.unwrap_err();
+        assert_eq!(err.to_string(), "Unexpected redirect while requesting https://example.com/start");
+    }
+
+    #[tokio::test]
+    async fn only_http_and_https_urls_are_requested() {
+        let transport = Scripted::default();
+        let client = RedirectingClient::new(transport);
+        let err = client
+            .send_request(HttpRequest::get(Url::parse("ftp://example.com/").unwrap()), &SendOptions::default())
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpClientError::UnsupportedScheme(_)));
+
+        let transport = Scripted::default();
+        *transport.responses.lock() = vec![(302, vec![("location", "file:///etc/passwd")])];
+        let client = RedirectingClient::new(transport);
+        let err = client
+            .send_request(HttpRequest::get(Url::parse("https://example.com/").unwrap()), &SendOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid request URL 'file:///etc/passwd': unsupported URL scheme (only http and https are allowed)."
+        );
+        assert_eq!(client.transport().seen.lock().len(), 1, "the redirect target is never fetched");
     }
 }

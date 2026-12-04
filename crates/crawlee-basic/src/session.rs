@@ -112,15 +112,24 @@ fn iso(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
+/// The proxy as JS saves it, without its password: saved state must not leak proxy
+/// credentials, and the proxy source restores them.
 fn proxy_info_json(proxy: &ProxyInfo) -> Value {
+    let mut url = proxy.url.clone();
     let mut json = json!({
-        "url": proxy.url.as_str(),
         "hostname": proxy.hostname,
         // A string, `''` for the scheme's default port, as JS saves `new URL().port`.
         "port": proxy.port.map(|port| port.to_string()).unwrap_or_default(),
         "username": proxy.username,
-        "password": proxy.password,
     });
+    match proxy.password.as_deref() {
+        Some("") => json["password"] = "".into(),
+        Some(_) => {
+            let _ = url.set_password(None);
+        }
+        None => {}
+    }
+    json["url"] = url.as_str().into();
     if proxy.ignore_tls_errors {
         json["ignoreTlsErrors"] = true.into();
     }
@@ -183,9 +192,15 @@ impl Session {
             Some(id) => id.to_owned(),
             None => format!("session_{}", crawlee_core::request::crypto_random_object_id(10)),
         };
-        let proxy_info = record["proxyInfo"]["url"].as_str().map(Url::parse).transpose()?.map(|url| ProxyInfo {
-            ignore_tls_errors: record["proxyInfo"]["ignoreTlsErrors"].as_bool().unwrap_or(false),
-            ..ProxyInfo::from_url(url)
+        // A saved password (older records have one) is kept; a left-out one stays to be restored.
+        let saved = &record["proxyInfo"];
+        let proxy_info = saved["url"].as_str().map(Url::parse).transpose()?.map(|url| {
+            let proxy = ProxyInfo::from_url(url);
+            ProxyInfo {
+                ignore_tls_errors: saved["ignoreTlsErrors"].as_bool().unwrap_or(false),
+                password: saved["password"].as_str().map(|_| proxy.password.clone().unwrap_or_default()),
+                ..proxy
+            }
         });
         let mut options = options.clone();
         if let Some(value) = record["maxErrorScore"].as_f64() {
@@ -484,6 +499,10 @@ pub enum SessionPoolError {
 struct PoolState {
     sessions: Vec<Arc<Session>>,
     round_robin_index: usize,
+    /// Restored sessions, in their saved order, while some of them wait for the proxy source's
+    /// async [`new_proxy_info_async`](ProxySource::new_proxy_info_async) to give their proxy back
+    /// its password; [`SessionPool::initialize`] finishes them.
+    restored: Option<Vec<Session>>,
 }
 
 impl PoolState {
@@ -578,7 +597,39 @@ impl SessionPool {
                 )
             })
             .clone();
-        state.initialize().await
+        state.initialize().await?;
+        self.finish_restore().await;
+        Ok(())
+    }
+
+    /// Asks the proxy source again, asynchronously, for the restored proxies whose password it
+    /// could not give back synchronously (an async `newUrlFunction`), as JS's `createSessionFunction`
+    /// awaits `newProxyInfo`. A session whose proxy still has no password is dropped.
+    async fn finish_restore(&self) {
+        let Some(restored) = self.state.lock().restored.take() else {
+            return;
+        };
+        let mut usable = Vec::with_capacity(restored.len());
+        for mut session in restored {
+            if let Some(proxies) = &self.proxies
+                && lost_proxy_password(&session)
+            {
+                match proxies.new_proxy_info_async(session.proxy_info.take()).await {
+                    Ok(proxy_info) => session.proxy_info = proxy_info,
+                    Err(error) => {
+                        tracing::warn!("Dropping restored session {}: no proxy for it: {error:#}", session.id());
+                        continue;
+                    }
+                }
+                if lost_proxy_password(&session) {
+                    continue;
+                }
+            }
+            usable.push(Arc::new(session));
+        }
+        tracing::debug!("{} active sessions loaded from the key-value store", usable.len());
+        let mut state = self.state.lock();
+        state.sessions.splice(0..0, usable);
     }
 
     /// Stops saving the pool on events and saves it one last time (`teardown`). For whoever owns
@@ -784,18 +835,33 @@ impl PersistedState for SessionPool {
                 session.proxy_info = proxies.new_proxy_info(session.proxy_info.take());
             }
         }
-        let usable: Vec<Arc<Session>> =
-            sessions.into_iter().filter(|session| session.is_usable()).map(Arc::new).collect();
-        tracing::debug!("{} active sessions loaded from the key-value store", usable.len());
+        sessions.retain(Session::is_usable);
         let mut state = self.state.lock();
-        state.sessions = usable;
         state.round_robin_index = 0;
+        if self.proxies.is_some() && sessions.iter().any(lost_proxy_password) {
+            // The rest waits for `initialize`, which can await the proxy source.
+            state.sessions = Vec::new();
+            state.restored = Some(sessions);
+        } else {
+            // A proxy password left out of the saved state, without a proxy source to restore it,
+            // would fail the proxy's authentication.
+            let usable: Vec<Arc<Session>> =
+                sessions.into_iter().filter(|session| !lost_proxy_password(session)).map(Arc::new).collect();
+            tracing::debug!("{} active sessions loaded from the key-value store", usable.len());
+            state.sessions = usable;
+            state.restored = None;
+        }
         Ok(())
     }
 
     fn reset(&self) {
         *self.state.lock() = PoolState::default();
     }
+}
+
+/// Whether the session's proxy lost its password when saved, and would fail its authentication.
+fn lost_proxy_password(session: &Session) -> bool {
+    session.proxy_info.as_ref().is_some_and(|proxy| proxy.password.is_none())
 }
 
 #[cfg(test)]
@@ -1173,6 +1239,65 @@ mod tests {
         let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(Refresh)));
         restored.restore(record).unwrap();
         assert_eq!(restored.get_session_by_id("s").unwrap().proxy_info().unwrap().hostname, "new");
+    }
+
+    /// Saved state leaves the proxy password out; the proxy configuration restores it from the
+    /// matching entry, or gives a new proxy, and a session whose password nobody restores is
+    /// dropped.
+    #[test]
+    fn proxy_passwords_are_not_saved() {
+        let proxied = |id: &str, url: &str| {
+            Session::new(id.into(), Some(ProxyInfo::from_url(Url::parse(url).unwrap())), SessionOptions::default())
+        };
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        pool.add_session(proxied("listed", "http://user:secret@p1:8000")).unwrap();
+        pool.add_session(proxied("unlisted", "http://user:gone@old:8000")).unwrap();
+        pool.add_session(proxied("open", "http://p3:8000")).unwrap();
+        let record = pool.to_record();
+        let saved = record.to_string();
+        assert!(!saved.contains("secret") && !saved.contains("gone"), "{saved}");
+        let listed = &record["sessions"][0]["proxyInfo"];
+        assert_eq!(listed["url"], "http://user@p1:8000/");
+        assert!(listed.get("password").is_none());
+        assert_eq!(record["sessions"][2]["proxyInfo"]["password"], "", "an empty password is kept");
+
+        let proxies = crate::ProxyConfiguration::new(["http://user:secret@p1:8000", "http://p2:8000"]).unwrap();
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
+        restored.restore(record.clone()).unwrap();
+        let proxy = |id: &str| restored.get_session_by_id(id).unwrap().proxy_info().cloned().unwrap();
+        assert_eq!(proxy("listed").url.as_str(), "http://user:secret@p1:8000/");
+        assert_eq!(proxy("listed").password.as_deref(), Some("secret"));
+        assert_eq!(proxy("unlisted").hostname, "p1", "a new proxy: the old one's password is gone");
+        assert_eq!(proxy("open").hostname, "p3");
+
+        // Without a proxy source, the sessions with a password are dropped.
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        restored.restore(record).unwrap();
+        assert!(restored.get_session_by_id("listed").is_none());
+        assert!(restored.get_session_by_id("open").is_some());
+    }
+
+    #[tokio::test]
+    async fn an_async_new_url_function_gives_restored_sessions_new_proxies() {
+        let proxied = |id: &str, url: &str| {
+            Session::new(id.into(), Some(ProxyInfo::from_url(Url::parse(url).unwrap())), SessionOptions::default())
+        };
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        pool.add_session(proxied("first", "http://user:gone@old:8000")).unwrap();
+        pool.add_session(proxied("open", "http://p3:8000")).unwrap();
+        pool.add_session(proxied("last", "http://user:gone@old:8001")).unwrap();
+        let record = pool.to_record();
+
+        let proxies = crate::ProxyConfiguration::with_async_new_url_function(|| async {
+            Ok(Some("http://user:fresh@new:8000".to_owned()))
+        });
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
+        restored.restore(record).unwrap();
+        restored.finish_restore().await;
+        let sessions = restored.state.lock().sessions.clone();
+        assert_eq!(sessions.iter().map(|session| session.id()).collect::<Vec<_>>(), ["first", "open", "last"]);
+        assert_eq!(sessions[0].proxy_info().unwrap().password.as_deref(), Some("fresh"));
+        assert_eq!(sessions[1].proxy_info().unwrap().hostname, "p3", "nothing to restore");
     }
 
     #[tokio::test]

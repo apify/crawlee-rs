@@ -113,6 +113,9 @@ pub async fn download_list_of_urls(
     regex: Option<&UrlRegex>,
     proxy_url: Option<&str>,
 ) -> Result<Vec<String>, BoxError> {
+    if !crawlee_utils::is_allowed_url_scheme(url) {
+        return Err(format!("Invalid URL '{url}': {}.", crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE).into());
+    }
     let body = fetcher.fetch(url, proxy_url).await?;
     let encoding = encoding.unwrap_or("utf8");
     let text = crate::storage::key_value_store::buffer_to_string(&body, encoding)
@@ -650,6 +653,14 @@ impl RequestManager for RequestQueue {
     }
 
     async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        // Before anything is added, as the `Request` constructor throws in JS.
+        if let Some(request) = requests.iter().find(|request| !crawlee_utils::is_allowed_url_scheme(&request.url)) {
+            return Err(StorageError::InvalidArgument(format!(
+                "Invalid request URL '{}': {}.",
+                request.url,
+                crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
+            )));
+        }
         let mut result = BatchAddRequestsResult::default();
         let mut to_add = Vec::with_capacity(requests.len());
         // A batch keeps the first request of each unique key, as in Crawlee for JS: the Apify
@@ -770,6 +781,16 @@ mod tests {
     }
     use crate::storage::batched_adds::AddRequestsBatchedOptions;
     use crate::storage::memory::MemoryStorageBackend;
+
+    #[tokio::test]
+    async fn a_batch_with_another_scheme_than_http_is_refused_whole() {
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let requests = vec![Request::new("https://example.com/a"), Request::new("javascript:alert(1)")];
+        let err = RequestManager::add_requests(&queue, requests, false).await.unwrap_err();
+        assert!(err.to_string().contains("Invalid request URL 'javascript:alert(1)'"), "{err}");
+        assert!(queue.is_empty().await.unwrap(), "nothing added");
+    }
 
     #[tokio::test]
     async fn repeated_adds_are_served_from_the_cache() {

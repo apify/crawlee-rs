@@ -63,7 +63,12 @@
     "options": {
       "url": "not a url"
     },
-    "uniqueKey": "not a url",
-    "requestId": "2LWm5UdgxhI00SY"
+    "error": "Invalid request URL 'not a url': unsupported URL scheme (only http and https are allowed)."
+  },
+  {
+    "options": {
+      "url": "ftp://files.example.com/pub/"
+    },
+    "error": "Invalid request URL 'ftp://files.example.com/pub/': unsupported URL scheme (only http and https are allowed)."
   }
 ]

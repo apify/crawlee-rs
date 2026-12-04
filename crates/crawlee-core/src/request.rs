@@ -129,10 +129,15 @@ pub enum RequestError {
     AlwaysEnqueueWithUniqueKey,
     #[error("Request URL must be a non-empty string.")]
     EmptyUrl,
+    /// A URL that does not parse, or has another scheme than `http` or `https`.
+    #[error("Invalid request URL '{0}': unsupported URL scheme (only http and https are allowed).")]
+    UnsupportedScheme(String),
 }
 
 impl Request {
-    /// A `GET` request for `url`, with the unique key computed from the normalized URL.
+    /// A `GET` request for `url`, with the unique key computed from the normalized URL. Unlike
+    /// [`RequestBuilder::build`], this does not check the URL: a request queue refuses one that
+    /// does not parse or is not `http` or `https`.
     pub fn new(url: impl Into<String>) -> Self {
         let url = url.into();
         let unique_key = compute_unique_key(&url, "GET", None, false, false, false);
@@ -376,6 +381,9 @@ impl RequestBuilder {
     pub fn build(self) -> Result<Request, RequestError> {
         if self.url.is_empty() {
             return Err(RequestError::EmptyUrl);
+        }
+        if !crawlee_utils::is_allowed_url_scheme(&self.url) {
+            return Err(RequestError::UnsupportedScheme(self.url));
         }
         let method = self.method.unwrap_or_else(|| "GET".to_owned());
         if method == "GET" && self.payload.as_deref().is_some_and(|p| !p.is_empty()) {
@@ -689,6 +697,16 @@ impl<'de> Deserialize<'de> for Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_builder_accepts_only_http_and_https_urls() {
+        assert!(Request::builder("https://example.com/").build().is_ok());
+        let err = Request::builder("ftp://example.com/file").build().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid request URL 'ftp://example.com/file': unsupported URL scheme (only http and https are allowed)."
+        );
+    }
 
     #[test]
     fn a_payload_without_an_extended_unique_key_is_warned_about_once_per_method() {

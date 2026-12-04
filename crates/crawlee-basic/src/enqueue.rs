@@ -498,7 +498,22 @@ impl CrawlerShared {
 
         let mut skipped = Vec::new();
         let mut accepted = Vec::with_capacity(requests.len());
+        let mut scheme_warned = false;
         for mut request in requests {
+            // Links with another scheme than http(s) (`mailto:`, `javascript:`, ...) are dropped
+            // before any other filter and not reported as skipped, with one warning per call.
+            // Without a base URL, the request queue refuses them instead.
+            if options.base_url.is_some() && !crawlee_utils::is_allowed_url_scheme(&request.url) {
+                if !scheme_warned {
+                    tracing::warn!(
+                        "Skipping enqueue URL '{}': {}.",
+                        request.url,
+                        crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
+                    );
+                    scheme_warned = true;
+                }
+                continue;
+            }
             if request.user_data.is_empty()
                 && let Some(user_data) = &options.user_data
             {
@@ -521,9 +536,7 @@ impl CrawlerShared {
                 continue;
             }
             let in_strategy = options.base_url.as_ref().is_none_or(|base| {
-                Url::parse(&request.url).is_ok_and(|url| {
-                    matches!(url.scheme(), "http" | "https") && matches_enqueue_strategy(strategy, &url, base)
-                })
+                Url::parse(&request.url).is_ok_and(|url| matches_enqueue_strategy(strategy, &url, base))
             });
             if !filter.is_allowed(&request.url) || !in_strategy {
                 skipped.push((request, SkipReason::Filters));

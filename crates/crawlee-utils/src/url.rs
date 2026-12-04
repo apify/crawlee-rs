@@ -8,6 +8,14 @@ use std::cmp::Ordering;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+/// Why a URL with another scheme than `http` or `https` is refused.
+pub const UNSUPPORTED_SCHEME_MESSAGE: &str = "unsupported URL scheme (only http and https are allowed)";
+
+/// Whether `url` parses, with a scheme Crawlee accepts: `http` or `https` (`isAllowedUrlScheme`).
+pub fn is_allowed_url_scheme(url: &str) -> bool {
+    Url::parse(url).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
 /// Normalizes a URL the same way `normalizeUrl` from `@apify/utilities` does. Crawlee derives a
 /// request's `uniqueKey` from this value, so any difference here breaks deduplication across runs
 /// and across language implementations.

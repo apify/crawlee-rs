@@ -821,6 +821,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle().cloned()),
+            ..SendOptions::default()
         };
 
         // `crawlee.http.makeHttpRequest`, the outbound request.

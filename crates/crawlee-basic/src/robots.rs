@@ -78,6 +78,7 @@ impl RobotsTxtFile {
             timeout,
             ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: session.and_then(|session| session.fingerprint_handle().cloned()),
+            ..SendOptions::default()
         };
         Self::find_with_options(url, client, &options).await
     }
