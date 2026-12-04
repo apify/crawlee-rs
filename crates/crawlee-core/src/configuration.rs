@@ -33,7 +33,9 @@ pub struct Configuration {
     pub memory_mbytes: Option<u64>,
     /// CPU usage ratio above which the CPU counts as overloaded, default 0.95.
     pub max_used_cpu_ratio: f64,
-    /// `CRAWLEE_CONTAINERIZED`: whether to read limits from cgroups (auto-detected when unset).
+    /// `CRAWLEE_CONTAINERIZED`: whether the process runs in a container (auto-detected when
+    /// unset). The CPU and memory limits are read from the cgroups of the process either way;
+    /// this only decides whether a missing cgroup is warned about.
     pub containerized: Option<bool>,
     /// `CRAWLEE_INTERNAL_TIMEOUT` (milliseconds): the timeout of a crawler's own operations
     /// (`internalTimeoutMillis`). When unset, crawlers use twice their request handler timeout,
