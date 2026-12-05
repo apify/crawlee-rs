@@ -7,7 +7,6 @@ templates.
 |---|---|---|
 | [`getting-started`](getting-started) | `getting-started-ts`, which uses `PlaywrightCrawler` | `HtmlCrawler` on crawlee.dev, since crawlee-rs has no browser crawlers yet. It logs page titles, follows links on the same hostname and saves the titles. |
 | [`html`](html) | `cheerio-ts` | `HtmlCrawler` with a `Router`. The start page enqueues `detail` pages, and the title of each detail page is saved. |
-| [`json-api`](json-api) | — | `HttpCrawler` on the Hacker News API. It parses JSON into `serde` structs with `ctx.json()`, uses labeled requests, and takes typed `user_data` through `add_typed_handler`. |
 | [`empty`](empty) | `empty-ts` | A `BasicCrawler` skeleton that fetches with `send_request`. |
 
 As in JS, the results go to the default dataset in `storage/datasets/default`, and each template

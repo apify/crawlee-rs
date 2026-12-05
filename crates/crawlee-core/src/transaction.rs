@@ -627,7 +627,10 @@ mod tests {
         tx.commit().await.unwrap();
         assert_eq!(tx.state(), TransactionState::Committed);
         assert!(committed.load(Ordering::SeqCst));
-        assert_eq!(dataset.get_all::<serde_json::Value>().await.unwrap(), vec![json!({ "attempt": 2 })]);
+        assert_eq!(
+            dataset.values::<serde_json::Value>(Default::default()).await.unwrap(),
+            vec![json!({ "attempt": 2 })]
+        );
         assert_eq!(store.get_value::<serde_json::Value>("STATE").await.unwrap(), Some(json!({ "n": 1 })));
     }
 

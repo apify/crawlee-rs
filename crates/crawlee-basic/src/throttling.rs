@@ -857,20 +857,6 @@ impl RequestLoader for ThrottlingRequestManager {
         Ok(probed)
     }
 
-    async fn is_finished(&self) -> StorageResult<bool> {
-        self.0.ensure_ready().await?;
-        // Batches still being added in the background are work no queue shows yet.
-        if self.0.in_progress_batches.any() {
-            return Ok(false);
-        }
-        for queue in self.0.all_queues() {
-            if !queue.is_finished().await? {
-                return Ok(false);
-            }
-        }
-        self.0.inner().await?.is_finished().await
-    }
-
     async fn handled_count(&self) -> StorageResult<u64> {
         self.0.ensure_ready().await?;
         let mut total = self.0.inner().await?.handled_count().await?;
@@ -1179,8 +1165,8 @@ mod tests {
         let next = manager.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(next.url, "https://b.test/1");
         assert!(manager.fetch_next_request().await.unwrap().is_none());
-        assert!(manager.is_empty().await.unwrap());
-        assert!(!manager.is_finished().await.unwrap());
+        assert!(manager.check_readiness().await.unwrap() != RequestSourceStatus::Ready);
+        assert!(manager.check_readiness().await.unwrap() != RequestSourceStatus::Finished);
 
         let until = manager.0.state.lock().states["a.test"].backoff_until;
         assert!((until - now_millis() - 2000).abs() < 200, "base delay 2 s");
@@ -1298,13 +1284,16 @@ mod tests {
         let mut first = manager.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(first.url, "https://a.test/1");
         manager.mark_request_as_handled(&mut first).await.unwrap();
-        assert!(!manager.is_finished().await.unwrap(), "a batch is still being added");
+        assert!(
+            manager.check_readiness().await.unwrap() != RequestSourceStatus::Finished,
+            "a batch is still being added"
+        );
 
         assert_eq!(result.wait_for_all_requests_to_be_added.unwrap().await.unwrap().unwrap().len(), 1);
         let mut second = manager.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(second.url, "https://b.test/1");
         manager.mark_request_as_handled(&mut second).await.unwrap();
-        assert!(manager.is_finished().await.unwrap());
+        assert_eq!(manager.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert!(manager.0.state.lock().queues.contains_key("b.test"), "routed to the domain's queue");
 
         let options = AddRequestsBatchedOptions {
@@ -1528,7 +1517,7 @@ mod tests {
             panic!("not stalled");
         };
         assert!(reason.starts_with("\"a.test\" (11s) rate-limited every request for longer than"), "{reason}");
-        assert!(manager.is_empty().await.unwrap());
+        assert!(manager.check_readiness().await.unwrap() != RequestSourceStatus::Ready);
 
         // Another domain with something to fetch masks it.
         manager.add_requests(vec!["https://b.test/1".into()], false).await.unwrap();

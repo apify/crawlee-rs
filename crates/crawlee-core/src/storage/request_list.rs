@@ -15,7 +15,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -124,10 +123,6 @@ pub struct RequestListOptions {
     pub persist_requests_key: Option<String>,
     /// Where to start when no saved state is restored.
     pub state: Option<RequestListState>,
-    /// With a [`persist_state_key`](Self::persist_state_key), also save the crawling position
-    /// every `persist_state_interval` when it changed, not only on `PersistState` events (an extra
-    /// of crawlee-rs). A shorter interval means fewer requests crawled again after a crash.
-    pub persist_state_interval: Option<Duration>,
     /// Keep requests with the same URL: a unique key not set explicitly gets the position of the
     /// request appended. A request counts as having one set explicitly when its unique key is not
     /// the one its URL gives.
@@ -146,7 +141,6 @@ impl std::fmt::Debug for RequestListOptions {
             .field("persist_state_key", &self.persist_state_key)
             .field("persist_requests_key", &self.persist_requests_key)
             .field("state", &self.state)
-            .field("persist_state_interval", &self.persist_state_interval)
             .field("keep_duplicate_urls", &self.keep_duplicate_urls)
             .finish_non_exhaustive()
     }
@@ -372,7 +366,6 @@ impl RequestList {
             sources,
             sources_function,
             state,
-            persist_state_interval,
             keep_duplicate_urls,
             url_list_fetcher,
             proxy_url,
@@ -424,10 +417,7 @@ impl RequestList {
             list_state.position = Mutex::new(initial.clone());
             list_state.initial = initial;
         }
-        let mut state = RecoverableState::new(services, state_key, Arc::new(list_state), persist_state_key.is_some());
-        if let Some(interval) = persist_state_interval {
-            state = state.persist_every(interval);
-        }
+        let state = RecoverableState::new(services, state_key, Arc::new(list_state), persist_state_key.is_some());
         // Restores the saved position, and saves it on every `PersistState` event.
         state.initialize().await?;
         // The requests in progress were interrupted: they are crawled again.

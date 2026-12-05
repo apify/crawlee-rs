@@ -82,7 +82,7 @@ async fn main() -> anyhow::Result<()> {
     let stats = crawler.run([format!("{base}/p/0")]).await?;
     let seconds = started.elapsed().as_secs_f64();
     let (cpu_seconds, peak_rss_mib) = process_usage();
-    let items = crawler.dataset().await?.get_info().await?.item_count;
+    let items = crawler.get_dataset(crawlee::core::StorageIdentifier::Default).await?.get_info().await?.item_count;
 
     println!(
         "{}",

@@ -34,7 +34,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        template: [getting-started, html, json-api, empty]
+        template: [getting-started, html, empty]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

@@ -710,23 +710,12 @@ impl RequestLoader for RequestQueue {
         Ok(Some(RequestQueueOperationInfo::new(info, request.unique_key.clone(), forefront)))
     }
 
-    async fn is_empty(&self) -> StorageResult<bool> {
-        self.backend.is_empty().await
-    }
-
-    async fn is_finished(&self) -> StorageResult<bool> {
-        // Not finished while requests are still being added in the background.
-        if self.in_progress_batches.any() {
-            return Ok(false);
-        }
-        self.backend.is_finished().await
-    }
-
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        if !self.is_empty().await? {
+        if !self.backend.is_empty().await? {
             return Ok(RequestSourceStatus::Ready);
         }
-        if self.is_finished().await? {
+        // Not finished while requests are still being added in the background.
+        if !self.in_progress_batches.any() && self.backend.is_finished().await? {
             return Ok(RequestSourceStatus::Finished);
         }
         Ok(RequestSourceStatus::Waiting { ready_at: None })
@@ -869,7 +858,7 @@ mod tests {
         let requests = vec![Request::new("https://example.com/a"), Request::new("javascript:alert(1)")];
         let err = queue.add_requests(requests, false).await.unwrap_err();
         assert!(err.to_string().contains("Invalid request URL 'javascript:alert(1)'"), "{err}");
-        assert!(queue.is_empty().await.unwrap(), "nothing added");
+        assert!(queue.check_readiness().await.unwrap() != RequestSourceStatus::Ready, "nothing added");
     }
 
     /// As `RequestQueueOperationInfo` in JS: the unique key, and the forefront flag of the call,
@@ -913,7 +902,7 @@ mod tests {
         let mut request = queue.fetch_next_request().await.unwrap().unwrap();
         queue.mark_request_as_handled(&mut request).await.unwrap();
         assert!(request.handled_at.is_some());
-        assert!(queue.is_finished().await.unwrap());
+        assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(queue.handled_count().await.unwrap(), 1);
     }
 
@@ -940,13 +929,13 @@ mod tests {
         while let Some(mut request) = queue.fetch_next_request().await.unwrap() {
             queue.mark_request_as_handled(&mut request).await.unwrap();
         }
-        assert!(!queue.is_finished().await.unwrap());
+        assert!(queue.check_readiness().await.unwrap() != RequestSourceStatus::Finished);
 
         assert_eq!(remainder.await.unwrap().unwrap().len(), 15);
         while let Some(mut request) = queue.fetch_next_request().await.unwrap() {
             queue.mark_request_as_handled(&mut request).await.unwrap();
         }
-        assert!(queue.is_finished().await.unwrap());
+        assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(queue.handled_count().await.unwrap(), 25);
     }
 
@@ -1171,7 +1160,7 @@ mod tests {
         let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
         queue.add_request("https://example.com/a", false).await.unwrap();
         queue.purge().await.unwrap();
-        assert!(queue.is_finished().await.unwrap());
+        assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert!(!queue.add_request("https://example.com/a", false).await.unwrap().was_already_present);
     }
 
@@ -1190,11 +1179,11 @@ mod tests {
         while queue.get_info().await.unwrap().total_request_count < 2 {
             tokio::task::yield_now().await;
         }
-        assert!(!queue.is_finished().await.unwrap());
+        assert!(queue.check_readiness().await.unwrap() != RequestSourceStatus::Finished);
 
         // As if freshly opened: the batches of before do not keep it unfinished.
         queue.purge().await.unwrap();
-        assert!(queue.is_finished().await.unwrap());
+        assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
     }
 
     #[tokio::test]
@@ -1207,7 +1196,7 @@ mod tests {
         services.events.wait_for_all_listeners_to_complete().await;
         assert!(queue.fetch_next_request().await.unwrap().is_none());
         assert_eq!(queue.stats().head_item_read_count, 0);
-        assert!(!queue.is_finished().await.unwrap());
+        assert!(queue.check_readiness().await.unwrap() != RequestSourceStatus::Finished);
     }
 
     #[tokio::test]

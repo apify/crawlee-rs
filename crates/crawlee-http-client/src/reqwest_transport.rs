@@ -149,7 +149,8 @@ impl ReqwestTransport {
 
     /// How long idle connections stay open (90 seconds by default). Clients of proxies not used
     /// for that long are dropped.
-    pub fn with_pool_idle_timeout(mut self, timeout: Duration) -> Self {
+    #[cfg(test)]
+    fn with_pool_idle_timeout(mut self, timeout: Duration) -> Self {
         self.pool_idle_timeout = timeout;
         self
     }
@@ -247,7 +248,7 @@ impl Transport for ReqwestTransport {
         let url = response.url().clone();
         let exact_len = response.content_length();
         let body = ResponseBody::from_stream(ReqwestBody { response, via_proxy }, exact_len);
-        Ok(StreamingResponse { status, headers, url, body, redirects: Vec::new() })
+        Ok(StreamingResponse { status, headers, url, body })
     }
 }
 

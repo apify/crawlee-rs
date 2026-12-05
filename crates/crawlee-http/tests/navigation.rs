@@ -116,10 +116,10 @@ async fn crawl(options: HttpCrawlerOptions, retries: u32, paths: &[&str]) -> (Ve
         .unwrap();
     crawler.run(paths.iter().map(|path| format!("http://{addr}{path}"))).await.unwrap();
     let mut failed: Vec<(String, Vec<String>)> = crawler
-        .dataset()
+        .get_dataset(crawlee_core::StorageIdentifier::Default)
         .await
         .unwrap()
-        .get_all()
+        .values(Default::default())
         .await
         .unwrap()
         .into_iter()
@@ -280,7 +280,6 @@ impl HttpClient for Recording {
             headers,
             url: request.url,
             body: Bytes::from_static(b"<title>t</title>"),
-            redirects: Vec::new(),
         })
     }
 }
@@ -442,7 +441,7 @@ async fn query_selectors_fail_when_nothing_matches() {
         .unwrap();
     let stats = crawler.run([format!("http://{addr}/ok")]).await.unwrap();
     assert_eq!(stats.requests_succeeded, 1);
-    let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     assert_eq!(
         items[0],
         json!({
@@ -488,7 +487,7 @@ async fn titles(options: HttpCrawlerOptions, paths: &[&str]) -> (Vec<(String, St
         .build()
         .unwrap();
     crawler.run(paths.iter().map(|path| format!("http://{addr}{path}"))).await.unwrap();
-    let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     let titles = items
         .iter()
         .map(|item| (item["path"].as_str().unwrap().to_owned(), item["title"].as_str().unwrap().to_owned()))
@@ -530,7 +529,6 @@ async fn post_navigation_hooks_can_replace_the_response() {
             headers,
             url: ctx.response.url.clone(),
             body: Bytes::from_static(body.as_bytes()),
-            redirects: Vec::new(),
         };
         // Refetched "after solving a challenge".
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -664,7 +662,7 @@ async fn skip_navigation_runs_the_handler_without_a_response() {
         [("The `status` method is not available - `skip_navigation` was used".to_owned(), 0)],
         "not retried"
     );
-    let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     let message = |member: &str| format!("The `{member}` method is not available - `skip_navigation` was used");
     assert_eq!(
         items,

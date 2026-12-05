@@ -15,9 +15,9 @@ use crate::telemetry::{self, RequestSpan};
 use crawlee_core::storage::backend::{StorageBackend, StorageRef};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, KeyValueStore, PacingScope,
-    PacingSignal, PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus,
-    RequestState, SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
+    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, PacingScope, PacingSignal,
+    PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
+    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -1207,12 +1207,9 @@ where
         })
     }
 
-    pub async fn dataset(&self) -> anyhow::Result<Dataset> {
+    /// The default dataset (`crawler.getDataset()`).
+    async fn default_dataset(&self) -> anyhow::Result<Dataset> {
         Ok(self.shared().await?.dataset.clone())
-    }
-
-    pub async fn key_value_store(&self) -> anyhow::Result<KeyValueStore> {
-        Ok(self.shared().await?.key_value_store.clone())
     }
 
     pub async fn request_manager(&self) -> anyhow::Result<Arc<dyn RequestManager>> {
@@ -1222,7 +1219,7 @@ where
     /// Pushes `data` to the default dataset, right away (`crawler.pushData()`); inside a handler,
     /// [`BasicContext::push_data`] is part of the request's transaction instead.
     pub async fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
-        Ok(self.dataset().await?.push_data(data).await?)
+        Ok(self.default_dataset().await?.push_data(data).await?)
     }
 
     /// Pushes `data` to the dataset `dataset` (`crawler.pushData(data, datasetIdentifier)`).
@@ -1244,7 +1241,7 @@ where
         &self,
         options: crawlee_core::storage::backend::DatasetListOptions,
     ) -> anyhow::Result<crawlee_core::storage::dataset::DatasetPage<T>> {
-        Ok(self.dataset().await?.get_data(options).await?)
+        Ok(self.default_dataset().await?.get_data(options).await?)
     }
 
     /// Writes the default dataset to a file (`crawler.exportData(path, format, options)`): a
@@ -1269,7 +1266,7 @@ where
                 ),
             },
         };
-        let items: Vec<serde_json::Value> = self.dataset().await?.export(&options).await?;
+        let items: Vec<serde_json::Value> = self.default_dataset().await?.export(&options).await?;
 
         let content = match format {
             ExportFormat::Json => {

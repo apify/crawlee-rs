@@ -687,7 +687,7 @@ mod tests {
         let again = services.clone().open_request_queue(&StorageIdentifier::Default).await.unwrap();
         assert_eq!(backend.opened.load(Ordering::SeqCst), 4);
         assert!(again.add_request("https://example.com", false).await.unwrap().was_already_present);
-        assert!(again.is_finished().await.is_ok());
+        assert!(again.check_readiness().await.is_ok());
     }
 
     #[tokio::test]

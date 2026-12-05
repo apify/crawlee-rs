@@ -22,7 +22,7 @@ fn services() -> Services {
 }
 
 async fn items(crawler: &BasicCrawler) -> Vec<Value> {
-    crawler.dataset().await.unwrap().get_all().await.unwrap()
+    crawler.get_data(Default::default()).await.unwrap().items
 }
 
 #[tokio::test]
@@ -806,7 +806,6 @@ impl crawlee_http_client::HttpClient for SendRecorder {
             headers: http::HeaderMap::new(),
             url,
             body: bytes::Bytes::new(),
-            redirects: Vec::new(),
         })
     }
 }
@@ -1541,7 +1540,6 @@ impl crawlee_http_client::HttpClient for RobotsClient {
             headers: http::HeaderMap::new(),
             url: request.url,
             body: body.into(),
-            redirects: Vec::new(),
         })
     }
 }
@@ -1747,7 +1745,10 @@ async fn the_crawler_reads_and_writes_datasets_as_in_js() {
 
     let other = StorageIdentifier::name("other");
     crawler.push_data_to(&json!({ "z": 0 }), &other).await.unwrap();
-    assert_eq!(crawler.get_dataset(&other).await.unwrap().get_all::<Value>().await.unwrap(), [json!({ "z": 0 })]);
+    assert_eq!(
+        crawler.get_dataset(&other).await.unwrap().values::<Value>(Default::default()).await.unwrap(),
+        [json!({ "z": 0 })]
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let csv = dir.path().join("out/items.CSV");
@@ -1770,9 +1771,10 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
     // the run is over and its state saved.
     let started = Arc::new(tokio::sync::Notify::new());
     let notify = started.clone();
+    let services = services();
     let crawler = BasicCrawler::builder()
         .id("teardown")
-        .services(services())
+        .services(services.clone())
         .request_handler(move |_ctx: BasicContext| {
             let notify = notify.clone();
             async move {
@@ -1792,8 +1794,13 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
     tokio::time::timeout(Duration::from_secs(5), crawler.teardown())
         .await
         .expect("teardown does not wait for the request");
-    let saved: Option<Value> =
-        crawler.key_value_store().await.unwrap().get_value("CRAWLEE_CRAWLER_STATISTICS_teardown").await.unwrap();
+    let saved: Option<Value> = services
+        .open_key_value_store(StorageIdentifier::Default)
+        .await
+        .unwrap()
+        .get_value("CRAWLEE_CRAWLER_STATISTICS_teardown")
+        .await
+        .unwrap();
     assert!(saved.is_some(), "the final statistics are saved before teardown returns");
     tokio::time::timeout(Duration::from_secs(5), run).await.expect("the run ends").unwrap().unwrap();
     assert!(!crawler.running());
@@ -2172,7 +2179,7 @@ async fn handler_reads_and_the_transaction_view_see_the_attempt() {
             ctx.dataset().push_data(&json!({ "n": 1 })).await?;
             ctx.push_data(&json!({ "n": 2 }))?;
             let dataset = ctx.get_dataset(&crawlee_core::StorageIdentifier::Default).await?;
-            let items: Vec<Value> = dataset.get_all().await?;
+            let items: Vec<Value> = dataset.get_data(Default::default()).await?.items;
             assert_eq!(items, [json!({ "n": 1 }), json!({ "n": 2 })]);
             let request = Request::builder("https://a.dev/second").label("SECOND").build()?;
             ctx.add_requests([request]).await?;
@@ -2766,7 +2773,10 @@ async fn crawls_a_request_list_beside_the_queue() {
     // The queue got only the new request and the changed retry.
     assert_eq!(queue.total_count().await.unwrap(), 2);
     assert_eq!(manager.handled_count().await.unwrap(), 4);
-    assert!(manager.is_finished().await.unwrap());
+    assert_eq!(
+        manager.check_readiness().await.unwrap(),
+        crawlee_core::storage::request_loader::RequestSourceStatus::Finished
+    );
 }
 
 /// A crawler whose every request to `a.dev` is answered with a 429, through a throttling manager
@@ -2956,41 +2966,6 @@ async fn the_final_saves_go_out_together() {
     assert!(elapsed >= delay, "{elapsed:?}");
     assert!(elapsed < delay * 2 - Duration::from_millis(50), "the saves went out one after the other: {elapsed:?}");
     assert_eq!(writes.load(Ordering::SeqCst), 1, "the statistics are saved once");
-}
-
-/// Not in Crawlee for JS: the statistics can be saved under another key, such as the
-/// `SDK_CRAWLER_STATISTICS_{id}` of Crawlee for JS 3, and a resumed crawl picks them up there.
-#[tokio::test]
-async fn statistics_can_be_saved_under_another_key() {
-    use crawlee_basic::Statistics;
-
-    let dir = tempfile::tempdir().unwrap();
-    let crawl = |purge_on_start: bool, url: &'static str| {
-        let configuration =
-            Configuration { storage_dir: dir.path().to_owned(), purge_on_start, ..Configuration::default() };
-        async move {
-            let statistics =
-                Arc::new(Statistics::with_id("keyed").with_persist_state_key("SDK_CRAWLER_STATISTICS_keyed"));
-            let crawler = BasicCrawler::builder()
-                .services(Services::from_configuration(configuration))
-                .statistics(statistics.clone())
-                .request_handler(|_ctx: BasicContext| async move { Ok(()) })
-                .build()
-                .unwrap();
-            crawler.run([url]).await.unwrap();
-            statistics
-        }
-    };
-    let store = dir.path().join("key_value_stores/default");
-
-    crawl(true, "https://a.dev/1").await;
-    let saved: Value =
-        serde_json::from_str(&std::fs::read_to_string(store.join("SDK_CRAWLER_STATISTICS_keyed")).unwrap()).unwrap();
-    assert_eq!(saved["requestsSucceeded"], 1);
-    assert!(!store.join("CRAWLEE_CRAWLER_STATISTICS_keyed").exists());
-
-    let resumed = crawl(false, "https://a.dev/2").await;
-    assert_eq!(resumed.requests_succeeded(), 2, "picked up from the other key");
 }
 
 /// Records each `PersistState { is_migrating: true }` with the value of `probe` at that moment.
@@ -3790,9 +3765,23 @@ async fn a_crawler_can_have_its_own_storage_backend_and_configuration() {
     crawler.run(["https://a.dev/1"]).await.unwrap();
 
     assert_eq!(items(&crawler).await.len(), 2);
-    assert_eq!(own.open_dataset(&StorageIdentifier::Default).await.unwrap().get_all::<Value>().await.unwrap().len(), 2);
-    let ambient_items =
-        ambient.open_dataset(&StorageIdentifier::Default).await.unwrap().get_all::<Value>().await.unwrap();
+    assert_eq!(
+        own.open_dataset(&StorageIdentifier::Default)
+            .await
+            .unwrap()
+            .values::<Value>(Default::default())
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    let ambient_items = ambient
+        .open_dataset(&StorageIdentifier::Default)
+        .await
+        .unwrap()
+        .values::<Value>(Default::default())
+        .await
+        .unwrap();
     assert!(ambient_items.is_empty(), "the ambient storage is not used");
 }
 

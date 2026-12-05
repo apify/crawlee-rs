@@ -125,7 +125,7 @@ impl Dataset {
     }
 
     /// Appends already-serialized items.
-    pub async fn push_items(&self, items: Vec<DatasetItem>) -> StorageResult<()> {
+    pub(crate) async fn push_items(&self, items: Vec<DatasetItem>) -> StorageResult<()> {
         self.counters.write.fetch_add(1, Ordering::Relaxed);
         self.backend.push_data(items).await
     }
@@ -142,25 +142,6 @@ impl Dataset {
             desc: page.desc,
             items,
         })
-    }
-
-    /// All items, fetched in pages of [`DATASET_ITERATORS_DEFAULT_LIMIT`].
-    pub async fn get_all<T: DeserializeOwned>(&self) -> StorageResult<Vec<T>> {
-        let mut out = Vec::new();
-        loop {
-            let page: DatasetPage<T> = self
-                .get_data(DatasetListOptions {
-                    offset: out.len(),
-                    limit: Some(DATASET_ITERATORS_DEFAULT_LIMIT),
-                    ..Default::default()
-                })
-                .await?;
-            let received = page.items.len();
-            out.extend(page.items);
-            if received < DATASET_ITERATORS_DEFAULT_LIMIT || out.len() >= page.total {
-                return Ok(out);
-            }
-        }
     }
 
     /// Calls `f` with every item from `options.offset` on, and its index. As in JS
@@ -717,7 +698,7 @@ mod tests {
         dataset.push_data(&Item { title: "a".into() }).await.unwrap();
         dataset.push_data(&json!([{ "title": "b" }, { "title": "c" }])).await.unwrap();
 
-        let all: Vec<Item> = dataset.get_all().await.unwrap();
+        let all: Vec<Item> = dataset.values(Default::default()).await.unwrap();
         assert_eq!(all.iter().map(|i| i.title.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
 
         let page: DatasetPage<Item> = dataset
@@ -764,13 +745,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_all_reads_pages_of_ten_thousand_items() {
+    async fn values_reads_pages_of_ten_thousand_items() {
         let storage = MemoryStorageBackend::new();
         let (dataset, backend) = recording(&storage).await;
         let items: Vec<_> = (0..10_001).map(|i| json!({ "i": i })).collect();
         dataset.push_data(&items).await.unwrap();
 
-        assert_eq!(dataset.get_all::<serde_json::Value>().await.unwrap().len(), 10_001);
+        assert_eq!(dataset.values::<serde_json::Value>(Default::default()).await.unwrap().len(), 10_001);
         let limits: Vec<_> = backend.calls.lock().iter().map(|call| (call.offset, call.limit)).collect();
         assert_eq!(limits, [(0, Some(10_000)), (10_000, Some(10_000))]);
     }
@@ -781,7 +762,7 @@ mod tests {
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
         dataset.push_data(&json!([{ "a": 1 }, { "a": 2 }])).await.unwrap();
         dataset.clone().push_data(&json!({ "a": 3 })).await.unwrap();
-        dataset.get_all::<serde_json::Value>().await.unwrap();
+        dataset.values::<serde_json::Value>(Default::default()).await.unwrap();
         assert_eq!(dataset.stats(), DatasetStats { read_count: 1, write_count: 2 });
     }
 

@@ -2,15 +2,14 @@
 //! on every [`Event::PersistState`](crate::events::Event::PersistState). It is the counterpart
 //! of `RecoverableState` in Crawlee for JS.
 //!
-//! Unlike in JS, a record equal to the one last saved (or restored) is not written again, and the
-//! state can also be saved on an interval of its own ([`RecoverableState::persist_every`]).
+//! Unlike in JS, a record equal to the one last saved (or restored) is not written again.
 //!
 //! The state itself lives in a type implementing [`PersistedState`], which decides what the record
 //! looks like. For plain serde types, [`SerdeState`] does that. The statistics and the session
 //! pool implement it themselves, so their records keep the exact shape Crawlee for JS writes.
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -161,8 +160,6 @@ struct Inner<S> {
     saved: tokio::sync::Mutex<Option<Record>>,
     /// The time limit of one load or save (`persistenceTimeoutMillis`).
     timeout: Mutex<Duration>,
-    interval: Mutex<Option<Duration>>,
-    ticker: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 /// State saved under `key` in a key-value store (the default one unless set otherwise).
@@ -210,18 +207,8 @@ impl<S: PersistedState> RecoverableState<S> {
                 loaded: AtomicBool::new(false),
                 saved: tokio::sync::Mutex::new(None),
                 timeout: Mutex::new(PERSISTENCE_TIMEOUT),
-                interval: Mutex::new(None),
-                ticker: Mutex::new(None),
             }),
         }
-    }
-
-    /// Also saves the state every `interval` from [`initialize`](Self::initialize) until
-    /// [`teardown`](Self::teardown), when it changed: for state that should not wait for the next
-    /// `PersistState` event (every 60 s by default).
-    pub fn persist_every(self, interval: Duration) -> Self {
-        *self.inner.interval.lock() = Some(interval);
-        self
     }
 
     /// The time limit of one load or save of the state (`persistenceTimeoutMillis`, 60 s).
@@ -304,11 +291,6 @@ impl<S: PersistedState> RecoverableState<S> {
             async move { this.persist_quietly().await }
         });
         *self.inner.listener.lock() = Some(id);
-        let interval = *self.inner.interval.lock();
-        if let Some(interval) = interval {
-            let inner = Arc::downgrade(&self.inner);
-            *self.inner.ticker.lock() = Some(tokio::spawn(persist_periodically(inner, interval)));
-        }
         // As in JS, a record that cannot be restored fails the initialization, leaving the state
         // initialized (and saved on events) with its default value.
         match invalid {
@@ -322,9 +304,6 @@ impl<S: PersistedState> RecoverableState<S> {
         self.inner.initialized.store(false, Ordering::Release);
         if let Some(id) = self.inner.listener.lock().take() {
             self.inner.services.events.off(id);
-        }
-        if let Some(ticker) = self.inner.ticker.lock().take() {
-            ticker.abort();
         }
         self.persist_quietly().await;
     }
@@ -397,15 +376,6 @@ impl<S: PersistedState> RecoverableState<S> {
             )
             .into(),
         )
-    }
-}
-
-/// Saves the state every `interval` while it exists.
-async fn persist_periodically<S: PersistedState>(inner: Weak<Inner<S>>, interval: Duration) {
-    loop {
-        tokio::time::sleep(interval).await;
-        let Some(inner) = inner.upgrade() else { return };
-        RecoverableState { inner }.persist_quietly().await;
     }
 }
 
@@ -721,32 +691,6 @@ mod tests {
         restored.reset_store().await.unwrap();
         restored.persist().await.unwrap();
         assert_eq!(counting.writes.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn saves_on_an_interval_when_the_state_changed() {
-        let services = Services::in_memory();
-        let (state, counting) = counted_state(&services).await;
-        let state = state.persist_every(Duration::from_secs(5));
-        state.initialize().await.unwrap();
-        let writes = || counting.writes.load(Ordering::SeqCst);
-
-        tokio::time::sleep(Duration::from_secs(25)).await;
-        assert_eq!(writes(), 0, "the initial state is not written");
-
-        state.state().lock().count = 1;
-        tokio::time::sleep(Duration::from_secs(5)).await;
-        assert_eq!(writes(), 1);
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        assert_eq!(writes(), 1, "unchanged");
-        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 1 }));
-
-        // The interval stops with the events.
-        state.teardown().await;
-        state.state().lock().count = 2;
-        tokio::time::sleep(Duration::from_secs(20)).await;
-        assert_eq!(writes(), 1);
     }
 
     #[tokio::test]
