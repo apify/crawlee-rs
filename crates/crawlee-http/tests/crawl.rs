@@ -541,9 +541,9 @@ async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strateg
     // As in JS, the enqueue strategy is checked last, after the blocked-page check: a block is
     // retried with another session, which may not be redirected out of scope.
     let (addr, hits) = serve().await;
-    let options = crawlee_http::HttpCrawlerOptions { retry_on_blocked: true, ..Default::default() };
-    let crawler = HtmlCrawler::builder_with_options(options)
+    let crawler = HtmlCrawler::builder()
         .services(Services::in_memory())
+        .retry_on_blocked(true)
         .max_request_retries(1)
         .request_handler(|_ctx: HtmlContext| async move { Ok(()) })
         .build()

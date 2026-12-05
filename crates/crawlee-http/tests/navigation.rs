@@ -15,9 +15,9 @@ use bytes::Bytes;
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 
-use crawlee_basic::{BasicContext, ProxyInfo, ProxySource};
+use crawlee_basic::{BasicContext, BasicCrawlerBuilder, ProxyInfo, ProxySource};
 use crawlee_core::Services;
-use crawlee_http::{HttpContext, HttpCrawler, HttpCrawlerOptions, PostNavigationContext};
+use crawlee_http::{HttpContext, HttpCrawler, HttpCrawlerOptions, HttpPipeline, PostNavigationContext};
 use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, SendOptions};
 
 /// A body that sends a first chunk and then never ends.
@@ -102,9 +102,18 @@ async fn serve(hits: Arc<AtomicUsize>) -> SocketAddr {
 /// Runs an `HttpCrawler` over `paths` and returns the error messages of the failed requests, by
 /// URL path, with the number of requests the server got.
 async fn crawl(options: HttpCrawlerOptions, retries: u32, paths: &[&str]) -> (Vec<(String, Vec<String>)>, usize) {
+    crawl_with(options, |builder| builder, retries, paths).await
+}
+
+async fn crawl_with(
+    options: HttpCrawlerOptions,
+    configure: impl FnOnce(BasicCrawlerBuilder<HttpPipeline>) -> BasicCrawlerBuilder<HttpPipeline>,
+    retries: u32,
+    paths: &[&str],
+) -> (Vec<(String, Vec<String>)>, usize) {
     let hits = Arc::new(AtomicUsize::new(0));
     let addr = serve(hits.clone()).await;
-    let crawler = HttpCrawler::builder_with_options(options)
+    let crawler = configure(HttpCrawler::builder_with_options(options))
         .services(Services::in_memory())
         .max_request_retries(retries)
         .request_handler(|_ctx: HttpContext| async move { Ok(()) })
@@ -144,7 +153,9 @@ fn defaults_are_those_of_crawlee_for_js() {
     let options = HttpCrawlerOptions::default();
     assert_eq!(options.navigation_timeout, Duration::from_secs(30));
     assert!(!options.ignore_tls_errors, "TLS certificates are verified by default");
-    assert!(!options.retry_on_blocked);
+    let basic = crawlee_basic::CrawlerOptions::default();
+    assert!(!basic.retry_on_blocked);
+    assert_eq!(basic.blocked_status_codes, [401, 403, 429]);
 }
 
 /// `abortDownloadOfBody`: an unsupported type fails from the headers, without waiting for the
@@ -189,13 +200,13 @@ async fn loaded_url_is_set_right_after_the_navigation() {
     let addr = serve(hits).await;
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let (in_hook, in_failed) = (seen.clone(), seen.clone());
-    let options = HttpCrawlerOptions { additional_http_error_status_codes: vec![404], ..options() }
-        .post_navigation_hook(move |ctx: PostNavigationContext| {
-            in_hook.lock().push(("hook", ctx.request().loaded_url.clone()));
-            async move { Ok(ctx) }
-        });
+    let options = options().post_navigation_hook(move |ctx: PostNavigationContext| {
+        in_hook.lock().push(("hook", ctx.request().loaded_url.clone()));
+        async move { Ok(ctx) }
+    });
     let crawler = HttpCrawler::builder_with_options(options)
         .services(Services::in_memory())
+        .additional_http_error_status_codes([404])
         .max_request_retries(0)
         .request_handler(|_ctx: HttpContext| async move { Ok(()) })
         .failed_request_handler(move |ctx: BasicContext, _err: Arc<anyhow::Error>| {
@@ -223,8 +234,8 @@ async fn an_unsupported_charset_fails_the_request() {
 /// A JSON error body gives the message, also for a status the user made an error.
 #[tokio::test]
 async fn json_error_messages_come_before_user_error_codes() {
-    let options = HttpCrawlerOptions { additional_http_error_status_codes: vec![404], ..options() };
-    let (failed, _) = crawl(options, 0, &["/json-404"]).await;
+    let (failed, _) =
+        crawl_with(options(), |builder| builder.additional_http_error_status_codes([404]), 0, &["/json-404"]).await;
     assert_eq!(failed[0].1, ["404 - nope"]);
 }
 
@@ -232,8 +243,8 @@ async fn json_error_messages_come_before_user_error_codes() {
 /// and is retried.
 #[tokio::test]
 async fn retry_on_blocked_checks_the_content_and_the_status() {
-    let options = HttpCrawlerOptions { retry_on_blocked: true, ..options() };
-    let (failed, hits) = crawl(options, 1, &["/incapsula", "/forbidden", "/ok"]).await;
+    let (failed, hits) =
+        crawl_with(options(), |builder| builder.retry_on_blocked(true), 1, &["/incapsula", "/forbidden", "/ok"]).await;
     assert_eq!(hits, 5, "both blocked pages retried once");
     assert_eq!(
         failed,
@@ -251,8 +262,8 @@ async fn retry_on_blocked_checks_the_content_and_the_status() {
 /// page that loads the AWS WAF scripts and embeds their containers in a form.
 #[tokio::test]
 async fn retry_on_blocked_detects_the_aws_waf_challenge_and_captcha() {
-    let options = HttpCrawlerOptions { retry_on_blocked: true, ..options() };
-    let (failed, hits) = crawl(options, 0, &["/aws-waf-challenge", "/aws-waf-captcha", "/aws-waf-integration"]).await;
+    let paths = ["/aws-waf-challenge", "/aws-waf-captcha", "/aws-waf-integration"];
+    let (failed, hits) = crawl_with(options(), |builder| builder.retry_on_blocked(true), 0, &paths).await;
     assert_eq!(hits, 3);
     let selectors: Vec<(String, String)> =
         failed.into_iter().map(|(path, errors)| (path, errors[0].rsplit('>').next().unwrap().to_owned())).collect();

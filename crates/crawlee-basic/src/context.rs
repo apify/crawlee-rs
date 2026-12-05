@@ -59,6 +59,8 @@ pub struct CrawlerShared {
     pub(crate) robots: Option<RobotsCache>,
     /// Domains already warned about (unpaced 429s and crawl delays), and messages logged once.
     pub(crate) warned: Mutex<std::collections::HashSet<String>>,
+    /// The status-code settings of the crawler.
+    pub status_codes: crate::crawler::StatusCodeOptions,
 }
 
 fn hostname_of(url: &str) -> String {
@@ -459,6 +461,12 @@ impl BasicContext {
 
     pub fn statistics(&self) -> &Arc<dyn StatisticsRecorder> {
         &self.scope.shared.statistics
+    }
+
+    /// The status-code settings of the crawler (`blockedStatusCodes`, `retryOnBlocked`,
+    /// `ignoreHttpErrorStatusCodes` and `additionalHttpErrorStatusCodes`).
+    pub fn status_codes(&self) -> &crate::crawler::StatusCodeOptions {
+        &self.scope.shared.status_codes
     }
 
     pub fn http_client(&self) -> &Arc<dyn HttpClient> {

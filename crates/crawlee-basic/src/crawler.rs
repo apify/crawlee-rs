@@ -236,6 +236,68 @@ pub struct CrawlerOptions {
     /// Whether the storage writes of a request handler are applied only when it succeeds, and how
     /// requests it adds are treated (`transactionalStorage`).
     pub transactional_storage: TransactionalStorage,
+    /// Status codes that mean the session got blocked (`blockedStatusCodes`, default
+    /// [`BLOCKED_STATUS_CODES`](crate::BLOCKED_STATUS_CODES)). Only the HTTP and browser crawlers
+    /// look at responses; a plain `BasicCrawler` ignores this, as in JS.
+    pub blocked_status_codes: Vec<u16>,
+    /// Retire the session and retry when the page looks blocked (`retryOnBlocked`, default
+    /// `false`). Only the HTTP and browser crawlers detect blocking.
+    pub retry_on_blocked: bool,
+    /// Status codes of 500 and above that do not fail the request (`ignoreHttpErrorStatusCodes`).
+    pub ignore_http_error_status_codes: Vec<u16>,
+    /// Status codes that fail the request although they are below 500
+    /// (`additionalHttpErrorStatusCodes`).
+    pub additional_http_error_status_codes: Vec<u16>,
+}
+
+/// The status-code settings of a crawler, as the pipeline of an HTTP or browser crawler reads
+/// them from [`BasicContext::status_codes`](crate::BasicContext::status_codes).
+#[derive(Clone, Debug)]
+pub struct StatusCodeOptions {
+    pub blocked_status_codes: Vec<u16>,
+    pub retry_on_blocked: bool,
+    pub ignore_http_error_status_codes: Vec<u16>,
+    pub additional_http_error_status_codes: Vec<u16>,
+}
+
+impl Default for StatusCodeOptions {
+    fn default() -> Self {
+        StatusCodeOptions::from_options(&CrawlerOptions::default())
+    }
+}
+
+impl StatusCodeOptions {
+    fn from_options(options: &CrawlerOptions) -> Self {
+        StatusCodeOptions {
+            blocked_status_codes: options.blocked_status_codes.clone(),
+            retry_on_blocked: options.retry_on_blocked,
+            ignore_http_error_status_codes: options.ignore_http_error_status_codes.clone(),
+            additional_http_error_status_codes: options.additional_http_error_status_codes.clone(),
+        }
+    }
+
+    /// Whether the status fails the request: 500 and above unless ignored, and the additional
+    /// ones (`isErrorStatusCode`).
+    pub fn is_error_status_code(&self, status: u16) -> bool {
+        (status >= 500 && !self.ignore_http_error_status_codes.contains(&status))
+            || self.additional_http_error_status_codes.contains(&status)
+    }
+
+    /// Whether the status is one of the blocked status codes.
+    pub fn is_blocked_status_code(&self, status: u16) -> bool {
+        self.blocked_status_codes.contains(&status)
+    }
+
+    /// A `SessionError` for a blocked status code, unless `retry_on_blocked` is set, which checks
+    /// the page instead (`throwOnBlockedRequest`).
+    pub fn throw_on_blocked_request(&self, status: u16) -> Result<(), crawlee_core::errors::SessionError> {
+        if !self.retry_on_blocked && self.is_blocked_status_code(status) {
+            return Err(crawlee_core::errors::SessionError::new(format!(
+                "Request blocked - received {status} status code."
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// The storage writes of request handlers (`transactionalStorage`).
@@ -299,6 +361,10 @@ impl Default for CrawlerOptions {
             same_domain_delay: Duration::ZERO,
             keep_alive: false,
             transactional_storage: TransactionalStorage::default(),
+            blocked_status_codes: crate::BLOCKED_STATUS_CODES.to_vec(),
+            retry_on_blocked: false,
+            ignore_http_error_status_codes: Vec::new(),
+            additional_http_error_status_codes: Vec::new(),
         }
     }
 }
@@ -715,6 +781,30 @@ where
         self
     }
 
+    /// See [`CrawlerOptions::blocked_status_codes`].
+    pub fn blocked_status_codes(mut self, codes: impl IntoIterator<Item = u16>) -> Self {
+        self.options.blocked_status_codes = codes.into_iter().collect();
+        self
+    }
+
+    /// See [`CrawlerOptions::retry_on_blocked`].
+    pub fn retry_on_blocked(mut self, retry_on_blocked: bool) -> Self {
+        self.options.retry_on_blocked = retry_on_blocked;
+        self
+    }
+
+    /// See [`CrawlerOptions::ignore_http_error_status_codes`].
+    pub fn ignore_http_error_status_codes(mut self, codes: impl IntoIterator<Item = u16>) -> Self {
+        self.options.ignore_http_error_status_codes = codes.into_iter().collect();
+        self
+    }
+
+    /// See [`CrawlerOptions::additional_http_error_status_codes`].
+    pub fn additional_http_error_status_codes(mut self, codes: impl IntoIterator<Item = u16>) -> Self {
+        self.options.additional_http_error_status_codes = codes.into_iter().collect();
+        self
+    }
+
     /// See [`CrawlerOptions::id`].
     pub fn id(mut self, id: impl Into<String>) -> Self {
         self.options.id = Some(id.into());
@@ -982,6 +1072,7 @@ where
                         .clone()
                         .map(|user_agent| RobotsCache::new(user_agent).with_sessions(inner.sessions.clone())),
                     warned: Default::default(),
+                    status_codes: StatusCodeOptions::from_options(&inner.options),
                 }))
             })
             .await

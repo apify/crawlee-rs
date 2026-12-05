@@ -26,8 +26,8 @@ pub use crate::autoscaling::{
 pub use crate::context::{BasicContext, CleanupFailure, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, HttpUrlListFetcher,
-    SetStatusMessageOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode, StorageWritePolicy,
-    TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
+    SetStatusMessageOptions, StatusCodeOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode,
+    StorageWritePolicy, TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
 };
 pub use crate::enqueue::{
     CrawlerAddRequestsOptions, EnqueueLinksOptions, RequestTransform, SkipReason, SkippedRequest,
