@@ -847,7 +847,7 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
 
 #[tokio::test]
 async fn typed_routes_check_user_data_when_requests_are_added() {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Detail {
         #[allow(dead_code)]
         sku: u32,
@@ -897,7 +897,7 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
 /// checked.
 #[tokio::test]
 async fn a_typed_default_route_checks_requests_without_a_route() {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Listing {
         page: u32,
     }
@@ -1118,7 +1118,7 @@ async fn critical_errors_and_missing_routes_stop_the_crawl() {
 /// after the crawler is built (`crawler.router.addHandler()` in JS), typed ones included.
 #[tokio::test]
 async fn the_default_router_takes_routes_after_the_crawler_is_built() {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Detail {
         id: u32,
     }
@@ -1144,7 +1144,7 @@ async fn the_default_router_takes_routes_after_the_crawler_is_built() {
 
 #[tokio::test]
 async fn router_dispatches_by_label_and_enqueues_deeper() {
-    #[derive(serde::Deserialize)]
+    #[derive(serde::Deserialize, serde::Serialize)]
     struct Detail {
         id: u32,
     }
@@ -4153,4 +4153,57 @@ async fn a_finished_run_leaves_the_event_manager_running() {
     let after_run = persisted.load(Ordering::SeqCst);
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(persisted.load(Ordering::SeqCst) > after_run, "still emitted periodically");
+}
+
+/// An empty `include` fails the call, as JS's options validation does; no `include` filters
+/// nothing.
+#[tokio::test]
+async fn an_empty_include_is_rejected() {
+    let crawler = noop_crawler().build().unwrap();
+    let options = crawlee_basic::CrawlerAddRequestsOptions { include: Some(Vec::new()), ..Default::default() };
+    let err = crawler.add_requests_with_options(["https://a.dev/"], options).await.unwrap_err();
+    assert_eq!(err.to_string(), "Too small: expected array to have >=1 items at `include` in `EnqueueUrlsOptions`");
+    let added = crawler.add_requests(["https://a.dev/"]).await.unwrap();
+    assert_eq!(added.added_requests.len(), 1);
+}
+
+/// The parsed `user_data` of a typed route replaces what was added, its label kept, so the queue
+/// holds the coerced values (`validateUserData`): defaults filled in, unknown fields dropped.
+#[tokio::test]
+async fn typed_routes_store_the_parsed_user_data() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Detail {
+        sku: u32,
+        #[serde(default = "usd")]
+        currency: String,
+    }
+    fn usd() -> String {
+        "USD".to_owned()
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::<BasicContext>::new();
+    let handled = seen.clone();
+    router.add_typed_handler("DETAIL", move |ctx: BasicContext, detail: Detail| {
+        let handled = handled.clone();
+        async move {
+            handled.lock().push((detail.currency, Value::Object(ctx.request().user_data.clone())));
+            Ok(())
+        }
+    });
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
+    let request = Request::builder("https://a.dev/1")
+        .label("DETAIL")
+        .user_data(&json!({ "sku": 7, "stray": true }))
+        .unwrap()
+        .build()
+        .unwrap();
+    crawler.add_requests([request]).await.unwrap();
+    let queued = crawler.request_manager().await.unwrap().fetch_next_request().await.unwrap().unwrap();
+    let parsed = json!({ "sku": 7, "currency": "USD", "label": "DETAIL" });
+    assert_eq!(Value::Object(queued.user_data.clone()), parsed);
+    crawler.request_manager().await.unwrap().reclaim_request(&queued, false).await.unwrap();
+
+    crawler.run(Vec::<String>::new()).await.unwrap();
+    assert_eq!(*seen.lock(), [("USD".to_owned(), parsed)]);
 }

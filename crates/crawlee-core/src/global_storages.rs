@@ -14,17 +14,8 @@ pub mod dataset {
     use crate::Services;
     use crate::errors::StorageResult;
     use crate::storage::backend::{DatasetListOptions, StorageIdentifier, StorageRef};
-    use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetPage};
-
-    /// Options of [`export_to_json`] and [`export_to_csv`] (`DatasetExportToOptions` in JS).
-    #[derive(Clone, Debug, Default, PartialEq, Eq)]
-    pub struct DatasetExportToOptions {
-        /// The dataset to export (`fromDataset`); the default one by default.
-        pub from_dataset: StorageIdentifier,
-        /// The key-value store to save the export in (`toKVS`); the default one by default.
-        pub to_key_value_store: StorageIdentifier,
-        pub export: DatasetExportOptions,
-    }
+    pub use crate::storage::dataset::DatasetExportToOptions;
+    use crate::storage::dataset::{Dataset, DatasetPage};
 
     /// Opens a dataset of the global services (`Dataset.open()`).
     pub async fn open(id: impl Into<StorageRef>) -> StorageResult<Dataset> {
@@ -43,20 +34,12 @@ pub mod dataset {
 
     /// Saves the items of a dataset as one JSON record under `key` (`Dataset.exportToJSON()`).
     pub async fn export_to_json(key: &str, options: DatasetExportToOptions) -> StorageResult<Vec<Value>> {
-        let (dataset, store) = endpoints(&options).await?;
-        dataset.export_to_json(key, &store, options.export).await
+        open(&options.from_dataset).await?.export_to_json(key, options).await
     }
 
     /// Saves the items of a dataset as one CSV record under `key` (`Dataset.exportToCSV()`).
     pub async fn export_to_csv(key: &str, options: DatasetExportToOptions) -> StorageResult<Vec<Value>> {
-        let (dataset, store) = endpoints(&options).await?;
-        dataset.export_to_csv(key, &store, options.export).await
-    }
-
-    async fn endpoints(options: &DatasetExportToOptions) -> StorageResult<(Dataset, crate::KeyValueStore)> {
-        let dataset = open(&options.from_dataset).await?;
-        let store = Services::global().open_key_value_store(&options.to_key_value_store).await?;
-        Ok((dataset, store))
+        open(&options.from_dataset).await?.export_to_csv(key, options).await
     }
 }
 

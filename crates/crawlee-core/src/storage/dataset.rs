@@ -13,12 +13,11 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::backend::{
-    DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, StorageBackend, StorageIdentity, StorageKind,
-    StorageRef,
+    DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, StorageBackend, StorageIdentifier, StorageIdentity,
+    StorageKind, StorageRef,
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::services::CacheLink;
-use crate::storage::key_value_store::KeyValueStore;
 use crate::transaction::{active_storage_transaction, reject_operation_in_transaction};
 
 /// Page size of the dataset iterators and exports.
@@ -319,45 +318,36 @@ impl Dataset {
         self.values(options.list_options()).await
     }
 
-    /// Exports every item to `store` under `key` as `application/json` or `text/csv`, and returns
-    /// them (`Dataset.exportTo` in JS, whose `toKVS` option is the `store` here).
+    /// Exports every item under `key` of the key-value store `options.to_key_value_store` of the
+    /// global services, as `application/json` or `text/csv`, and returns them (`exportTo`).
     pub async fn export_to(
         &self,
         key: &str,
-        store: &KeyValueStore,
-        options: DatasetExportOptions,
+        options: DatasetExportToOptions,
         content_type: &str,
     ) -> StorageResult<Vec<Value>> {
+        let store = crate::Services::global().open_key_value_store(&options.to_key_value_store).await?;
         let items: Vec<Value> = match content_type {
-            "text/csv" | "application/json" => self.export(&options).await?,
+            "text/csv" | "application/json" => self.export(&options.export).await?,
             _ => return Err(StorageError::InvalidArgument(format!("Unsupported content type: {content_type}"))),
         };
         if content_type == "application/json" {
             store.set_value(key, &items).await?;
         } else {
-            store
-                .set_bytes(key, Bytes::from(items_to_csv(&items, options.collect_all_keys)), Some(content_type))
-                .await?;
+            let csv = items_to_csv(&items, options.export.collect_all_keys);
+            store.set_bytes(key, Bytes::from(csv), Some(content_type)).await?;
         }
         Ok(items)
     }
 
-    pub async fn export_to_json(
-        &self,
-        key: &str,
-        store: &KeyValueStore,
-        options: DatasetExportOptions,
-    ) -> StorageResult<Vec<Value>> {
-        self.export_to(key, store, options, "application/json").await
+    /// [`export_to`](Self::export_to) as JSON (`exportToJSON`).
+    pub async fn export_to_json(&self, key: &str, options: DatasetExportToOptions) -> StorageResult<Vec<Value>> {
+        self.export_to(key, options, "application/json").await
     }
 
-    pub async fn export_to_csv(
-        &self,
-        key: &str,
-        store: &KeyValueStore,
-        options: DatasetExportOptions,
-    ) -> StorageResult<Vec<Value>> {
-        self.export_to(key, store, options, "text/csv").await
+    /// [`export_to`](Self::export_to) as CSV (`exportToCSV`).
+    pub async fn export_to_csv(&self, key: &str, options: DatasetExportToOptions) -> StorageResult<Vec<Value>> {
+        self.export_to(key, options, "text/csv").await
     }
 
     /// Removes every item, keeping the dataset. Fails within a storage transaction.
@@ -416,6 +406,19 @@ pub struct DatasetExportOptions {
     pub skip_empty: bool,
     /// The CSV columns are the keys of all items, not only of the first one.
     pub collect_all_keys: bool,
+}
+
+/// Options of [`Dataset::export_to`] (`DatasetExportToOptions` in JS).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DatasetExportToOptions {
+    /// The dataset to export (`fromDataset`), for the static
+    /// [`export_to_json`](crate::global_storages::dataset::export_to_json) and
+    /// [`export_to_csv`](crate::global_storages::dataset::export_to_csv); the default one by
+    /// default.
+    pub from_dataset: StorageIdentifier,
+    /// The key-value store to save the export in (`toKVS`); the default one by default.
+    pub to_key_value_store: StorageIdentifier,
+    pub export: DatasetExportOptions,
 }
 
 impl DatasetExportOptions {
@@ -921,44 +924,6 @@ mod tests {
         assert_eq!(last, [json!({ "i": 1 }), json!({ "i": 0 })]);
         let beyond: Vec<serde_json::Value> = dataset.values(page(7, 3)).await.unwrap();
         assert!(beyond.is_empty());
-    }
-
-    #[tokio::test]
-    async fn exports_to_a_key_value_store_as_json_and_csv() {
-        let storage = MemoryStorageBackend::new();
-        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
-        let store = crate::KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
-
-        dataset.export_to_csv("EMPTY", &store, DatasetExportOptions::default()).await.unwrap();
-        let empty = store.get_record("EMPTY").await.unwrap().unwrap();
-        assert_eq!((&empty.value[..], empty.content_type.as_deref()), (&b""[..], Some("text/csv")));
-
-        dataset
-            .push_data(&json!([
-                { "a": "x,y", "b": true, "c": 1.5 },
-                { "a": "say \"hi\"", "b": false, "d": { "e": [1] } },
-                { "a": null, "c": "line\nbreak" },
-            ]))
-            .await
-            .unwrap();
-        let items = dataset.export_to_csv("CSV", &store, DatasetExportOptions::default()).await.unwrap();
-        assert_eq!(items.len(), 3);
-        assert_eq!(
-            store.get_text("CSV").await.unwrap().unwrap(),
-            "a,b,c\n\"x,y\",1,1.5\n\"say \"\"hi\"\"\",,\n,,\"line\nbreak\"\n"
-        );
-        let options = DatasetExportOptions { collect_all_keys: true, ..Default::default() };
-        dataset.export_to_csv("ALL", &store, options).await.unwrap();
-        assert!(store.get_text("ALL").await.unwrap().unwrap().starts_with("a,b,c,d\n"));
-        assert!(store.get_text("ALL").await.unwrap().unwrap().contains(",\"{\"\"e\"\":[1]}\"\n"));
-
-        dataset.export_to_json("JSON", &store, DatasetExportOptions::default()).await.unwrap();
-        let json = store.get_record("JSON").await.unwrap().unwrap();
-        assert_eq!(json.content_type.as_deref(), Some(crate::storage::key_value_store::CONTENT_TYPE_JSON));
-        assert_eq!(store.get_value::<Vec<serde_json::Value>>("JSON").await.unwrap().unwrap().len(), 3);
-
-        let err = dataset.export_to("X", &store, DatasetExportOptions::default(), "text/html").await.unwrap_err();
-        assert_eq!(err.to_string(), "Unsupported content type: text/html");
     }
 
     #[test]

@@ -6,7 +6,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::RwLock;
+use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde_json::Value;
 
 use crawlee_core::Request;
 use crawlee_core::errors::RequestValidationError;
@@ -17,8 +19,34 @@ use crate::handler::{BoxFuture, RequestHandler};
 
 type Route<C> = Arc<dyn RequestHandler<C>>;
 type Middleware<C> = Arc<dyn Fn(C) -> BoxFuture<anyhow::Result<C>> + Send + Sync>;
-/// Checks the `user_data` of a request against a typed route; the error says what is wrong.
-type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
+/// Checks the `user_data` of a request against a typed route and replaces it with the parsed
+/// value; the error says what is wrong.
+type RouteValidator = Arc<dyn Fn(&mut Request) -> Result<(), String> + Send + Sync>;
+
+/// Parses the `user_data` of `request` into `T` and replaces it with the parsed value, its
+/// `label` kept (`validateUserData`). As in JS, `label` is left out of what is parsed, unless `T`
+/// asks for it.
+fn coerce_user_data<T: Serialize + DeserializeOwned>(request: &mut Request) -> Result<T, String> {
+    let label = request.user_data.get("label").cloned();
+    let mut rest = request.user_data.clone();
+    rest.remove("label");
+    let parsed = match T::deserialize(Value::Object(rest)) {
+        Ok(parsed) => parsed,
+        Err(err) if label.is_some() && err.to_string().contains("`label`") => {
+            T::deserialize(Value::Object(request.user_data.clone())).map_err(|err| err.to_string())?
+        }
+        Err(err) => return Err(err.to_string()),
+    };
+    let Value::Object(mut user_data) = serde_json::to_value(&parsed).map_err(|err| err.to_string())? else {
+        return Err("the parsed user data is not an object".to_owned());
+    };
+    match label {
+        Some(label) => user_data.insert("label".to_owned(), label),
+        None => user_data.remove("label"),
+    };
+    request.user_data = user_data;
+    Ok(parsed)
+}
 
 /// Dispatches requests to handlers by label, falling back to the default handler.
 ///
@@ -30,9 +58,9 @@ type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 ///
 /// ```
 /// use crawlee_basic::{BasicContext, Router};
-/// use serde::Deserialize;
+/// use serde::{Deserialize, Serialize};
 ///
-/// #[derive(Deserialize)]
+/// #[derive(Deserialize, Serialize)]
 /// struct Detail {
 ///     category: String,
 /// }
@@ -147,30 +175,30 @@ impl<C: CrawlingContext> Router<C> {
     /// route with a schema in Crawlee for JS. A request whose data does not deserialize fails with
     /// a [`RequestValidationError`], not retried: when it is added to the crawler (by
     /// `add_requests`, `run` or `enqueue_links` of the crawler or a context), and else when it is
-    /// handled.
+    /// handled. The `user_data` of the request is replaced with `T` serialized, its `label` kept,
+    /// so the queue holds (and the handler sees) the parsed values, defaults filled in.
     pub fn add_typed_handler<T, F, Fut>(&self, label: impl Into<String>, handler: F) -> &Self
     where
-        T: DeserializeOwned + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + 'static,
         F: Fn(C, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let label = label.into();
         let route_label = label.clone();
         let handler = Arc::new(handler);
-        self.add_handler(label.clone(), move |ctx: C| {
+        self.add_handler(label.clone(), move |mut ctx: C| {
             let handler = handler.clone();
-            let parsed = ctx.basic().request().user_data_as::<T>();
+            let parsed = coerce_user_data::<T>(ctx.basic_mut().request_mut());
             let route_label = route_label.clone();
             async move {
-                let data =
-                    parsed.map_err(|err| RequestValidationError { label: route_label, issues: err.to_string() })?;
+                let data = parsed.map_err(|issues| RequestValidationError { label: route_label, issues })?;
                 handler(ctx, data).await
             }
         });
-        self.inner.write().validators.insert(
-            label,
-            Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())),
-        );
+        self.inner
+            .write()
+            .validators
+            .insert(label, Arc::new(|request: &mut Request| coerce_user_data::<T>(request).map(drop)));
         self
     }
 
@@ -183,23 +211,23 @@ impl<C: CrawlingContext> Router<C> {
     /// If there already is a default route, as Crawlee for JS throws.
     pub fn add_typed_default_handler<T, F, Fut>(&self, handler: F) -> &Self
     where
-        T: DeserializeOwned + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + 'static,
         F: Fn(C, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
         let handler = Arc::new(handler);
-        self.add_default_handler(move |ctx: C| {
+        self.add_default_handler(move |mut ctx: C| {
             let handler = handler.clone();
-            let request = ctx.basic().request();
-            let parsed = request.user_data_as::<T>();
+            let request = ctx.basic_mut().request_mut();
             let label = request.label().unwrap_or("undefined").to_owned();
+            let parsed = coerce_user_data::<T>(request);
             async move {
-                let data = parsed.map_err(|err| RequestValidationError { label, issues: err.to_string() })?;
+                let data = parsed.map_err(|issues| RequestValidationError { label, issues })?;
                 handler(ctx, data).await
             }
         });
         self.inner.write().default_validator =
-            Some(Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())));
+            Some(Arc::new(|request: &mut Request| coerce_user_data::<T>(request).map(drop)));
         self
     }
 
@@ -277,8 +305,9 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
     /// later are checked too.
     fn user_data_validator(&self) -> Option<crate::handler::UserDataValidator> {
         let inner = self.inner.clone();
-        Some(Arc::new(move |request: &Request| {
-            let label = request.label();
+        Some(Arc::new(move |request: &mut Request| {
+            let label = request.label().map(str::to_owned);
+            let label = label.as_deref();
             let routes = inner.read();
             let validate = match label {
                 Some(label) if routes.routes.contains_key(label) => routes.validators.get(label),
