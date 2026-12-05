@@ -490,3 +490,39 @@ async fn sitemaps_are_discovered() {
         discover_valid_sitemaps(&[format!("{base}/page/start")], client.as_ref(), &instant).unwrap().collect().await;
     assert!(found.is_empty());
 }
+
+/// When the timeout (or the signal) ends the discovery, the sitemaps robots.txt listed stay, and
+/// the pending probes count as failed, as in JS.
+#[tokio::test]
+async fn an_aborted_discovery_keeps_what_robots_txt_listed() {
+    let app = AxumRouter::new()
+        .route("/robots.txt", get(|| async { "Sitemap: https://cdn.example.test/listed.xml\n" }))
+        .route(
+            "/sitemap.xml",
+            get(|| async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                "<urlset></urlset>"
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = crawlee_http_client::default_client();
+
+    let options = DiscoverSitemapsOptions { timeout: Duration::from_millis(500), ..DiscoverSitemapsOptions::default() };
+    let urls = [format!("{base}/page")];
+    let started = std::time::Instant::now();
+    let found: Vec<String> = discover_valid_sitemaps(&urls, client.as_ref(), &options).unwrap().collect().await;
+    assert_eq!(found, ["https://cdn.example.test/listed.xml"]);
+    assert!(started.elapsed() < Duration::from_secs(5));
+
+    let signal = tokio_util::sync::CancellationToken::new();
+    let options = DiscoverSitemapsOptions { signal: Some(signal.clone()), ..DiscoverSitemapsOptions::default() };
+    let stream = discover_valid_sitemaps(&urls, client.as_ref(), &options).unwrap();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        signal.cancel();
+    });
+    let found: Vec<String> = stream.collect().await;
+    assert_eq!(found, ["https://cdn.example.test/listed.xml"]);
+}

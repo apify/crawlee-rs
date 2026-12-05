@@ -59,6 +59,7 @@ simdutf8 = "0.1"
 sysinfo = { version = "0.38", default-features = false, features = ["system"] }
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio-util = "0.7"
 tracing = "0.1"
 url = "2"
 web_atoms = "0.2"

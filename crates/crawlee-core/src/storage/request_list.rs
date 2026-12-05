@@ -394,6 +394,15 @@ impl RequestList {
         match persisted_requests {
             Some(record) => {
                 for request in deserialize_requests(&record.value)? {
+                    // Through the same check as the sources, as JS's `#addRequest`.
+                    if !crawlee_utils::is_allowed_url_scheme(&request.url) {
+                        tracing::warn!(
+                            "Skipping request list source '{}': {}.",
+                            request.url,
+                            crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
+                        );
+                        continue;
+                    }
                     loader.add(request, true)?;
                 }
             }
@@ -937,6 +946,16 @@ mod tests {
         assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_BINARY));
         let saved: Vec<Value> = crate::serialization::deserialize_array(&record.value).unwrap();
         assert_eq!(saved[1]["uniqueKey"], "http://example.com/3");
+
+        // Saved requests go through the scheme check of the sources, as in JS.
+        let mut tampered = saved.clone();
+        tampered[0]["url"] = Value::from("ftp://example.com/1");
+        let record = crate::serialization::serialize_array(&tampered).unwrap();
+        store.set_bytes("some-key", record.into(), Some(CONTENT_TYPE_BINARY)).await.unwrap();
+        let options =
+            RequestListOptions { persist_requests_key: Some("some-key".into()), ..RequestListOptions::default() };
+        let checked = RequestList::open_with_options(&services, options).await.unwrap();
+        assert_eq!(checked.total_count().await.unwrap(), 3);
 
         // A remote list without a fetcher cannot be read.
         let err = RequestList::open(&services, None, [RequestsFromUrl::new("http://example.com/l")]).await.unwrap_err();
