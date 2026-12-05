@@ -146,8 +146,6 @@ pub enum ProxyConfigurationError {
         #[source]
         source: url::ParseError,
     },
-    #[error("proxy URL '{0}' must use http, https, socks4, socks4a, socks5 or socks5h")]
-    UnsupportedScheme(String),
     #[error("the list of proxy URLs must not be empty")]
     Empty,
 }
@@ -166,11 +164,9 @@ impl ProxyConfiguration {
                 let Some(raw) = entry.proxy_url() else {
                     return Ok(None);
                 };
-                let url = Url::parse(raw)
+                // As JS, any URL that parses: the HTTP client decides which schemes it can use.
+                Url::parse(raw)
                     .map_err(|source| ProxyConfigurationError::InvalidUrl { url: raw.to_owned(), source })?;
-                if !matches!(url.scheme(), "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h") {
-                    return Err(ProxyConfigurationError::UnsupportedScheme(raw.to_owned()));
-                }
                 Ok(Some(raw.to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -305,7 +301,7 @@ mod tests {
         );
         assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p2");
         assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p1");
-        assert!(ProxyConfiguration::new(["ftp://p"]).is_err());
+        assert!(ProxyConfiguration::new(["ftp://p"]).is_ok(), "any scheme, as in JS");
     }
 
     /// The credentials are percent-decoded, as `decodeURIComponent` does in `newProxyInfo` (`+` is
