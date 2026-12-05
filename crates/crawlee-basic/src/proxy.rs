@@ -27,10 +27,6 @@ pub struct ProxyInfo {
     /// The proxy intercepts HTTPS traffic (a man-in-the-middle proxy): TLS certificate errors are
     /// ignored for the session's requests.
     pub ignore_tls_errors: bool,
-    /// Only the session it was made for sends through this URL (for example, the session id is
-    /// part of it). Without a session pool, the crawler then lets the HTTP client drop what it
-    /// keeps for the URL once the attempt is over; shared URLs keep their client and connections.
-    pub session_specific: bool,
 }
 
 impl ProxyInfo {
@@ -44,7 +40,6 @@ impl ProxyInfo {
             password: Some(decode_credential(url.password().unwrap_or_default())),
             url: url.into(),
             ignore_tls_errors: false,
-            session_specific: false,
         }
     }
 
@@ -388,15 +383,5 @@ mod tests {
         assert!(invalid.starts_with("The provided newUrlFunction did not return a valid URL.\nCause: "), "{invalid}");
         assert_eq!(config.new_url().await.unwrap_err().to_string(), "the proxy service is down");
         assert_eq!(calls.load(Ordering::Relaxed), 4);
-    }
-
-    /// The URLs of a `ProxyConfiguration` are shared by many sessions: the crawler must not drop
-    /// their clients after an attempt.
-    #[test]
-    fn configured_proxies_are_not_session_specific() {
-        let config = ProxyConfiguration::new(["http://p1:8000"]).unwrap();
-        let info = config.new_proxy_info(None).unwrap();
-        assert!(!info.session_specific);
-        assert!(!info.ignore_tls_errors);
     }
 }

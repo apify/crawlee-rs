@@ -174,7 +174,6 @@ Things crawlee-rs has that Crawlee for JS does not, kept because they are worth 
 | Extra | What it does | Why keep it |
 |---|---|---|
 | `SessionPool::new(options, proxies)` | Builds a pool that is not tied to a crawler, with the proxy source its sessions take their proxies from | Several crawlers can share one pool; JS gets the proxy configuration from the crawler instead |
-| `ProxyInfo::session_specific` | Marks a proxy URL that only one session uses, so the HTTP client can drop what it keeps for it once the attempt is over | Without it, clients for one-off proxy URLs pile up (see the impit client cache) |
 | Extra `FinalStatistics` fields | Besides JS's ten fields: retries, min/max durations, status codes, errors and retry errors with their snapshots | They are in the saved statistics anyway; a run's result is the natural place to read them |
 | A 30 s default timeout of `send_request` (`SEND_REQUEST_TIMEOUT`) | `send_request` from a handler gives up after 30 s unless `timeout` says otherwise | JS has no default: only the request handler timeout bounds it, so a hung request holds its slot until then |
 | `redirects` of `HttpResponse` and `StreamingResponse` | Every URL visited before the final one, in order | The redirect chain is otherwise lost; it is free to keep |
