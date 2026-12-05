@@ -1536,7 +1536,7 @@ where
             }
             // A borrowed one that is not running is rejected by the task loop.
             if let Some(system) = &owned_concurrency {
-                system.start(&inner.services)?;
+                system.start(&inner.services).await?;
             }
             self.warn_of_a_short_internal_timeout();
             Ok::<_, anyhow::Error>(shared)
@@ -1546,7 +1546,7 @@ where
             Err(err) => {
                 // Cleaned up, so that a failed start does not leave anything running.
                 if let Some(system) = &owned_concurrency {
-                    system.stop();
+                    system.stop().await;
                 }
                 if capturing.load(Ordering::Acquire) {
                     inner.statistics.stop_capturing().await;
@@ -1691,7 +1691,7 @@ where
         }
 
         if let Some(system) = &owned_concurrency {
-            system.stop();
+            system.stop().await;
         }
         inner.has_finished_before.store(true, Ordering::Release);
 

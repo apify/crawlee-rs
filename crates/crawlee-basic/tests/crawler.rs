@@ -1481,6 +1481,7 @@ struct TestSignal {
     overloaded: std::sync::atomic::AtomicBool,
 }
 
+#[async_trait::async_trait]
 impl crawlee_basic::LoadSignal for TestSignal {
     fn name(&self) -> &str {
         "test"
@@ -1488,13 +1489,13 @@ impl crawlee_basic::LoadSignal for TestSignal {
     fn overloaded_ratio(&self) -> f64 {
         0.5
     }
-    fn start(
+    async fn start(
         &self,
         _: &crawlee_basic::LoadSignalStartContext<'_>,
     ) -> Result<(), crawlee_core::recoverable_state::BoxError> {
         Ok(())
     }
-    fn stop(&self) {}
+    async fn stop(&self) {}
     fn sample(&self, _: Option<Duration>) -> Vec<crawlee_basic::autoscaling::LoadSnapshot> {
         vec![crawlee_basic::autoscaling::LoadSnapshot {
             created_at: chrono::Utc::now(),
@@ -1530,7 +1531,7 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
         })
         .unwrap(),
     );
-    system.start(&services).unwrap();
+    system.start(&services).await.unwrap();
     let crawler = BasicCrawler::builder()
         .services(services)
         .concurrency_system(system.clone())
@@ -1549,7 +1550,7 @@ async fn peak_concurrency(overloaded: bool) -> (usize, usize) {
     let urls: Vec<String> = (0..80).map(|i| format!("https://a.dev/{i}")).collect();
     assert_eq!(crawler.run(urls).await.unwrap().requests_succeeded, 80);
     let desired = system.desired_concurrency();
-    system.stop();
+    system.stop().await;
     (peak.load(Ordering::SeqCst), desired)
 }
 
@@ -2526,11 +2527,11 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
     assert!(error.to_string().contains("borrows has not been started"), "{error}");
     assert!(error.is::<crawlee_core::CriticalError>(), "{error:?}");
     let services = services();
-    system.start(&services).unwrap();
+    system.start(&services).await.unwrap();
     crawler.run(["https://a.dev/1"]).await.unwrap();
     crawler.run(["https://a.dev/2"]).await.unwrap();
     assert!(system.is_running());
-    system.stop();
+    system.stop().await;
     assert_eq!(statistics.requests_succeeded(), 2, "an injected instance is not reset");
     assert!(Arc::ptr_eq(
         &crawler.concurrency_system().unwrap(),
