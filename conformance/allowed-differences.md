@@ -185,7 +185,4 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
 
 ## Differences to fix
 
-These are none of the four allowed kinds, so crawlee-rs will behave as JS does. The ids are those of
-the parity checklist.
-
 None are left: every difference found so far is fixed or is one of the four allowed kinds above.
