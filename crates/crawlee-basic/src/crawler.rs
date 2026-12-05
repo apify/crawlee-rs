@@ -807,10 +807,10 @@ where
         };
         let identity = CrawlerIdentity::claim(self.options.id.clone())?;
 
-        let services = self
-            .services
-            .unwrap_or_else(|| Services::global().clone())
-            .with_parts(self.configuration, self.storage_backend);
+        let services = match self.services {
+            Some(services) => services.with_parts(self.configuration, self.storage_backend),
+            None => Services::scoped(self.configuration, self.storage_backend),
+        };
         let owns_session_pool = self.session_pool.is_none();
         // The pool and the statistics take only an explicit id, as the instantiation index would
         // collide with their own generated ids.

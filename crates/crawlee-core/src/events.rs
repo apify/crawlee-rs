@@ -191,6 +191,11 @@ impl EventManager {
         Self::with_options(persist_state_interval, None)
     }
 
+    /// Whether `other` is this manager (a clone of it).
+    pub(crate) fn same_as(&self, other: &EventManager) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// The local manager: `PersistState`, plus `SystemInfo` measured on this machine
     /// (`LocalEventManager` in JS).
     pub fn local(configuration: &Configuration) -> Self {
