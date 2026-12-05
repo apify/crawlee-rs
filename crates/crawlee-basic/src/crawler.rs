@@ -42,18 +42,18 @@ pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
 const MAYBE_RUN_INTERVAL: Duration = Duration::from_millis(500);
-/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, a hash
-/// of the error and the start of its message. As JS hashes the stack trace (the message and where
-/// it was thrown), the error with its causes and its backtrace are hashed, when a backtrace was
-/// captured (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`); else the error alone.
+/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, the
+/// start of a SHA-1 of the error and the start of its message. As JS hashes the stack trace (the
+/// message and where it was thrown), the error with its causes and its backtrace are hashed, when a
+/// backtrace was captured (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`); else the error alone.
 fn error_snapshot_key(error: &anyhow::Error) -> String {
-    use sha2::Digest as _;
+    use sha1::Digest as _;
     let backtrace = error.backtrace();
     let stack = match backtrace.status() {
         std::backtrace::BacktraceStatus::Captured => format!("{error:#}\n{backtrace}"),
         _ => format!("{error:#}"),
     };
-    let digest = sha2::Sha256::digest(stack.as_bytes());
+    let digest = sha1::Sha1::digest(stack.as_bytes());
     let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..30].to_owned();
     let message = error.to_string();
     let message = if message.is_empty() { "An error occurred".to_owned() } else { message };
