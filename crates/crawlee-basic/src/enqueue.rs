@@ -9,13 +9,16 @@ use std::time::Duration;
 use serde_json::{Map, Value};
 use url::Url;
 
+use crawlee_core::errors::StorageError;
 use crawlee_core::request::unique_key_to_request_id;
 use crawlee_core::storage::backend::ProcessedRequest;
-use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
+use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
 use crawlee_core::{EnqueuedUrl, Request, StorageTransaction};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};
+use futures::StreamExt;
+use parking_lot::Mutex;
 
 use crate::context::{BasicContext, CrawlerShared};
 use crate::handler::BoxFuture;
@@ -433,24 +436,57 @@ impl CrawlerShared {
         }
     }
 
-    /// `crawler.addRequests()`: filters `requests` by depth, patterns, strategy, robots.txt and
-    /// transform, then adds them in batches within the `max_requests_per_crawl` budget. Returns
-    /// the result of the add and the skipped requests, already reported.
-    /// `transaction` records the requests that passed the filters.
+    /// `crawler.addRequests()`: adds `requests` in batches within the `max_requests_per_crawl`
+    /// budget, each request filtered by depth, patterns, strategy, robots.txt and transform as its
+    /// batch is read, as JS's generator is. The skipped requests are reported once the call has
+    /// added its first batch, and again when the background batches are added.
+    /// `transaction` records the requests that passed the filters before the call returned.
     pub(crate) async fn add_requests_filtered(
-        &self,
+        self: &Arc<Self>,
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
         transaction: Option<&StorageTransaction>,
-    ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
-        let (accepted, mut skipped, request_limit) = self.filter_requests(requests, options).await?;
+    ) -> Result<AddRequestsBatchedResult, EnqueueError> {
+        let filter = Arc::new(RequestFilter::new(self.clone(), options)?);
+        let request_limit = self.enqueued_request_limit(options.limit).await?;
+        let stream_filter = filter.clone();
+        let accepted = futures::stream::iter(requests)
+            .then(move |request| {
+                let filter = stream_filter.clone();
+                async move { filter.apply(request).await }
+            })
+            .filter_map(|filtered| {
+                std::future::ready(match filtered {
+                    Ok(Some(request)) => Some(Ok(request)),
+                    Ok(None) => None,
+                    Err(error) => Some(Err(StorageError::Backend(Box::new(error)))),
+                })
+            });
+        let result = self.add_accepted(RequestStream::new(accepted), options, request_limit).await;
         if let Some(transaction) = transaction {
-            record_enqueued(transaction, &accepted);
+            transaction.record_enqueued(std::mem::take(&mut *filter.accepted.lock()));
         }
-        let result = self.add_accepted(accepted, options, request_limit).await?;
-        skipped.extend(result.requests_over_limit.iter().map(|request| (request.clone(), SkipReason::Limit)));
-        self.report_skipped_requests(&skipped, options, request_limit).await.map_err(EnqueueError::OnSkippedRequest)?;
-        Ok((result, skipped))
+        let mut result = result.map_err(enqueue_error)?;
+        filter
+            .skipped
+            .lock()
+            .extend(result.requests_over_limit.iter().map(|request| (request.clone(), SkipReason::Limit)));
+        self.report_skipped_requests(&filter.take_skipped(), options, request_limit)
+            .await
+            .map_err(EnqueueError::OnSkippedRequest)?;
+
+        if let Some(remainder) = result.wait_for_all_requests_to_be_added.take() {
+            let (shared, options) = (self.clone(), options.clone());
+            result.wait_for_all_requests_to_be_added = Some(tokio::spawn(async move {
+                let added = remainder.await.map_err(|error| StorageError::Backend(Box::new(error)))??;
+                shared
+                    .report_skipped_requests(&filter.take_skipped(), &options, request_limit)
+                    .await
+                    .map_err(|error| StorageError::Backend(error.into()))?;
+                Ok(added)
+            }));
+        }
+        Ok(result)
     }
 
     /// [`add_requests_filtered`](Self::add_requests_filtered) under the `deferred` request queue
@@ -463,12 +499,12 @@ impl CrawlerShared {
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
         transaction: &StorageTransaction,
-    ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
+    ) -> Result<AddRequestsBatchedResult, EnqueueError> {
         let (accepted, skipped, request_limit) = self.filter_requests(requests, options).await?;
         record_enqueued(transaction, &accepted);
         self.report_skipped_requests(&skipped, options, request_limit).await.map_err(EnqueueError::OnSkippedRequest)?;
         if accepted.is_empty() {
-            return Ok((AddRequestsBatchedResult::default(), skipped));
+            return Ok(AddRequestsBatchedResult::default());
         }
 
         let mut seen = std::collections::HashSet::new();
@@ -487,7 +523,7 @@ impl CrawlerShared {
         let deferred = transaction.defer_request_adds(keys, move || async move {
             // Every batch is awaited: the commit is what adds them.
             let options = CrawlerAddRequestsOptions { wait_for_all_requests_to_be_added: true, ..options };
-            let result = shared.add_accepted(accepted, &options, request_limit).await?;
+            let result = shared.add_accepted(accepted.into(), &options, request_limit).await?;
             let over_limit: Vec<(Request, SkipReason)> =
                 result.requests_over_limit.into_iter().map(|request| (request, SkipReason::Limit)).collect();
             shared.report_skipped_requests(&over_limit, &options, request_limit).await
@@ -495,23 +531,20 @@ impl CrawlerShared {
         if let Err(error) = deferred {
             return Err(EnqueueError::Storage(error.into()));
         }
-        let result = AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() };
-        Ok((result, skipped))
+        Ok(AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() })
     }
 
     /// Adds the requests that passed the filters, in batches, within `request_limit`.
     async fn add_accepted(
         &self,
-        accepted: Vec<Request>,
+        accepted: RequestStream,
         options: &CrawlerAddRequestsOptions,
         request_limit: Option<usize>,
-    ) -> anyhow::Result<AddRequestsBatchedResult> {
-        if accepted.is_empty() {
-            return Ok(AddRequestsBatchedResult::default());
-        }
+    ) -> Result<AddRequestsBatchedResult, StorageError> {
         let batched = AddRequestsBatchedOptions {
             forefront: options.forefront,
-            wait_for_all_requests_to_be_added: options.wait_for_all_requests_to_be_added,
+            // A budget is only kept by adding every batch before returning, as in JS.
+            wait_for_all_requests_to_be_added: options.wait_for_all_requests_to_be_added || request_limit.is_some(),
             batch_size: options.batch_size,
             wait_between_batches: options.wait_between_batches,
             max_new_requests: request_limit,
@@ -526,89 +559,19 @@ impl CrawlerShared {
     /// is left of the `max_requests_per_crawl` budget.
     #[allow(clippy::type_complexity)]
     async fn filter_requests(
-        &self,
+        self: &Arc<Self>,
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
     ) -> Result<(Vec<Request>, Vec<(Request, SkipReason)>, Option<usize>), EnqueueError> {
-        let filter = UrlFilter::new(&options.include, &options.exclude)?;
+        let filter = RequestFilter::new(self.clone(), options)?;
         let request_limit = self.enqueued_request_limit(options.limit).await?;
-        let strategy = options.strategy.unwrap_or(EnqueueStrategy::All);
-
-        let mut skipped = Vec::new();
         let mut accepted = Vec::with_capacity(requests.len());
-        let mut scheme_warned = false;
-        for mut request in requests {
-            // Links with another scheme than http(s) (`mailto:`, `javascript:`, ...) are dropped
-            // before any other filter and not reported as skipped, with one warning per call.
-            // Without a base URL, the request queue refuses them instead.
-            if options.base_url.is_some() && !crawlee_utils::is_allowed_url_scheme(&request.url) {
-                if !scheme_warned {
-                    tracing::warn!(
-                        "Skipping enqueue URL '{}': {}.",
-                        request.url,
-                        crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
-                    );
-                    scheme_warned = true;
-                }
-                continue;
+        for request in requests {
+            if let Some(request) = filter.apply(request).await? {
+                accepted.push(request);
             }
-            if request.user_data.is_empty()
-                && let Some(user_data) = &options.user_data
-            {
-                request.user_data = user_data.clone();
-            }
-            if let Some(label) = &options.label {
-                request.set_label(label.clone());
-            }
-            if options.skip_navigation {
-                request.crawlee.skip_navigation = Some(true);
-            }
-            if let Some(session_id) = &options.session_id {
-                request.crawlee.session_id = Some(session_id.clone());
-            }
-            // A request keeps the strategy it was enqueued with.
-            request.crawlee.enqueue_strategy.get_or_insert(strategy);
-
-            if self.max_crawl_depth.is_some_and(|max| request.crawl_depth() > max) {
-                skipped.push((request, SkipReason::Depth));
-                continue;
-            }
-            let in_strategy = options.base_url.as_ref().is_none_or(|base| {
-                Url::parse(&request.url).is_ok_and(|url| matches_enqueue_strategy(strategy, &url, base))
-            });
-            if !filter.is_allowed(&request.url) || !in_strategy {
-                skipped.push((request, SkipReason::Filters));
-                continue;
-            }
-            // After the filters, as in JS: the check may fetch the robots.txt of the request's origin.
-            if !self.is_allowed_by_robots(&request.url).await? {
-                skipped.push((request, SkipReason::RobotsTxt));
-                continue;
-            }
-            let request = match &options.transform {
-                Some(transform) => match transform(request.clone()) {
-                    Some(mut transformed) => {
-                        // JS builds the request after the transform, so a unique key nobody set
-                        // follows the URL (and method and payload) the transform left.
-                        if transformed.unique_key == request.unique_key && request.has_default_unique_key() {
-                            transformed.recompute_unique_key(false, false);
-                        }
-                        transformed
-                    }
-                    None => {
-                        skipped.push((request, SkipReason::Transform));
-                        continue;
-                    }
-                },
-                None => request,
-            };
-            // After the transform, as in JS: what is checked is what is added.
-            if let Some(validate) = &self.user_data_validator {
-                validate(&request).map_err(EnqueueError::Validation)?;
-            }
-            accepted.push(request);
         }
-        Ok((accepted, skipped, request_limit))
+        Ok((accepted, filter.take_skipped(), request_limit))
     }
 
     async fn report_skipped_requests(
@@ -652,6 +615,138 @@ impl CrawlerShared {
             }
         });
         futures::future::join_all(reports).await.into_iter().collect()
+    }
+}
+
+/// The filters of one `add_requests` call, applied to each request as its batch is read (the
+/// generator of `addRequests` in JS).
+struct RequestFilter {
+    shared: Arc<CrawlerShared>,
+    options: CrawlerAddRequestsOptions,
+    filter: UrlFilter,
+    strategy: EnqueueStrategy,
+    /// The requests skipped and not reported yet.
+    skipped: Mutex<Vec<(Request, SkipReason)>>,
+    /// The requests that passed, for the transaction's view.
+    accepted: Mutex<Vec<EnqueuedUrl>>,
+    scheme_warned: std::sync::atomic::AtomicBool,
+}
+
+impl RequestFilter {
+    /// Fails on a bad pattern, and on a `label` or `user_data` of the options their route
+    /// rejects: they apply to every request, so the whole call fails before anything is added.
+    fn new(shared: Arc<CrawlerShared>, options: &CrawlerAddRequestsOptions) -> Result<Self, EnqueueError> {
+        let filter = UrlFilter::new(&options.include, &options.exclude)?;
+        if (options.label.is_some() || options.user_data.is_some())
+            && let Some(validate) = &shared.user_data_validator
+        {
+            let mut probe = Request::new("https://localhost/");
+            if let Some(user_data) = &options.user_data {
+                probe.user_data = user_data.clone();
+            }
+            if let Some(label) = &options.label {
+                probe.set_label(label.clone());
+            }
+            validate(&probe).map_err(EnqueueError::Validation)?;
+        }
+        Ok(RequestFilter {
+            shared,
+            options: options.clone(),
+            filter,
+            strategy: options.strategy.unwrap_or(EnqueueStrategy::All),
+            skipped: Mutex::new(Vec::new()),
+            accepted: Mutex::new(Vec::new()),
+            scheme_warned: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    fn take_skipped(&self) -> Vec<(Request, SkipReason)> {
+        std::mem::take(&mut *self.skipped.lock())
+    }
+
+    fn skip(&self, request: Request, reason: SkipReason) -> Result<Option<Request>, EnqueueError> {
+        self.skipped.lock().push((request, reason));
+        Ok(None)
+    }
+
+    /// Fills in the options of `request`, and returns it if it passes the depth, patterns,
+    /// strategy, robots.txt and transform; a skipped request is kept for the report.
+    async fn apply(&self, mut request: Request) -> Result<Option<Request>, EnqueueError> {
+        let options = &self.options;
+        // Links with another scheme than http(s) (`mailto:`, `javascript:`, ...) are dropped
+        // before any other filter and not reported as skipped, with one warning per call.
+        // Without a base URL, the request queue refuses them instead.
+        if options.base_url.is_some() && !crawlee_utils::is_allowed_url_scheme(&request.url) {
+            if !self.scheme_warned.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::warn!(
+                    "Skipping enqueue URL '{}': {}.",
+                    request.url,
+                    crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
+                );
+            }
+            return Ok(None);
+        }
+        if request.user_data.is_empty()
+            && let Some(user_data) = &options.user_data
+        {
+            request.user_data = user_data.clone();
+        }
+        if let Some(label) = &options.label {
+            request.set_label(label.clone());
+        }
+        if options.skip_navigation {
+            request.crawlee.skip_navigation = Some(true);
+        }
+        if let Some(session_id) = &options.session_id {
+            request.crawlee.session_id = Some(session_id.clone());
+        }
+        // A request keeps the strategy it was enqueued with.
+        request.crawlee.enqueue_strategy.get_or_insert(self.strategy);
+
+        if self.shared.max_crawl_depth.is_some_and(|max| request.crawl_depth() > max) {
+            return self.skip(request, SkipReason::Depth);
+        }
+        let in_strategy = options.base_url.as_ref().is_none_or(|base| {
+            Url::parse(&request.url).is_ok_and(|url| matches_enqueue_strategy(self.strategy, &url, base))
+        });
+        if !self.filter.is_allowed(&request.url) || !in_strategy {
+            return self.skip(request, SkipReason::Filters);
+        }
+        // After the filters, as in JS: the check may fetch the robots.txt of the request's origin.
+        if !self.shared.is_allowed_by_robots(&request.url).await? {
+            return self.skip(request, SkipReason::RobotsTxt);
+        }
+        let request = match &options.transform {
+            Some(transform) => match transform(request.clone()) {
+                Some(mut transformed) => {
+                    // JS builds the request after the transform, so a unique key nobody set
+                    // follows the URL (and method and payload) the transform left.
+                    if transformed.unique_key == request.unique_key && request.has_default_unique_key() {
+                        transformed.recompute_unique_key(false, false);
+                    }
+                    transformed
+                }
+                None => return self.skip(request, SkipReason::Transform),
+            },
+            None => request,
+        };
+        // After the transform, as in JS: what is checked is what is added.
+        if let Some(validate) = &self.shared.user_data_validator {
+            validate(&request).map_err(EnqueueError::Validation)?;
+        }
+        self.accepted.lock().push(EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) });
+        Ok(Some(request))
+    }
+}
+
+/// The error of an add whose requests are filtered as they are read: a filter's own error, as
+/// it was, or the request manager's.
+fn enqueue_error(error: StorageError) -> EnqueueError {
+    match error {
+        StorageError::Backend(error) if error.is::<EnqueueError>() => {
+            *error.downcast::<EnqueueError>().expect("checked above")
+        }
+        error => EnqueueError::Storage(error.into()),
     }
 }
 
@@ -704,7 +799,6 @@ impl BasicContext {
         };
         let requests = urls.into_iter().map(|url| Request::new(url.as_str()));
         // The links left out are reported to `on_skipped_request`, as in JS.
-        let (added, _skipped) = self.add_requests_filtered(requests, &add_options).await?;
-        Ok(added)
+        self.add_requests_filtered(requests, &add_options).await
     }
 }

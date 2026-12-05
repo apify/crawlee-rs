@@ -97,7 +97,7 @@ Package boundaries are kept. Optional npm dependencies become Cargo features. Th
 | `@crawlee/core` | `crawlee-core` | Request, RequestQueue, RequestList, Tandem, Dataset, KeyValueStore and codec, transactions, Configuration, events, ProxyConfiguration, RecoverableState, Services |
 | memory backend | `crawlee-storage-memory` | |
 | `@crawlee/fs-storage` | `crawlee-storage-fs` | the existing native crate, used directly |
-| `@crawlee/basic` | `crawlee-basic` | BasicCrawler, pipeline, Router, sessions, ConcurrencySystem, AutoscaledPool, statistics, error tracker, ThrottlingRequestManager, SitemapRequestLoader, enqueue links |
+| `@crawlee/basic` | `crawlee-basic` | BasicCrawler, pipeline, Router, sessions, ConcurrencySystem and its load signals, statistics, error tracker, ThrottlingRequestManager, SitemapRequestLoader, enqueue links |
 | `@crawlee/http-client` + `impit-client` | `crawlee-http-client` + `crawlee-impit` (default) and `reqwest` (feature) | `got-scraping` is dropped |
 | `@crawlee/http` + `@crawlee/cheerio` | `crawlee-http` + `crawlee-html` | `HttpCrawler`, `JsonCrawler`, `DomCrawler<P: DomParser>`, `HtmlCrawler` |
 | `@crawlee/otel` | the `otel` feature (`tracing-opentelemetry`) | spans are built in, with no monkeypatching |
@@ -126,7 +126,7 @@ These map almost one-to-one onto mature crates. The work is volume, not design.
   - CSV export with `csv`.
 - **Configuration**: `serde` with `figment` layering, in the same order: constructor, then `CRAWLEE_*` env vars, then `crawlee.json`, then defaults. It can be extended through a generic `#[serde(flatten)] ext`.
 - **Sessions and state**: `RecoverableState<T>`, `ProxyConfiguration`, `Session` / `SessionPool` (`cookie_store`), `Statistics`, and `ErrorTracker`, whose message-placeholder grouping ports as is.
-- **Concurrency**: `ConcurrencySystem` (shareable, `Arc` plus atomics), `AutoscaledPool`, `SystemStatus` and `Snapshotter`; memory and CPU readings from `sysinfo` and cgroup files.
+- **Concurrency**: `ConcurrencySystem` (shareable, `Arc` plus atomics) and its load signals; the task loop is the crawler's own, as `AutoscaledPool`, `SystemStatus` and `Snapshotter` are internal in Crawlee for JS 4; memory and CPU readings from `sysinfo` and cgroup files.
 - **Request managers**: `ThrottlingRequestManager` (per-domain backoff, `Retry-After`, crawl-delay) and `SitemapRequestLoader`, both self-contained state machines.
 - **HTTP**
   - The `HttpClient` trait over `http::Request` / `http::Response` (the Rust counterpart of the standard `Response`).

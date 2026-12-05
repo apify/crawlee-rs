@@ -24,7 +24,7 @@ use crawlee_core::{
 };
 use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, RedirectMode, SendOptions};
 
-use crate::enqueue::{CrawlerAddRequestsOptions, EnqueueError, SkipReason, SkippedRequestCallback};
+use crate::enqueue::{CrawlerAddRequestsOptions, EnqueueError, SkippedRequestCallback};
 use crate::errors::SkipRequestError;
 use crate::proxy::ProxyInfo;
 use crate::robots::RobotsCache;
@@ -511,8 +511,7 @@ impl BasicContext {
         I: IntoIterator<Item = R>,
         R: Into<Request>,
     {
-        let (result, _) = self.add_requests_filtered(requests.into_iter().map(Into::into), &options).await?;
-        Ok(result)
+        Ok(self.add_requests_filtered(requests.into_iter().map(Into::into), &options).await?)
     }
 
     /// Adds `requests` one level deeper than the current request, unless they have a depth.
@@ -520,7 +519,7 @@ impl BasicContext {
         &self,
         requests: impl Iterator<Item = Request>,
         options: &CrawlerAddRequestsOptions,
-    ) -> Result<(AddRequestsBatchedResult, Vec<(Request, SkipReason)>), EnqueueError> {
+    ) -> Result<AddRequestsBatchedResult, EnqueueError> {
         let depth = self.request().crawl_depth() + 1;
         let requests = requests
             .map(|mut request| {

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 
 use super::backend::RequestQueueOperationInfo;
-use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
+use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
 use super::request_queue::RequestManager;
 use crate::errors::StorageResult;
 use crate::request::Request;
@@ -239,7 +239,7 @@ impl RequestManager for RequestManagerTandem {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
         self.manager().await?.add_requests_batched(requests, options).await
@@ -373,7 +373,7 @@ mod tests {
 
         async fn add_requests_batched(
             &self,
-            _: Vec<Request>,
+            _: RequestStream,
             _: crate::storage::batched_adds::AddRequestsBatchedOptions,
         ) -> StorageResult<crate::storage::batched_adds::AddRequestsBatchedResult> {
             Err(crate::StorageError::Backend("Add failed".into()))

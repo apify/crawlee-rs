@@ -3,15 +3,68 @@
 //! the first requests while the others are still being added.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures::stream::{BoxStream, Stream, StreamExt};
 use parking_lot::Mutex;
 use tokio::task::JoinHandle;
 
 use super::backend::ProcessedRequest;
 use crate::errors::{StorageError, StorageResult};
 use crate::request::Request;
+
+/// The requests given to
+/// [`RequestManager::add_requests_batched`](super::request_queue::RequestManager::add_requests_batched)
+/// (`RequestsLike`): read as the batches are added, so that a large or slow source (one that
+/// checks robots.txt, say) is never read whole before the first batch. An error ends it, and
+/// fails the batch that would have held the request.
+pub struct RequestStream(BoxStream<'static, StorageResult<Request>>);
+
+impl RequestStream {
+    pub fn new(stream: impl Stream<Item = StorageResult<Request>> + Send + 'static) -> Self {
+        RequestStream(stream.boxed())
+    }
+
+    /// Up to `size` requests: fewer at the end, none when it is over.
+    async fn next_chunk(&mut self, size: usize) -> StorageResult<Vec<Request>> {
+        let mut chunk = Vec::new();
+        while chunk.len() < size {
+            match self.0.next().await {
+                Some(request) => chunk.push(request?),
+                None => break,
+            }
+        }
+        Ok(chunk)
+    }
+
+    /// Every request left.
+    pub async fn collect_all(mut self) -> StorageResult<Vec<Request>> {
+        self.next_chunk(usize::MAX).await
+    }
+}
+
+impl Stream for RequestStream {
+    type Item = StorageResult<Request>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.0.poll_next_unpin(cx)
+    }
+}
+
+impl std::fmt::Debug for RequestStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RequestStream")
+    }
+}
+
+impl From<Vec<Request>> for RequestStream {
+    fn from(requests: Vec<Request>) -> Self {
+        RequestStream::new(futures::stream::iter(requests.into_iter().map(Ok)))
+    }
+}
 
 /// Options of [`RequestManager::add_requests_batched`](super::request_queue::RequestManager::add_requests_batched).
 #[derive(Clone, Debug)]
@@ -23,10 +76,10 @@ pub struct AddRequestsBatchedOptions {
     pub batch_size: usize,
     /// Pause after each background batch. 1 s by default.
     pub wait_between_batches: Duration,
-    /// Add at most this many requests that are new to the manager (not already present). The rest
-    /// is returned in [`requests_over_limit`](AddRequestsBatchedResult::requests_over_limit).
-    /// Setting it waits for every batch, as
-    /// [`wait_for_all_requests_to_be_added`](Self::wait_for_all_requests_to_be_added) does.
+    /// Add at most this many requests that are new to the manager (not already present); no
+    /// batch is larger than what is left of it, and the requests after it are not read. With
+    /// [`wait_for_all_requests_to_be_added`](Self::wait_for_all_requests_to_be_added), they are
+    /// returned in [`requests_over_limit`](AddRequestsBatchedResult::requests_over_limit).
     pub max_new_requests: Option<usize>,
 }
 
@@ -48,13 +101,14 @@ impl Default for AddRequestsBatchedOptions {
 pub struct AddRequestsBatchedResult {
     /// The requests added so far: the first batch, or all of them when
     /// [`wait_for_all_requests_to_be_added`](AddRequestsBatchedOptions::wait_for_all_requests_to_be_added)
-    /// or [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests) is set.
+    /// is set.
     pub added_requests: Vec<ProcessedRequest>,
     /// The batches added in the background, with the requests they add. `None` when there are none.
     /// Dropping it leaves them running.
     pub wait_for_all_requests_to_be_added: Option<JoinHandle<StorageResult<Vec<ProcessedRequest>>>>,
     /// The requests not added because the
-    /// [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests) budget was used up.
+    /// [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests) budget was used up; only
+    /// when every batch was awaited, as reading them could take long otherwise.
     pub requests_over_limit: Vec<Request>,
 }
 
@@ -105,48 +159,6 @@ impl Drop for InProgressGuard {
     }
 }
 
-/// Takes the first `size` requests off `requests`.
-fn take_chunk(requests: &mut Vec<Request>, size: usize) -> Vec<Request> {
-    let rest = requests.split_off(size.min(requests.len()));
-    std::mem::replace(requests, rest)
-}
-
-/// Adds every chunk before returning, within the budget of `max_new_requests` (a chunk is never
-/// larger than what is left of it), pausing `wait_between_batches` after each chunk but the first.
-/// Returns what was added and the requests over the budget.
-pub async fn drain_request_batches_inline<F, Fut>(
-    mut requests: Vec<Request>,
-    batch_size: usize,
-    max_new_requests: Option<usize>,
-    wait_between_batches: Duration,
-    mut process_chunk: F,
-) -> StorageResult<(Vec<ProcessedRequest>, Vec<Request>)>
-where
-    F: FnMut(Vec<Request>, bool) -> Fut,
-    Fut: Future<Output = StorageResult<Vec<ProcessedRequest>>>,
-{
-    let batch_size = batch_size.max(1);
-    let mut remaining = max_new_requests.unwrap_or(usize::MAX);
-    let mut added = Vec::new();
-    let mut is_initial = true;
-    while !requests.is_empty() {
-        let size = batch_size.min(remaining);
-        if size == 0 {
-            break;
-        }
-        let processed = process_chunk(take_chunk(&mut requests, size), is_initial).await?;
-        let new = processed.iter().filter(|request| !request.was_already_present).count();
-        remaining = remaining.saturating_sub(new);
-        added.extend(processed);
-        if !is_initial {
-            tokio::time::sleep(wait_between_batches).await;
-        }
-        is_initial = false;
-    }
-    let over_limit = if max_new_requests.is_some() { requests } else { Vec::new() };
-    Ok((added, over_limit))
-}
-
 /// Batches added in the background that failed (JS's `AggregateError`); the batches after a
 /// failed one were still added.
 #[derive(Debug)]
@@ -166,16 +178,42 @@ impl std::fmt::Display for BackgroundBatchesError {
 
 impl std::error::Error for BackgroundBatchesError {}
 
+/// The chunks of a [`RequestStream`], none larger than the budget left.
+struct Chunks {
+    requests: RequestStream,
+    batch_size: usize,
+    /// What is left of `max_new_requests`.
+    budget: Option<usize>,
+}
+
+impl Chunks {
+    async fn next(&mut self) -> StorageResult<Vec<Request>> {
+        let size = self.budget.map_or(self.batch_size, |budget| budget.min(self.batch_size));
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        self.requests.next_chunk(size).await
+    }
+
+    /// Spends the budget on the requests a chunk added that were new.
+    fn spend(&mut self, processed: &[ProcessedRequest]) {
+        if let Some(budget) = &mut self.budget {
+            *budget = budget.saturating_sub(processed.iter().filter(|request| !request.was_already_present).count());
+        }
+    }
+}
+
 /// Adds `requests` in batches of [`batch_size`](AddRequestsBatchedOptions::batch_size) with
-/// `process_chunk`: the first before returning, the rest in a background task paced by
-/// [`wait_between_batches`](AddRequestsBatchedOptions::wait_between_batches) and counted in
-/// `in_progress` (`drainRequestBatches`). `process_chunk` gets whether the chunk is the first.
+/// `process_chunk` (`drainRequestBatches`): the first before returning, the rest in a background
+/// task paced by [`wait_between_batches`](AddRequestsBatchedOptions::wait_between_batches) and
+/// counted in `in_progress`. The batch after the first is read before returning, to know whether
+/// there is one. `process_chunk` gets whether the chunk is the first.
 ///
 /// With [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests), only that many
-/// requests new to the manager are added, all before returning, and the rest is reported as over
-/// the limit.
+/// requests new to the manager are added; the rest is read and reported as over the limit only
+/// when every batch is awaited.
 pub async fn drain_request_batches<F, Fut>(
-    mut requests: Vec<Request>,
+    requests: RequestStream,
     options: &AddRequestsBatchedOptions,
     in_progress: &InProgressBatches,
     process_chunk: F,
@@ -184,34 +222,24 @@ where
     F: Fn(Vec<Request>, bool) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = StorageResult<Vec<ProcessedRequest>>> + Send + 'static,
 {
-    if requests.is_empty() {
-        return Ok(AddRequestsBatchedResult::default());
-    }
-    let batch_size = options.batch_size.max(1);
+    // Leftovers are only reported when the caller waits anyway, as in JS.
+    let reports_over_limit = options.max_new_requests.is_some() && options.wait_for_all_requests_to_be_added;
+    let mut chunks = Chunks { requests, batch_size: options.batch_size.max(1), budget: options.max_new_requests };
+    let over_limit = |chunks: Chunks| async move {
+        if reports_over_limit { chunks.requests.collect_all().await } else { Ok(Vec::new()) }
+    };
 
-    if options.max_new_requests.is_some() {
-        // Whether the budget is used up is only known once the batches before it are added, so
-        // every batch is awaited.
-        let _guard = (requests.len() > batch_size).then(|| in_progress.start());
-        let (added_requests, requests_over_limit) = drain_request_batches_inline(
-            requests,
-            batch_size,
-            options.max_new_requests,
-            options.wait_between_batches,
-            &process_chunk,
-        )
-        .await?;
-        return Ok(AddRequestsBatchedResult {
-            added_requests,
-            wait_for_all_requests_to_be_added: None,
-            requests_over_limit,
-        });
+    let first = chunks.next().await?;
+    if first.is_empty() {
+        let requests_over_limit = over_limit(chunks).await?;
+        return Ok(AddRequestsBatchedResult { requests_over_limit, ..Default::default() });
     }
-
-    let rest = requests.split_off(batch_size.min(requests.len()));
-    let mut added_requests = process_chunk(requests, true).await?;
-    if rest.is_empty() {
-        return Ok(AddRequestsBatchedResult { added_requests, ..Default::default() });
+    let mut added_requests = process_chunk(first, true).await?;
+    chunks.spend(&added_requests);
+    let next = chunks.next().await?;
+    if next.is_empty() {
+        let requests_over_limit = over_limit(chunks).await?;
+        return Ok(AddRequestsBatchedResult { added_requests, requests_over_limit, ..Default::default() });
     }
 
     let guard = in_progress.start();
@@ -221,11 +249,13 @@ where
         let _guard = guard;
         let mut added = Vec::new();
         let mut failures = Vec::new();
-        let mut rest = rest;
-        while !rest.is_empty() {
-            let chunk = take_chunk(&mut rest, batch_size);
+        let mut chunk = next;
+        while !chunk.is_empty() {
             match process_chunk(chunk, false).await {
-                Ok(processed) => added.extend(processed),
+                Ok(processed) => {
+                    chunks.spend(&processed);
+                    added.extend(processed);
+                }
                 Err(error) if awaits_remainder => return Err(error),
                 Err(error) => {
                     // Nobody waits for this batch, and losing it must not cost the ones after it.
@@ -234,19 +264,33 @@ where
                 }
             }
             tokio::time::sleep(wait_between_batches).await;
+            chunk = match chunks.next().await {
+                Ok(chunk) => chunk,
+                Err(error) if awaits_remainder => return Err(error),
+                Err(error) => {
+                    tracing::error!("A batch of requests could not be added to the queue in the background: {error}");
+                    failures.push(error);
+                    break;
+                }
+            };
         }
         // Whoever does await the remainder still learns that it was not added in full.
         if !failures.is_empty() {
             return Err(StorageError::Backend(Box::new(BackgroundBatchesError { errors: failures })));
         }
-        Ok(added)
+        Ok((added, chunks))
     });
 
     if options.wait_for_all_requests_to_be_added {
-        let rest_added = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
+        let (rest_added, chunks) = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
         added_requests.extend(rest_added);
-        return Ok(AddRequestsBatchedResult { added_requests, ..Default::default() });
+        let requests_over_limit = over_limit(chunks).await?;
+        return Ok(AddRequestsBatchedResult { added_requests, requests_over_limit, ..Default::default() });
     }
+    let remainder = tokio::spawn(async move {
+        let (added, _) = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
+        Ok(added)
+    });
     Ok(AddRequestsBatchedResult {
         added_requests,
         wait_for_all_requests_to_be_added: Some(remainder),
@@ -282,10 +326,11 @@ mod tests {
             batch_size: 2,
             wait_between_batches: Duration::ZERO,
             max_new_requests: Some(2),
+            wait_for_all_requests_to_be_added: true,
             ..Default::default()
         };
 
-        let result = queue.add_requests_batched(requests(&["a", "b", "c", "d", "e"]), options).await.unwrap();
+        let result = queue.add_requests_batched(requests(&["a", "b", "c", "d", "e"]).into(), options).await.unwrap();
         assert_eq!(result.added_requests.iter().filter(|added| !added.was_already_present).count(), 2);
         assert!(result.wait_for_all_requests_to_be_added.is_none(), "every batch is awaited");
         assert_eq!(urls(&result.requests_over_limit), ["https://example.com/e"]);
@@ -295,17 +340,60 @@ mod tests {
     #[tokio::test]
     async fn a_batch_is_never_larger_than_the_budget_left() {
         let queue = queue().await;
-        let options = AddRequestsBatchedOptions { max_new_requests: Some(3), ..Default::default() };
+        let options = AddRequestsBatchedOptions {
+            max_new_requests: Some(3),
+            wait_for_all_requests_to_be_added: true,
+            ..Default::default()
+        };
 
-        let result = queue.add_requests_batched(requests(&["a", "b", "c", "d", "e"]), options).await.unwrap();
+        let result = queue.add_requests_batched(requests(&["a", "b", "c", "d", "e"]).into(), options).await.unwrap();
         assert_eq!(result.added_requests.len(), 3);
         assert_eq!(urls(&result.requests_over_limit), ["https://example.com/d", "https://example.com/e"]);
         assert_eq!(queue.get_info().await.unwrap().total_request_count, 3);
 
-        let options = AddRequestsBatchedOptions { max_new_requests: Some(0), ..Default::default() };
-        let result = queue.add_requests_batched(requests(&["f"]), options).await.unwrap();
+        let options = AddRequestsBatchedOptions {
+            max_new_requests: Some(0),
+            wait_for_all_requests_to_be_added: true,
+            ..Default::default()
+        };
+        let result = queue.add_requests_batched(requests(&["f"]).into(), options).await.unwrap();
         assert!(result.added_requests.is_empty());
         assert_eq!(result.requests_over_limit.len(), 1);
+    }
+
+    /// As `drainRequestBatches` in JS: the first batch and the one after it are read before the
+    /// call returns, the rest as the background batches go; over a budget without waiting for every
+    /// batch, the requests left are not read at all.
+    #[tokio::test]
+    async fn requests_are_read_as_the_batches_go() {
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = |paths: &[&str]| {
+            let read = read.clone();
+            RequestStream::new(futures::stream::iter(requests(paths)).map(move |request| {
+                read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(request)
+            }))
+        };
+        let queue = queue().await;
+        let options = AddRequestsBatchedOptions {
+            batch_size: 2,
+            wait_between_batches: Duration::from_millis(50),
+            ..Default::default()
+        };
+        let result =
+            queue.add_requests_batched(counted(&["a", "b", "c", "d", "e", "f"]), options.clone()).await.unwrap();
+        assert_eq!(result.added_requests.len(), 2);
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 4, "the first batch, and the next one peeked");
+        assert_eq!(result.wait_for_all_requests_to_be_added.unwrap().await.unwrap().unwrap().len(), 4);
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 6);
+
+        read.store(0, std::sync::atomic::Ordering::SeqCst);
+        let budget = AddRequestsBatchedOptions { max_new_requests: Some(3), ..options };
+        let result = queue.add_requests_batched(counted(&["g", "h", "i", "j", "k", "l"]), budget).await.unwrap();
+        let rest = result.wait_for_all_requests_to_be_added.unwrap().await.unwrap().unwrap();
+        assert_eq!(result.added_requests.len() + rest.len(), 3);
+        assert!(result.requests_over_limit.is_empty(), "only reported when every batch is awaited");
+        assert_eq!(read.load(std::sync::atomic::Ordering::SeqCst), 3, "nothing over the budget is read");
     }
 
     #[tokio::test]
@@ -335,7 +423,7 @@ mod tests {
         let options =
             AddRequestsBatchedOptions { batch_size: 1, wait_between_batches: Duration::ZERO, ..Default::default() };
         let result =
-            drain_request_batches(requests(&["a", "b", "c"]), &options, &InProgressBatches::default(), process)
+            drain_request_batches(requests(&["a", "b", "c"]).into(), &options, &InProgressBatches::default(), process)
                 .await
                 .unwrap();
         let err = result.wait_for_all_requests_to_be_added.unwrap().await.unwrap().unwrap_err();

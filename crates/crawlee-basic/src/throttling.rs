@@ -37,7 +37,7 @@ use url::Url;
 
 use crawlee_core::storage::backend::{ProcessedRequest, RequestQueueOperationInfo};
 use crawlee_core::storage::batched_adds::{
-    AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
+    AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, RequestStream, drain_request_batches,
 };
 use crawlee_core::{
     KeyValueStore, PacingScope, PacingSignal, Request, RequestLoader, RequestManager, RequestQueue,
@@ -598,7 +598,7 @@ impl Shared {
                 wait_for_all_requests_to_be_added: true,
                 ..AddRequestsBatchedOptions::default()
             };
-            manager.add_requests_batched(slice, options).await
+            manager.add_requests_batched(slice.into(), options).await
         }))
         .await?;
         if let Some(url) = overflowing {
@@ -868,7 +868,7 @@ impl RequestManager for ThrottlingRequestManager {
     /// Adds the requests in batches, each routed by domain (`addRequestsBatched`).
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
         self.0.ensure_ready().await?;
@@ -1209,7 +1209,7 @@ mod tests {
             ..Default::default()
         };
         let result = manager
-            .add_requests_batched(vec!["https://a.test/1".into(), "https://b.test/1".into()], options)
+            .add_requests_batched(vec!["https://a.test/1".into(), "https://b.test/1".into()].into(), options)
             .await
             .unwrap();
         assert_eq!(result.added_requests.len(), 1);
@@ -1225,10 +1225,14 @@ mod tests {
         assert!(manager.is_finished().await.unwrap());
         assert!(manager.0.state.lock().queues.contains_key("b.test"), "routed to the domain's queue");
 
-        let options = AddRequestsBatchedOptions { max_new_requests: Some(1), ..Default::default() };
+        let options = AddRequestsBatchedOptions {
+            max_new_requests: Some(1),
+            wait_for_all_requests_to_be_added: true,
+            ..Default::default()
+        };
         let result = manager
             .add_requests_batched(
-                vec!["https://a.test/1".into(), "https://a.test/2".into(), "https://c.test/1".into()],
+                vec!["https://a.test/1".into(), "https://a.test/2".into(), "https://c.test/1".into()].into(),
                 options,
             )
             .await

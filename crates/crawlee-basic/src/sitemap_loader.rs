@@ -52,7 +52,7 @@ use crawlee_http_client::HttpClient;
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern};
 
-use crate::sitemap::{SitemapOptions, fetch_sitemap};
+use crate::sitemap::{ParsedSitemapItem, SitemapOptions, SitemapSource, parse_sitemap};
 
 const STATE_KEY: &str = "CRAWLEE_SITEMAP_REQUEST_LOADER_STATE";
 
@@ -267,7 +267,12 @@ impl Shared {
 
     /// Loads the sitemaps, `concurrency` at a time, until none is left or loading is aborted.
     async fn load(&self, client: Arc<dyn HttpClient>, options: SitemapOptions) {
-        let options = SitemapOptions { max_depth: Some(0), enqueue_strategy: self.strategy, ..options };
+        let options = SitemapOptions {
+            max_depth: Some(0),
+            emit_nested_sitemaps: true,
+            enqueue_strategy: self.strategy,
+            ..options
+        };
         let mut active = FuturesUnordered::new();
         loop {
             while active.len() < self.concurrency {
@@ -289,37 +294,35 @@ impl Shared {
         }
     }
 
-    /// Loads one sitemap: queues its nested sitemaps and buffers its pages.
+    /// Loads one sitemap, as it is parsed: queues its nested sitemaps and buffers its pages
+    /// (`#loadSingleSitemap`).
     async fn load_sitemap(&self, sitemap: String, client: &dyn HttpClient, options: &SitemapOptions) {
-        if let Some(contents) = fetch_sitemap(&sitemap, client, options).await {
-            {
-                let mut state = self.state.lock();
-                for nested in contents.nested_sitemaps {
+        let items = parse_sitemap([SitemapSource::Url(sitemap.clone())], client, options);
+        futures::pin_mut!(items);
+        while let Some(item) = items.next().await {
+            // Left in progress, so that the loader keeps reporting it is not fully loaded.
+            if self.state.lock().abort_loading {
+                return;
+            }
+            let page = match item {
+                ParsedSitemapItem::NestedSitemap(nested) => {
+                    let mut state = self.state.lock();
                     if !state.knows_sitemap(&nested) {
                         state.pending_sitemaps.insert(nested);
                     }
+                    continue;
                 }
+                ParsedSitemapItem::Url(entry) => entry.url,
+            };
+            if self.state.lock().emitted(&page.loc) {
+                continue;
             }
-            for page in contents.pages {
-                {
-                    let state = self.state.lock();
-                    // Left in progress, so that the loader keeps reporting it is not fully loaded.
-                    if state.abort_loading {
-                        return;
-                    }
-                    if state.emitted(&page.loc) {
-                        continue;
-                    }
-                }
-                // Recorded once buffered, as in JS: a state saved while the buffer is full does not
-                // count the page as buffered, so a resumed load buffers it.
-                self.push_url(page.loc.clone()).await;
-                if let Some(entries) = self.state.lock().in_progress_entries.get_mut(&sitemap) {
-                    entries.insert(page.loc);
-                }
+            // Recorded once buffered, as in JS: a state saved while the buffer is full does not
+            // count the page as buffered, so a resumed load buffers it.
+            self.push_url(page.loc.clone()).await;
+            if let Some(entries) = self.state.lock().in_progress_entries.get_mut(&sitemap) {
+                entries.insert(page.loc);
             }
-        } else {
-            tracing::error!("Error loading sitemap contents from {sitemap}");
         }
 
         let mut state = self.state.lock();
