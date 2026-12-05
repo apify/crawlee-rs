@@ -2570,23 +2570,28 @@ async fn stop_lets_running_requests_finish_and_starts_no_more() {
 
 #[tokio::test]
 async fn teardown_from_a_handler_ends_the_run_without_waiting_for_the_running_requests() {
+    // As in JS (`AutoscaledPool.abort()`), the running requests are not cancelled: they go on
+    // after the run has ended, until they settle.
     let slot: Arc<Mutex<Option<BasicCrawler>>> = Arc::default();
     let crawler_slot = slot.clone();
+    let settled = Arc::new(AtomicUsize::new(0));
+    let settled_in_handler = settled.clone();
     let crawler = BasicCrawler::builder()
         .services(services())
         .initial_concurrency(3)
         .request_handler(move |ctx: BasicContext| {
             let crawler_slot = crawler_slot.clone();
+            let settled = settled_in_handler.clone();
             async move {
                 if ctx.request().url.ends_with("/abort") {
                     // the others have started
                     tokio::time::sleep(Duration::from_millis(200)).await;
                     let crawler = crawler_slot.lock().clone().unwrap();
-                    // Cancelled with the other running requests, once the run is ending.
                     crawler.teardown().await;
                 } else {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
                 }
+                settled.fetch_add(1, Ordering::SeqCst);
                 Ok(())
             }
         })
@@ -2594,16 +2599,24 @@ async fn teardown_from_a_handler_ends_the_run_without_waiting_for_the_running_re
         .unwrap();
     *slot.lock() = Some(crawler.clone());
     let stats = tokio::time::timeout(
-        Duration::from_secs(10),
+        Duration::from_secs(1),
         crawler.run(["https://a.dev/slow-1", "https://a.dev/slow-2", "https://a.dev/abort"]),
     )
     .await
     .expect("the run ends without waiting for the slow requests")
     .unwrap();
-    // the request that aborted may still finish, the slow ones are cancelled
+    // the request that aborted may still finish, the slow ones are still running
     assert!(stats.requests_succeeded <= 1, "{stats:?}");
     assert_eq!(stats.requests_failed, 0);
     assert!(!crawler.running());
+    assert!(settled.load(Ordering::SeqCst) <= 1);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while settled.load(Ordering::SeqCst) < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running requests settle after the run has ended");
 }
 
 #[tokio::test]
@@ -3061,7 +3074,10 @@ async fn the_final_saves_go_out_together() {
     let writes = Arc::new(AtomicUsize::new(0));
     let backend =
         SlowStatisticsWrites { inner: crawlee_core::MemoryStorageBackend::new(), delay, writes: writes.clone() };
-    let services = Services::new(Arc::new(backend));
+    // An event manager of its own: the other tests' events would wake the slow listener.
+    let configuration = Configuration::builtin_defaults();
+    let events = crawlee_core::EventManager::local(&configuration);
+    let services = Services::from_parts(configuration, Arc::new(backend), events);
     services.events.on(EventKind::PersistState, move |_| tokio::time::sleep(delay));
     let finished_at = Arc::new(Mutex::new(None));
     let set = finished_at.clone();
@@ -4136,9 +4152,12 @@ async fn the_run_after_a_paused_one_is_not_paused() {
 #[tokio::test]
 async fn a_finished_run_leaves_the_event_manager_running() {
     let configuration = Configuration { persist_state_interval: Duration::from_millis(20), ..Configuration::default() };
-    let services = Services::with_configuration(
+    // An event manager of its own, with the short interval.
+    let events = crawlee_core::EventManager::local(&configuration);
+    let services = Services::from_parts(
         configuration,
         Arc::new(crawlee_core::storage::memory::MemoryStorageBackend::new()),
+        events,
     );
     let persisted = Arc::new(AtomicUsize::new(0));
     let counter = persisted.clone();

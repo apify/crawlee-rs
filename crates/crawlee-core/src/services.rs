@@ -161,12 +161,18 @@ impl Services {
         Services::with_configuration(Configuration::from_env(), storage)
     }
 
-    /// Services with the given storage and the local event manager (see [`EventManager::local`]).
+    /// Services with the given configuration and storage, and the process-wide event manager
+    /// ([`global_event_manager`](Self::global_event_manager)), as a `ServiceLocator` built with a
+    /// configuration and a storage backend resolves it in JS. If none was set or read yet, the
+    /// local one of `configuration` becomes the process-wide one.
     pub fn with_configuration(configuration: Configuration, storage: Arc<dyn StorageBackend>) -> Self {
-        let events = EventManager::local(&configuration);
+        let events = PARTS.lock().events(Some(&configuration));
         Services::from_parts(configuration, storage, events)
     }
 
+    /// Services with the given parts, the event manager included. Crawlee for JS has one event
+    /// manager per process; another one here keeps its listeners and events apart from those of
+    /// the process-wide one, as tests that run side by side need.
     pub fn from_parts(configuration: Configuration, storage: Arc<dyn StorageBackend>, events: EventManager) -> Self {
         Services { configuration: Arc::new(configuration), purged: purge_mark(&storage), storage, events }
     }
@@ -197,11 +203,14 @@ impl Services {
         Services::with_configuration(configuration, storage)
     }
 
-    /// Services backed by a fresh in-memory storage, with
-    /// [`Configuration::builtin_defaults`]: the environment and `crawlee.json` are not read, so
-    /// tests do not depend on them.
+    /// Services for tests: a fresh in-memory storage, [`Configuration::builtin_defaults`] (the
+    /// environment and `crawlee.json` are not read, so tests do not depend on them) and an event
+    /// manager of their own (see [`from_parts`](Self::from_parts)), so that tests running side by
+    /// side do not hear each other's events.
     pub fn in_memory() -> Self {
-        Services::with_configuration(Configuration::builtin_defaults(), Arc::new(MemoryStorageBackend::new()))
+        let configuration = Configuration::builtin_defaults();
+        let events = EventManager::local(&configuration);
+        Services::from_parts(configuration, Arc::new(MemoryStorageBackend::new()), events)
     }
 
     /// The process-wide services (the global `serviceLocator` of JS). Each part not set before
@@ -606,6 +615,20 @@ mod tests {
     fn counting() -> (Services, Arc<CountingBackend>) {
         let backend = Arc::new(CountingBackend::default());
         (Services::new(backend.clone()), backend)
+    }
+
+    #[test]
+    fn services_share_the_process_wide_event_manager() {
+        let memory = || -> Arc<dyn StorageBackend> { Arc::new(MemoryStorageBackend::new()) };
+        let first = Services::with_configuration(Configuration::builtin_defaults(), memory());
+        let second = Services::from_configuration(Configuration::builtin_defaults());
+        let scoped = Services::scoped(Some(Configuration::builtin_defaults()), None);
+        let global = Services::global_event_manager();
+        for services in [first, second, scoped] {
+            assert!(services.events.same_as(&global));
+        }
+        // Only an explicit one, or that of the test services, is apart.
+        assert!(!Services::in_memory().events.same_as(&global));
     }
 
     #[tokio::test]
