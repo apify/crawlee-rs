@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crawlee_basic::{BasicContext, BasicCrawler, CrawlerSession, Router, Session, SessionPool};
+use crawlee_basic::{BasicContext, BasicCrawler, CrawlerSession, Router, Session, SessionPool, TransformedRequest};
 use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, SessionError};
 use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
@@ -1740,7 +1740,7 @@ async fn robots_txt_is_checked_after_the_filters() {
 }
 
 #[tokio::test]
-async fn a_transform_that_changes_the_url_changes_the_unique_key() {
+async fn a_transform_returns_options_unchanged_or_skip() {
     // In JS the transform edits request options and the request (and its unique key) is built
     // after it, so the unique key follows the URL the transform set.
     let keys = Arc::new(Mutex::new(Vec::new()));
@@ -1756,14 +1756,22 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
                 let options = crawlee_basic::CrawlerAddRequestsOptions::new().transform(|mut request| {
                     if request.url.ends_with("/old") {
                         request.url = "https://a.dev/new".to_owned();
+                    } else if request.url.ends_with("/skipped") {
+                        return TransformedRequest::Skip;
+                    } else if request.url.ends_with("/as-is#part") {
+                        return TransformedRequest::Unchanged;
                     } else {
-                        // `keepUrlFragment: true` in a JS transform.
-                        request.recompute_unique_key(true, false);
+                        request.keep_url_fragment = true;
                     }
-                    Some(request)
+                    TransformedRequest::Options(request)
                 });
-                let result =
-                    ctx.add_requests_with_options(["https://a.dev/old", "https://a.dev/page#part"], options).await?;
+                let urls = [
+                    "https://a.dev/old",
+                    "https://a.dev/page#part",
+                    "https://a.dev/skipped",
+                    "https://a.dev/as-is#part",
+                ];
+                let result = ctx.add_requests_with_options(urls, options).await?;
                 out.lock().extend(result.added_requests.into_iter().map(|added| added.unique_key));
                 Ok(())
             }
@@ -1772,7 +1780,7 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
         .unwrap();
 
     crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part"]);
+    assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part", "https://a.dev/as-is"]);
 }
 
 #[tokio::test]

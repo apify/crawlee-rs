@@ -29,8 +29,8 @@ pub use crate::crawler::{
     TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
 };
 pub use crate::enqueue::{
-    CrawlerAddRequestsOptions, EnqueueLinksOptions, SkipReason, SkippedRequest, SkippedRequestCallback,
-    SkippedRequestOutput, skipped_request_callback,
+    CrawlerAddRequestsOptions, EnqueueLinksOptions, RequestTransform, SkipReason, SkippedRequest,
+    SkippedRequestCallback, SkippedRequestOutput, TransformedRequest, skipped_request_callback,
 };
 pub use crate::errors::{
     ContextPipelineCleanupError, ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError,

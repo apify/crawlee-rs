@@ -155,7 +155,7 @@ pub enum RequestError {
 
 impl Request {
     /// A `GET` request for `url`, with the unique key computed from the normalized URL. Unlike
-    /// [`RequestBuilder::build`], this does not check the URL: a request queue refuses one that
+    /// [`RequestOptions::build`], this does not check the URL: a request queue refuses one that
     /// does not parse or is not `http` or `https`.
     pub fn new(url: impl Into<String>) -> Self {
         let url = url.into();
@@ -178,8 +178,8 @@ impl Request {
         }
     }
 
-    pub fn builder(url: impl Into<String>) -> RequestBuilder {
-        RequestBuilder::new(url)
+    pub fn builder(url: impl Into<String>) -> RequestOptions {
+        RequestOptions::new(url)
     }
 
     /// `userData.label`, used by the router.
@@ -230,26 +230,35 @@ impl Request {
         self.error_messages.push(message.into());
     }
 
-    /// Sets the unique key again from the URL, method and payload, as `new Request()` computes it
-    /// in Crawlee for JS with these options. For a transform that wants `keepUrlFragment` or
-    /// `useExtendedUniqueKey` (a transform that only changes the URL needs no call: the default
-    /// key is computed again after it).
-    pub fn recompute_unique_key(&mut self, keep_url_fragment: bool, use_extended_unique_key: bool) {
-        self.unique_key = compute_unique_key(
-            &self.url,
-            &self.method,
-            self.payload.as_deref(),
-            keep_url_fragment,
-            use_extended_unique_key,
-            false,
-        );
-    }
-
     /// Whether the unique key is the one computed from the URL with the default options, rather
     /// than one set explicitly (or with `keep_url_fragment`, `use_extended_unique_key` or
     /// `always_enqueue`).
     pub fn has_default_unique_key(&self) -> bool {
         self.unique_key == compute_unique_key(&self.url, &self.method, self.payload.as_deref(), false, false, false)
+    }
+
+    /// The options the request would be made from (a `Request` spread into `RequestOptions` in
+    /// JS): its unique key only when it is not the one its URL gives, and its label in its
+    /// `user_data`. What only a handled request has (retries, errors, the loaded URL) is left out.
+    pub fn to_options(&self) -> RequestOptions {
+        RequestOptions {
+            url: self.url.clone(),
+            unique_key: (!self.has_default_unique_key()).then(|| self.unique_key.clone()),
+            method: Some(self.method.clone()),
+            payload: self.payload.clone(),
+            headers: self.headers.clone(),
+            user_data: self.user_data.clone(),
+            label: None,
+            keep_url_fragment: false,
+            use_extended_unique_key: false,
+            always_enqueue: false,
+            no_retry: self.no_retry,
+            session_id: self.crawlee.session_id.clone(),
+            skip_navigation: self.crawlee.skip_navigation,
+            crawl_depth: self.crawlee.crawl_depth,
+            max_retries: self.crawlee.max_retries,
+            enqueue_strategy: self.crawlee.enqueue_strategy,
+        }
     }
 
     /// The queue id derived from the unique key, as on the Apify platform.
@@ -282,31 +291,42 @@ impl From<&url::Url> for Request {
     }
 }
 
-/// Builder for [`Request`], mirroring `RequestOptions` of Crawlee for JS.
+/// What a [`Request`] is made from (`RequestOptions`), with a builder for each option;
+/// [`build`](Self::build) makes the request (`new Request(options)`).
 #[derive(Clone, Debug, Default)]
 #[must_use]
-pub struct RequestBuilder {
-    url: String,
-    method: Option<String>,
-    payload: Option<String>,
-    headers: IndexMap<String, String>,
-    user_data: Map<String, Value>,
-    label: Option<String>,
-    unique_key: Option<String>,
-    keep_url_fragment: bool,
-    use_extended_unique_key: bool,
-    always_enqueue: bool,
-    no_retry: bool,
-    crawlee: CrawleeRequestData,
+pub struct RequestOptions {
+    pub url: String,
+    /// The unique key; computed from the URL (and the options below) without one.
+    pub unique_key: Option<String>,
+    /// The HTTP method, in any case; `GET` by default.
+    pub method: Option<String>,
+    pub payload: Option<String>,
+    pub headers: IndexMap<String, String>,
+    pub user_data: Map<String, Value>,
+    /// Stored as `user_data.label`.
+    pub label: Option<String>,
+    /// Keeps the URL fragment in the computed unique key.
+    pub keep_url_fragment: bool,
+    /// Includes the method and a payload hash in the computed unique key.
+    pub use_extended_unique_key: bool,
+    /// Makes the unique key random, so the request is enqueued even if the URL was seen before.
+    pub always_enqueue: bool,
+    pub no_retry: bool,
+    pub session_id: Option<String>,
+    pub skip_navigation: Option<bool>,
+    pub crawl_depth: Option<u32>,
+    pub max_retries: Option<u32>,
+    pub enqueue_strategy: Option<EnqueueStrategy>,
 }
 
-impl RequestBuilder {
+impl RequestOptions {
     pub fn new(url: impl Into<String>) -> Self {
-        RequestBuilder { url: url.into(), ..Default::default() }
+        RequestOptions { url: url.into(), ..Default::default() }
     }
 
     pub fn method(mut self, method: impl AsRef<str>) -> Self {
-        self.method = Some(method.as_ref().to_ascii_uppercase());
+        self.method = Some(method.as_ref().to_owned());
         self
     }
 
@@ -330,7 +350,6 @@ impl RequestBuilder {
         match serde_json::to_value(data)? {
             Value::Object(map) => {
                 self.user_data = map;
-                order_user_data(&mut self.user_data);
                 Ok(self)
             }
             other => Err(serde::ser::Error::custom(format!("user data must be a JSON object, got {other}"))),
@@ -339,7 +358,6 @@ impl RequestBuilder {
 
     pub fn user_data_map(mut self, data: Map<String, Value>) -> Self {
         self.user_data = data;
-        order_user_data(&mut self.user_data);
         self
     }
 
@@ -376,27 +394,27 @@ impl RequestBuilder {
     }
 
     pub fn max_retries(mut self, max_retries: u32) -> Self {
-        self.crawlee.max_retries = Some(max_retries);
+        self.max_retries = Some(max_retries);
         self
     }
 
     pub fn skip_navigation(mut self, skip: bool) -> Self {
-        self.crawlee.skip_navigation = Some(skip);
+        self.skip_navigation = Some(skip);
         self
     }
 
     pub fn crawl_depth(mut self, depth: u32) -> Self {
-        self.crawlee.crawl_depth = Some(depth);
+        self.crawl_depth = Some(depth);
         self
     }
 
     pub fn session_id(mut self, session_id: impl Into<String>) -> Self {
-        self.crawlee.session_id = Some(session_id.into());
+        self.session_id = Some(session_id.into());
         self
     }
 
     pub fn enqueue_strategy(mut self, strategy: EnqueueStrategy) -> Self {
-        self.crawlee.enqueue_strategy = Some(strategy);
+        self.enqueue_strategy = Some(strategy);
         self
     }
 
@@ -407,7 +425,7 @@ impl RequestBuilder {
         if !crawlee_utils::is_allowed_url_scheme(&self.url) {
             return Err(RequestError::UnsupportedScheme(self.url));
         }
-        let method = self.method.unwrap_or_else(|| "GET".to_owned());
+        let method = self.method.map_or_else(|| "GET".to_owned(), |method| method.to_ascii_uppercase());
         if method == "GET" && self.payload.as_deref().is_some_and(|p| !p.is_empty()) {
             return Err(RequestError::GetWithPayload);
         }
@@ -428,7 +446,15 @@ impl RequestBuilder {
         };
 
         let mut user_data = self.user_data;
-        let explicit = self.crawlee;
+        order_user_data(&mut user_data);
+        let explicit = CrawleeRequestData {
+            skip_navigation: self.skip_navigation,
+            crawl_depth: self.crawl_depth,
+            session_id: self.session_id,
+            max_retries: self.max_retries,
+            enqueue_strategy: self.enqueue_strategy,
+            ..CrawleeRequestData::default()
+        };
         let crawlee = match user_data.remove("__crawlee") {
             // `__crawlee` passed in user data (e.g. copied from another request) is honored.
             Some(bag @ Value::Object(_)) => {
