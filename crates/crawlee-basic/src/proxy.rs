@@ -11,7 +11,9 @@ use url::Url;
 /// A proxy assigned to a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProxyInfo {
-    pub url: Url,
+    /// The URL as it was configured (or given by the new-URL function), as in JS: not
+    /// normalized. [`proxy_url`](Self::proxy_url) parses it.
+    pub url: String,
     pub hostname: String,
     /// The port of `url` when it has one other than its scheme's default, as `new URL().port` of
     /// JS (which is `''` there).
@@ -32,17 +34,31 @@ pub struct ProxyInfo {
 }
 
 impl ProxyInfo {
-    /// A shared proxy at `url` that verifies TLS certificates.
+    /// A shared proxy at `url` that verifies TLS certificates, its [`url`](Self::url) written as
+    /// `url` serializes.
     pub fn from_url(url: Url) -> Self {
         ProxyInfo {
             hostname: url.host_str().unwrap_or_default().to_owned(),
             port: url.port(),
             username: decode_credential(url.username()),
             password: Some(decode_credential(url.password().unwrap_or_default())),
-            url,
+            url: url.into(),
             ignore_tls_errors: false,
             session_specific: false,
         }
+    }
+
+    /// A shared proxy at `url`, kept as it is written (`#toProxyInfo` of JS).
+    pub fn parse(url: &str) -> Result<Self, url::ParseError> {
+        Ok(ProxyInfo { url: url.to_owned(), ..ProxyInfo::from_url(Url::parse(url)?) })
+    }
+
+    /// [`url`](Self::url) parsed, for an HTTP client. Fails for a URL that does not parse, which
+    /// only a `ProxyInfo` built by hand can have.
+    pub fn proxy_url(&self) -> Result<Url, crawlee_http_client::HttpClientError> {
+        Url::parse(&self.url).map_err(|err| {
+            crawlee_http_client::HttpClientError::Proxy(format!("invalid proxy URL '{}': {err}", self.url))
+        })
     }
 }
 
@@ -101,9 +117,9 @@ pub type NewUrlFunction = Arc<dyn Fn() -> Option<Url> + Send + Sync>;
 pub type AsyncNewUrlFunction = Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<Option<String>>> + Send + Sync>;
 
 enum Urls {
-    /// Rotated round-robin; `None` entries mean no proxy.
+    /// Rotated round-robin; `None` entries mean no proxy. Checked to parse.
     List {
-        urls: Vec<Option<Url>>,
+        urls: Vec<Option<String>>,
         next: AtomicUsize,
     },
     Function(NewUrlFunction),
@@ -160,7 +176,7 @@ impl ProxyConfiguration {
                 if !matches!(url.scheme(), "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h") {
                     return Err(ProxyConfigurationError::UnsupportedScheme(raw.to_owned()));
                 }
-                Ok(Some(url))
+                Ok(Some(raw.to_owned()))
             })
             .collect::<Result<Vec<_>, _>>()?;
         if urls.is_empty() {
@@ -185,15 +201,18 @@ impl ProxyConfiguration {
         ProxyConfiguration { urls: Urls::AsyncFunction(Arc::new(move || Box::pin(new_url()))) }
     }
 
-    /// The next proxy URL, or `None` for no proxy (`newUrl`). Fails when an async new-URL
-    /// function fails or gives a URL that does not parse.
-    pub async fn new_url(&self) -> anyhow::Result<Option<Url>> {
+    /// The next proxy URL as it was configured, or `None` for no proxy (`newUrl`). Fails when an
+    /// async new-URL function fails or gives a URL that does not parse.
+    pub async fn new_url(&self) -> anyhow::Result<Option<String>> {
         match &self.urls {
             Urls::AsyncFunction(new_url) => match new_url().await? {
                 None => Ok(None),
-                Some(url) => Url::parse(&url).map(Some).map_err(|err| {
-                    anyhow::anyhow!("The provided newUrlFunction did not return a valid URL.\nCause: {err}")
-                }),
+                Some(url) => match Url::parse(&url) {
+                    Ok(_) => Ok(Some(url)),
+                    Err(err) => {
+                        Err(anyhow::anyhow!("The provided newUrlFunction did not return a valid URL.\nCause: {err}"))
+                    }
+                },
             },
             _ => Ok(self.next_url()),
         }
@@ -201,28 +220,35 @@ impl ProxyConfiguration {
 
     /// The entry of the list that is `url` with a password, for a proxy whose password was left
     /// out of saved state.
-    fn find_proxy_url(&self, url: &Url) -> Option<Url> {
+    fn find_proxy_url(&self, url: &str) -> Option<String> {
         let Urls::List { urls, .. } = &self.urls else {
             return None;
         };
+        let target = Url::parse(url).ok()?;
         urls.iter()
             .flatten()
             .find(|candidate| {
-                let mut without_password = (*candidate).clone();
-                let _ = without_password.set_password(None);
-                without_password == *url
+                Url::parse(candidate).is_ok_and(|mut without_password| {
+                    let _ = without_password.set_password(None);
+                    without_password == target
+                })
             })
             .cloned()
     }
 
     /// The next URL of a list or a synchronous function.
-    fn next_url(&self) -> Option<Url> {
+    fn next_url(&self) -> Option<String> {
         match &self.urls {
             Urls::List { urls, next } => urls[next.fetch_add(1, Ordering::Relaxed) % urls.len()].clone(),
-            Urls::Function(new_url) => new_url(),
+            Urls::Function(new_url) => new_url().map(String::from),
             Urls::AsyncFunction(_) => None,
         }
     }
+}
+
+/// The proxy of a URL the configuration checked.
+fn info(url: &str) -> Option<ProxyInfo> {
+    ProxyInfo::parse(url).ok()
 }
 
 impl ProxySource for ProxyConfiguration {
@@ -236,12 +262,12 @@ impl ProxySource for ProxyConfiguration {
         match restored {
             Some(restored) if restored.password.is_none() => {
                 if let Some(url) = self.find_proxy_url(&restored.url) {
-                    return Some(ProxyInfo::from_url(url));
+                    return info(&url);
                 }
                 if matches!(self.urls, Urls::AsyncFunction(_)) {
                     return Some(restored);
                 }
-                return self.next_url().map(ProxyInfo::from_url);
+                return self.next_url().as_deref().and_then(info);
             }
             Some(restored) => return Some(restored),
             None => {}
@@ -251,7 +277,7 @@ impl ProxySource for ProxyConfiguration {
                 "A ProxyConfiguration with an async new-URL function gives its proxies through new_proxy_info_async"
             );
         }
-        self.next_url().map(ProxyInfo::from_url)
+        self.next_url().as_deref().and_then(info)
     }
 
     fn new_proxy_info_async(&self, restored: Option<ProxyInfo>) -> BoxFuture<'_, anyhow::Result<Option<ProxyInfo>>> {
@@ -259,13 +285,13 @@ impl ProxySource for ProxyConfiguration {
             match restored {
                 Some(restored) if restored.password.is_none() => {
                     if let Some(url) = self.find_proxy_url(&restored.url) {
-                        return Ok(Some(ProxyInfo::from_url(url)));
+                        return Ok(info(&url));
                     }
                 }
                 Some(restored) => return Ok(Some(restored)),
                 None => {}
             }
-            Ok(self.new_url().await?.map(ProxyInfo::from_url))
+            Ok(self.new_url().await?.as_deref().and_then(info))
         })
     }
 }
@@ -297,6 +323,22 @@ mod tests {
         assert_eq!((info.username.as_str(), info.password.as_deref().unwrap()), ("groups-ž", "%FF"));
     }
 
+    /// The URL is kept as it was configured, as in JS; its port as `new URL().port` reads it.
+    #[test]
+    fn the_url_is_kept_as_configured() {
+        let config = ProxyConfiguration::new(["http://user:pass@Proxy.example:8000", "http://p2:80"]).unwrap();
+        let first = config.new_proxy_info(None).unwrap();
+        assert_eq!(
+            (first.url.as_str(), first.hostname.as_str()),
+            ("http://user:pass@Proxy.example:8000", "proxy.example")
+        );
+        assert_eq!(first.proxy_url().unwrap().as_str(), "http://user:pass@proxy.example:8000/");
+        let second = config.new_proxy_info(None).unwrap();
+        assert_eq!((second.url.as_str(), second.port), ("http://p2:80", None));
+        let broken = ProxyInfo { url: "not a url".into(), ..first };
+        assert!(broken.proxy_url().unwrap_err().is_proxy_error());
+    }
+
     /// `null` entries rotate like URLs and mean "no proxy" (`proxyUrls: [url, null]` in JS).
     #[test]
     fn null_entries_connect_directly() {
@@ -320,7 +362,7 @@ mod tests {
         });
         assert_eq!(config.new_proxy_info(None).unwrap().hostname, "p0");
         assert!(config.new_proxy_info(None).is_none(), "None means no proxy");
-        assert_eq!(config.new_url().await.unwrap().unwrap().host_str(), Some("p2"));
+        assert_eq!(config.new_url().await.unwrap().unwrap(), "http://p2:8000/");
     }
 
     #[tokio::test]

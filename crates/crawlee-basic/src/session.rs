@@ -28,7 +28,8 @@ use crawlee_http_client::{
 
 use crate::proxy::{ProxyInfo, ProxySource};
 
-/// Session limits, with the defaults of Crawlee for JS.
+/// What a new session starts from (`SessionOptions`), with the defaults of Crawlee for JS: its
+/// limits, and optionally its state.
 #[derive(Clone, Debug)]
 pub struct SessionOptions {
     /// Age after which the session is retired.
@@ -42,6 +43,17 @@ pub struct SessionOptions {
     /// The fingerprint of every session. `None`: the pool gives each new session a random one
     /// ([`create_default_session_fingerprint`]).
     pub fingerprint: Option<SessionFingerprint>,
+    /// The session's `user_data`; empty by default.
+    pub user_data: Option<Map<String, Value>>,
+    /// The session's cookies; a new jar by default. Shared by every session made with it.
+    pub cookie_jar: Option<Arc<CookieJar>>,
+    /// When the session was made; now by default.
+    pub created_at: Option<DateTime<Utc>>,
+    /// When the session expires; `created_at` plus `max_age` by default.
+    pub expires_at: Option<DateTime<Utc>>,
+    pub usage_count: u32,
+    pub error_score: f64,
+    pub retired: bool,
 }
 
 impl Default for SessionOptions {
@@ -52,6 +64,13 @@ impl Default for SessionOptions {
             error_score_decrement: 0.5,
             max_usage_count: 50,
             fingerprint: None,
+            user_data: None,
+            cookie_jar: None,
+            created_at: None,
+            expires_at: None,
+            usage_count: 0,
+            error_score: 0.0,
+            retired: false,
         }
     }
 }
@@ -118,21 +137,28 @@ fn iso(time: DateTime<Utc>) -> String {
 /// The proxy as JS saves it, without its password: saved state must not leak proxy
 /// credentials, and the proxy source restores them.
 fn proxy_info_json(proxy: &ProxyInfo) -> Value {
-    let mut url = proxy.url.clone();
     let mut json = json!({
         "hostname": proxy.hostname,
         // A string, `''` for the scheme's default port, as JS saves `new URL().port`.
         "port": proxy.port.map(|port| port.to_string()).unwrap_or_default(),
         "username": proxy.username,
     });
-    match proxy.password.as_deref() {
-        Some("") => json["password"] = "".into(),
-        Some(_) => {
-            let _ = url.set_password(None);
+    // As JS: a password is left out, and the URL saved without it, as `new URL().href` writes it.
+    let url = match proxy.password.as_deref() {
+        Some("") => {
+            json["password"] = "".into();
+            proxy.url.clone()
         }
-        None => {}
-    }
-    json["url"] = url.as_str().into();
+        Some(_) => match Url::parse(&proxy.url) {
+            Ok(mut url) => {
+                let _ = url.set_password(None);
+                url.into()
+            }
+            Err(_) => proxy.url.clone(),
+        },
+        None => proxy.url.clone(),
+    };
+    json["url"] = url.into();
     if proxy.ignore_tls_errors {
         json["ignoreTlsErrors"] = true.into();
     }
@@ -140,22 +166,30 @@ fn proxy_info_json(proxy: &ProxyInfo) -> Value {
 }
 
 impl Session {
-    pub fn new(id: String, proxy_info: Option<ProxyInfo>, options: SessionOptions) -> Self {
-        let created_at = Utc::now();
-        let expires_at = chrono::Duration::from_std(options.max_age)
-            .ok()
-            .and_then(|max_age| created_at.checked_add_signed(max_age))
-            .map_or_else(latest_expiry, |expires_at| expires_at.min(latest_expiry()));
+    pub fn new(id: String, proxy_info: Option<ProxyInfo>, mut options: SessionOptions) -> Self {
+        let created_at = options.created_at.unwrap_or_else(Utc::now);
+        // Anchored to `createdAt`, as in JS.
+        let expires_at = options.expires_at.unwrap_or_else(|| {
+            chrono::Duration::from_std(options.max_age)
+                .ok()
+                .and_then(|max_age| created_at.checked_add_signed(max_age))
+                .map_or_else(latest_expiry, |expires_at| expires_at.min(latest_expiry()))
+        });
+        let state = SessionState {
+            error_score: options.error_score,
+            usage_count: options.usage_count,
+            retired: options.retired,
+        };
         Session {
             id,
-            cookie_jar: Arc::new(CookieJar::new()),
+            cookie_jar: options.cookie_jar.take().unwrap_or_default(),
             proxy_info,
             fingerprint: Mutex::new(options.fingerprint.map(Arc::new)),
             created_at,
             expires_at,
+            user_data: Mutex::new(options.user_data.take().unwrap_or_default()),
             options,
-            user_data: Mutex::new(Map::new()),
-            state: Mutex::new(SessionState { error_score: 0.0, usage_count: 0, retired: false }),
+            state: Mutex::new(state),
         }
     }
 
@@ -668,12 +702,23 @@ impl SessionPool {
     }
 
     /// Saves the pool now (`persistState`); nothing to do before [`initialize`](Self::initialize).
-    pub async fn persist_state(&self) -> StorageResult<()> {
+    /// A failure is logged as a warning, as in JS.
+    pub async fn persist_state(&self) {
         let state = self.persistence.lock().clone();
-        match state {
-            Some(state) => state.persist().await,
-            None => Ok(()),
+        if let Some(state) = state
+            && let Err(error) = state.persist().await
+        {
+            tracing::warn!(error = %error, "Failed to persist the session pool stats to {}", self.persist_state_key());
         }
+    }
+
+    /// Discards every session, usable or retired (`reset`). The saved record is left alone:
+    /// [`reset_store`](Self::reset_store) deletes it.
+    pub fn reset(&self) {
+        let mut state = self.state.lock();
+        state.sessions.clear();
+        state.round_robin_index = 0;
+        state.restored = None;
     }
 
     /// Deletes the saved record (`resetStore`). Fails while the pool is saved on events: call
@@ -810,6 +855,33 @@ impl SessionPool {
         Ok(session)
     }
 
+    /// Makes a session with `options` overriding the pool's, through the pool's
+    /// [`CreateSessionFunction`], and adds it as [`add_session`](Self::add_session) does
+    /// (`addSession(options)` in JS): also beyond the maximum pool size, replacing a session of
+    /// the same id that is no longer usable.
+    pub async fn add_session_with(&self, options: NewSessionOptions) -> anyhow::Result<Arc<Session>> {
+        if let Some(id) = &options.id {
+            let mut state = self.state.lock();
+            if let Some(index) = state.sessions.iter().position(|existing| existing.id() == id) {
+                if state.sessions[index].is_usable() {
+                    return Err(SessionPoolError::AlreadyExists(id.clone()).into());
+                }
+                let removed = state.sessions.remove(index);
+                tracing::debug!("Removed Session - {}", removed.id());
+            }
+        }
+        {
+            let mut state = self.state.lock();
+            if !self.has_space_for_session(&state) {
+                state.remove_retired_sessions();
+            }
+        }
+        let session = self.create_session_with(options).await?;
+        tracing::debug!("Adding new Session - {}", session.id());
+        self.state.lock().sessions.push(session.clone());
+        Ok(session)
+    }
+
     /// The usable session with this id, if any (`getSession(sessionId)` in JS). The crawler fails
     /// a request bound to a session that is missing here with `MissingSessionError`.
     pub fn get_session_by_id(&self, id: &str) -> Option<Arc<Session>> {
@@ -899,7 +971,7 @@ mod tests {
         let options = SessionPoolOptions { persist_state_key: Some("POOL".into()), ..Default::default() };
         let pool = SessionPool::open(options, None, &services).await.unwrap();
         let session = pool.get_session().await.unwrap();
-        pool.persist_state().await.unwrap();
+        pool.persist_state().await;
         let store = services.open_key_value_store(&crawlee_core::StorageIdentifier::Default).await.unwrap();
         let saved: Value = store.get_value("POOL").await.unwrap().expect("saved");
         assert_eq!(saved["sessions"][0]["id"], session.id());
@@ -1199,6 +1271,53 @@ mod tests {
         assert!(Arc::ptr_eq(&pool.get_session().await.unwrap(), &second));
     }
 
+    #[test]
+    fn session_options_can_set_the_state_of_a_session() {
+        let created_at = Utc::now() - chrono::Duration::seconds(100);
+        let jar = Arc::new(CookieJar::new());
+        let session = Session::new(
+            "s".into(),
+            None,
+            SessionOptions {
+                max_age: Duration::from_secs(60),
+                created_at: Some(created_at),
+                usage_count: 4,
+                error_score: 1.5,
+                user_data: Some(json!({ "token": "t" }).as_object().unwrap().clone()),
+                cookie_jar: Some(jar.clone()),
+                ..SessionOptions::default()
+            },
+        );
+        assert_eq!(session.created_at(), created_at);
+        // Anchored to `created_at`, so the session has already expired.
+        assert_eq!(session.expires_at(), created_at + chrono::Duration::seconds(60));
+        assert!(session.is_expired());
+        assert_eq!((session.usage_count(), session.error_score()), (4, 1.5));
+        assert_eq!(session.user_data()["token"], "t");
+        assert!(Arc::ptr_eq(session.cookie_jar(), &jar));
+
+        let retired = Session::new("r".into(), None, SessionOptions { retired: true, ..SessionOptions::default() });
+        assert!(retired.is_retired());
+    }
+
+    #[tokio::test]
+    async fn sessions_are_added_with_options_and_the_pool_reset() {
+        let pool = SessionPool::with_id("add", SessionPoolOptions::default(), None);
+        let options = |id: &str| NewSessionOptions { id: Some(id.into()), ..NewSessionOptions::default() };
+        let added = pool.add_session_with(options("mine")).await.unwrap();
+        assert_eq!(added.id(), "mine");
+        assert!(added.fingerprint().is_some(), "made as the pool makes its sessions");
+        let error = pool.add_session_with(options("mine")).await.unwrap_err();
+        assert_eq!(error.to_string(), "Cannot add session with id 'mine' as it already exists in the pool");
+        added.retire();
+        let replaced = pool.add_session_with(options("mine")).await.unwrap();
+        assert!(!Arc::ptr_eq(&added, &replaced));
+        assert_eq!((pool.usable_count(), pool.retired_count()), (1, 0));
+
+        pool.reset();
+        assert_eq!((pool.usable_count(), pool.retired_count()), (0, 0));
+    }
+
     #[tokio::test]
     async fn sessions_get_a_default_fingerprint_that_is_saved() {
         let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
@@ -1309,7 +1428,8 @@ mod tests {
         let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
         restored.restore(record.clone()).unwrap();
         let proxy = |id: &str| restored.get_session_by_id(id).unwrap().proxy_info().cloned().unwrap();
-        assert_eq!(proxy("listed").url.as_str(), "http://user:secret@p1:8000/");
+        // The entry of the list, as it was configured.
+        assert_eq!(proxy("listed").url, "http://user:secret@p1:8000");
         assert_eq!(proxy("listed").password.as_deref(), Some("secret"));
         assert_eq!(proxy("unlisted").hostname, "p1", "a new proxy: the old one's password is gone");
         assert_eq!(proxy("open").hostname, "p3");

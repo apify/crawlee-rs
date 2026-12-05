@@ -70,6 +70,8 @@ pub struct SitemapRequestLoaderOptions {
     pub sitemap: SitemapOptions,
     /// Stop loading after this long.
     pub timeout: Option<Duration>,
+    /// Stop loading once this is cancelled (`signal`); with `timeout`, whichever comes first.
+    pub signal: Option<tokio_util::sync::CancellationToken>,
     /// Sitemaps loaded at once, nested ones included. 1 by default.
     pub concurrency: usize,
     pub persist_state_key: String,
@@ -90,6 +92,7 @@ impl SitemapRequestLoaderOptions {
             enqueue_strategy: EnqueueStrategy::SameHostname,
             sitemap: SitemapOptions::default(),
             timeout: None,
+            signal: None,
             concurrency: 1,
             persist_state_key: STATE_KEY.to_owned(),
             persistence_enabled: true,
@@ -379,6 +382,13 @@ impl SitemapRequestLoader {
                 shared.state.lock().abort_loading = true;
             }));
         }
+        if let Some(signal) = options.signal {
+            let shared = shared.clone();
+            tasks.push(tokio::spawn(async move {
+                signal.cancelled().await;
+                shared.state.lock().abort_loading = true;
+            }));
+        }
         Ok(Arc::new(SitemapRequestLoader { services: services.clone(), shared, persistence, tasks }))
     }
 
@@ -458,6 +468,12 @@ impl RequestLoader for SitemapRequestLoader {
 
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let mut state = self.shared.state.lock();
+        if !state.in_progress.contains(&request.url) {
+            return Err(crawlee_core::StorageError::InvalidArgument(format!(
+                "The request is not being processed (url: {})",
+                request.url
+            )));
+        }
         state.handled += 1;
         state.in_progress.shift_remove(&request.url);
         state.request_data.remove(&request.url);

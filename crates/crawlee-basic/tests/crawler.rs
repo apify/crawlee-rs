@@ -126,6 +126,29 @@ async fn add_requests_filters_each_batch_as_it_is_read() {
     assert_eq!(all, ["https://a.dev/skip-1", "https://a.dev/skip-2"]);
 }
 
+/// A request keeps the strategy it already had, as JS's `Request` constructor does (`??=`).
+#[tokio::test]
+async fn adding_a_request_keeps_its_strategy() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push(ctx.request().crawlee.enqueue_strategy);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let mut request = Request::new("https://a.dev/");
+    request.crawlee.enqueue_strategy = Some(crawlee_core::EnqueueStrategy::SameHostname);
+    crawler.add_requests([request]).await.unwrap();
+    crawler.run(Vec::<Request>::new()).await.unwrap();
+    assert_eq!(*seen.lock(), [Some(crawlee_core::EnqueueStrategy::SameHostname)]);
+}
+
 /// A request queue whose batches after the first fail to be added.
 struct LaterBatchesFail(RequestQueue);
 
@@ -191,9 +214,10 @@ impl RequestManager for LaterBatchesFail {
     }
 }
 
-/// Collects the messages of the errors logged while it is the default subscriber.
+/// Collects the messages of the errors (and apart, the warnings) logged while it is the default
+/// subscriber.
 #[derive(Clone, Default)]
-struct ErrorLog(Arc<Mutex<Vec<String>>>);
+struct ErrorLog(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for ErrorLog {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -213,14 +237,37 @@ impl tracing::Subscriber for ErrorLog {
                 }
             }
         }
-        if *event.metadata().level() == tracing::Level::ERROR {
-            let mut message = Message(String::new());
-            event.record(&mut message);
-            self.0.lock().push(message.0);
-        }
+        let messages = match *event.metadata().level() {
+            tracing::Level::ERROR => &self.0,
+            tracing::Level::WARN => &self.1,
+            _ => return,
+        };
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        messages.lock().push(message.0);
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn the_nothing_processed_warning_is_logged_once_per_crawler() {
+    let log = ErrorLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let services = services();
+    let crawler = noop_crawler().services(services.clone()).build().unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let warned =
+        || log.1.lock().iter().filter(|message| message.starts_with("This crawl processed no requests")).count();
+    for _ in 0..2 {
+        crawler.run(["https://a.dev/"]).await.unwrap();
+    }
+    assert_eq!(warned(), 1, "once for this crawler");
+    let other = noop_crawler().services(services).build().unwrap();
+    for _ in 0..3 {
+        other.run(["https://a.dev/"]).await.unwrap();
+    }
+    assert_eq!(warned(), 2, "and once for another");
 }
 
 /// The requests of a background batch that could not be added are not lost silently.
@@ -438,6 +485,71 @@ async fn deferred_cleanups_run_after_the_error_handlers_in_reverse_order() {
             "cleanup 1.1",
         ]
     );
+}
+
+#[tokio::test]
+async fn pipeline_cleanups_get_the_failure_after_the_error_handlers() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (in_handler, in_error_handler) = (seen.clone(), seen.clone());
+
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                let attempt = ctx.request().retry_count;
+                let in_cleanup = seen.clone();
+                ctx.on_cleanup(move |failure: crawlee_basic::CleanupFailure| async move {
+                    let failure = failure.map(|error| format!("{error:#}"));
+                    in_cleanup.lock().push(format!("cleanup {attempt}: {failure:?}"));
+                    Ok(())
+                });
+                if attempt == 0 {
+                    anyhow::bail!("boom")
+                }
+                Ok(())
+            }
+        })
+        .error_handler(move |_ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let seen = in_error_handler.clone();
+            async move {
+                seen.lock().push("error handler".into());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(*seen.lock(), ["error handler", "cleanup 0: Some(\"boom\")", "cleanup 1: None"]);
+}
+
+#[tokio::test]
+async fn a_failing_pipeline_cleanup_stops_the_crawl() {
+    let ran: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let log = ran.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                let first = log.clone();
+                ctx.on_cleanup(move |_| async move {
+                    first.lock().push(1);
+                    Ok(())
+                });
+                ctx.on_cleanup(|_| async { anyhow::bail!("cannot close") });
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let error = crawler.run(["https://a.dev/"]).await.unwrap_err();
+    assert!(error.chain().any(|cause| cause.is::<crawlee_basic::ContextPipelineCleanupError>()), "{error:#}");
+    assert!(format!("{error:#}").contains("cannot close"), "{error:#}");
+    assert!(ran.lock().is_empty(), "the cleanups registered before the failing one are skipped");
 }
 
 #[tokio::test]
@@ -1680,11 +1792,11 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
     tokio::time::timeout(Duration::from_secs(5), crawler.teardown())
         .await
         .expect("teardown does not wait for the request");
-    assert!(!crawler.running());
     let saved: Option<Value> =
         crawler.key_value_store().await.unwrap().get_value("CRAWLEE_CRAWLER_STATISTICS_teardown").await.unwrap();
     assert!(saved.is_some(), "the final statistics are saved before teardown returns");
-    run.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run).await.expect("the run ends").unwrap().unwrap();
+    assert!(!crawler.running());
 
     // Without a run, the state is saved again, as in JS.
     crawler.teardown().await;
@@ -1822,7 +1934,7 @@ async fn same_domain_delay_is_offered_to_a_supplied_throttling_manager() {
     let build = |options: ThrottlingOptions| {
         BasicCrawler::builder()
             .services(services.clone())
-            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone())))
+            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone()).unwrap()))
             .same_domain_delay(Duration::from_secs(1))
             .request_handler(|_ctx: BasicContext| async move { Ok(()) })
             .build()
@@ -2673,7 +2785,7 @@ async fn always_rate_limited(services: &Services, keep_alive: bool, hits: Arc<At
     };
     let queue = services.open_request_queue(&crawlee_core::StorageIdentifier::alias("stall")).await.unwrap();
     let queue = Arc::new(queue);
-    let manager = Arc::new(ThrottlingRequestManager::new(options, services, queue));
+    let manager = Arc::new(ThrottlingRequestManager::new(options, services, queue).unwrap());
     let throttler = manager.clone();
     BasicCrawler::builder()
         .services(services.clone())
@@ -3443,7 +3555,7 @@ async fn a_session_pool_saves_itself_without_a_crawler() {
     let pool = Arc::new(SessionPool::with_id("standalone", SessionPoolOptions::default(), None));
     pool.initialize(&services).await.unwrap();
     pool.add_session(Session::new("mine".into(), None, SessionOptions::default())).unwrap();
-    pool.persist_state().await.unwrap();
+    pool.persist_state().await;
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     let saved: Value = store.get_value("CRAWLEE_SESSION_POOL_STATE_standalone").await.unwrap().unwrap();
     assert_eq!(saved["sessions"][0]["id"], "mine");

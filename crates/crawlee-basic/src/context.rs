@@ -25,7 +25,7 @@ use crawlee_core::{
 use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, RedirectMode, SendOptions};
 
 use crate::enqueue::{CrawlerAddRequestsOptions, EnqueueError, SkippedRequestCallback};
-use crate::errors::SkipRequestError;
+use crate::errors::{ContextPipelineCleanupError, SkipRequestError};
 use crate::proxy::ProxyInfo;
 use crate::robots::RobotsCache;
 use crate::send_request::SendRequestOptions;
@@ -188,20 +188,33 @@ pub struct RequestScope {
 /// Gives the HTML of the page an error snapshot saves.
 pub type ErrorSnapshotSource = Arc<dyn Fn() -> String + Send + Sync>;
 
-/// Cleanups registered by the handlers of one attempt.
+/// The failure of an attempt, as its cleanups receive it.
+pub type CleanupFailure = Option<Arc<anyhow::Error>>;
+
+type PipelineCleanup = Box<dyn FnOnce(CleanupFailure) -> BoxFuture<'static, anyhow::Result<()>> + Send>;
+
+/// Cleanups registered during one attempt, in registration order, and the attempt's failure.
 #[derive(Default)]
-pub(crate) struct DeferredCleanups(Mutex<Vec<BoxFuture<'static, anyhow::Result<()>>>>);
+pub(crate) struct DeferredCleanups {
+    cleanups: Mutex<Vec<PipelineCleanup>>,
+    failure: Mutex<CleanupFailure>,
+}
 
 impl DeferredCleanups {
-    /// Runs the cleanups in reverse registration order, as Crawlee for JS does; a failing one is
-    /// logged at debug level and does not stop the others.
-    pub(crate) async fn run(&self) {
-        let cleanups = std::mem::take(&mut *self.0.lock());
+    fn push(&self, cleanup: PipelineCleanup) {
+        self.cleanups.lock().push(cleanup);
+    }
+
+    /// Runs the cleanups in reverse registration order with the attempt's failure, as the
+    /// context pipeline of Crawlee for JS does. The first one to fail stops the rest, and its
+    /// error comes back as a [`ContextPipelineCleanupError`].
+    pub(crate) async fn run(&self) -> Result<(), ContextPipelineCleanupError> {
+        let cleanups = std::mem::take(&mut *self.cleanups.lock());
+        let failure = self.failure.lock().take();
         for cleanup in cleanups.into_iter().rev() {
-            if let Err(error) = cleanup.await {
-                tracing::debug!(error = %error, "Error in deferred cleanup");
-            }
+            cleanup(failure.clone()).await.map_err(ContextPipelineCleanupError)?;
         }
+        Ok(())
     }
 }
 
@@ -240,9 +253,14 @@ impl RequestScope {
         })
     }
 
-    /// Runs the cleanups registered during the attempt (`registerDeferredCleanup`).
-    pub(crate) async fn run_deferred_cleanups(&self) {
-        self.cleanups.run().await;
+    /// Runs the cleanups registered during the attempt (`registerDeferredCleanup`, `onCleanup`).
+    pub(crate) async fn run_deferred_cleanups(&self) -> Result<(), ContextPipelineCleanupError> {
+        self.cleanups.run().await
+    }
+
+    /// Records why the attempt failed, for its cleanups.
+    pub(crate) fn record_failure(&self, failure: Arc<anyhow::Error>) {
+        *self.cleanups.failure.lock() = Some(failure);
     }
 
     pub(crate) fn take_returned(&self) -> Option<Request> {
@@ -363,7 +381,28 @@ impl BasicContext {
     where
         F: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        self.scope.cleanups.0.lock().push(Box::pin(cleanup));
+        self.scope.cleanups.push(Box::new(move |_| {
+            Box::pin(async move {
+                if let Err(error) = cleanup.await {
+                    tracing::debug!(error = %error, "Error in deferred cleanup");
+                }
+                Ok(())
+            })
+        }));
+    }
+
+    /// Registers `cleanup` to run once the attempt is over (`onCleanup` of a context pipeline
+    /// step), with the error the attempt failed with, or `None` when it succeeded. Cleanups run
+    /// in reverse registration order after the error handler or failed request handler, together
+    /// with those of [`register_deferred_cleanup`](Self::register_deferred_cleanup). Unlike those,
+    /// a failing cleanup stops the ones registered before it and the crawl, with a
+    /// [`ContextPipelineCleanupError`] (a critical error).
+    pub fn on_cleanup<F, Fut>(&self, cleanup: F)
+    where
+        F: FnOnce(CleanupFailure) -> Fut + Send + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        self.scope.cleanups.push(Box::new(move |failure| Box::pin(cleanup(failure))));
     }
 
     /// Keeps `value` on this attempt of the request, replacing the value of the same type kept
@@ -564,7 +603,7 @@ impl BasicContext {
     /// Sends an HTTP request with this request's session (cookies, proxy and fingerprint).
     pub async fn send_request(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
         let options = SendOptions {
-            proxy_url: self.session_proxy().map(|proxy| proxy.url.clone()),
+            proxy_url: self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
             timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
@@ -580,7 +619,10 @@ impl BasicContext {
     pub async fn send_request_with(&self, options: SendRequestOptions) -> anyhow::Result<HttpResponse> {
         let request = options.build_request(self.request())?;
         let send_options = SendOptions {
-            proxy_url: options.proxy_url.clone().or_else(|| self.session_proxy().map(|proxy| proxy.url.clone())),
+            proxy_url: match options.proxy_url.clone() {
+                Some(url) => Some(url),
+                None => self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
+            },
             cookie_jar: options
                 .cookie_jar
                 .clone()

@@ -700,7 +700,8 @@ impl RequestFilter {
         if let Some(session_id) = &options.session_id {
             request.crawlee.session_id = Some(session_id.clone());
         }
-        // A request keeps the strategy it was enqueued with.
+        // A request keeps the strategy it was enqueued with: JS's `Request` constructor sets it
+        // with `??=`, and every source here is a request.
         request.crawlee.enqueue_strategy.get_or_insert(self.strategy);
 
         if self.shared.max_crawl_depth.is_some_and(|max| request.crawl_depth() > max) {

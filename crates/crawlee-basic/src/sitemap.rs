@@ -469,9 +469,12 @@ impl Sitemap {
 #[derive(Clone, Debug)]
 pub struct DiscoverSitemapsOptions {
     pub proxy_url: Option<Url>,
-    /// How long the whole discovery may take (`timeoutMillis`, 60 s): the stream ends then.
-    /// To end it earlier, drop it (`signal` in JS).
+    /// How long the whole discovery may take (`timeoutMillis`, 60 s): requests still pending
+    /// then are abandoned, as failed. What was found stays, and a URL that names a sitemap is
+    /// still given, as in JS.
     pub timeout: Duration,
+    /// Abandons the pending requests the same way once cancelled (`signal`).
+    pub signal: Option<tokio_util::sync::CancellationToken>,
     /// The timeout of each request (`requestTimeoutMillis`, 20 s).
     pub request_timeout: Duration,
 }
@@ -481,6 +484,7 @@ impl Default for DiscoverSitemapsOptions {
         DiscoverSitemapsOptions {
             proxy_url: None,
             timeout: Duration::from_secs(60),
+            signal: None,
             request_timeout: Duration::from_secs(20),
         }
     }
@@ -506,27 +510,66 @@ async fn url_exists(url: String, client: &dyn HttpClient, options: &DiscoverSite
         .is_ok_and(|response| (200..400).contains(&response.status.as_u16()))
 }
 
-/// The sitemaps of one site, found from `urls` of it.
-async fn discover_for_site(
+/// `future`, unless the discovery is aborted first (its timeout elapses or its signal is
+/// cancelled), as JS passes its abort signal to every request.
+async fn abortable<T>(
+    future: impl Future<Output = T>,
+    deadline: tokio::time::Instant,
+    options: &DiscoverSitemapsOptions,
+) -> Option<T> {
+    // Checked first: the timer rounds a deadline up, so an elapsed one may not fire at once.
+    if tokio::time::Instant::now() >= deadline || options.signal.as_ref().is_some_and(|signal| signal.is_cancelled()) {
+        return None;
+    }
+    let cancelled = async {
+        match &options.signal {
+            Some(signal) => signal.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    tokio::select! {
+        biased;
+        () = tokio::time::sleep_until(deadline) => None,
+        () = cancelled => None,
+        output = future => Some(output),
+    }
+}
+
+/// The sitemaps of one site, found from `urls` of it: those its robots.txt lists as soon as it
+/// is read, then the URL that names a sitemap or the well-known paths that exist.
+fn discover_for_site<'a>(
     hostname: String,
     urls: Vec<String>,
-    client: &dyn HttpClient,
-    options: &DiscoverSitemapsOptions,
-) -> Vec<String> {
-    let mut found = Vec::new();
+    client: &'a dyn HttpClient,
+    options: &'a DiscoverSitemapsOptions,
+    deadline: tokio::time::Instant,
+) -> BoxStream<'a, String> {
     let send_options = SendOptions {
         proxy_url: options.proxy_url.clone(),
         timeout: Some(options.request_timeout),
         ..SendOptions::default()
     };
-    match RobotsTxtFile::find_with_options(&urls[0], client, &send_options).await {
-        // All the sitemaps it lists, also on other sites: they are scoped when loaded.
-        Ok(robots) => found.extend(robots.sitemaps_matching(EnqueueStrategy::All)),
-        Err(error) => tracing::warn!(%error, "Failed to fetch robots.txt file for {hostname}"),
-    }
-    if let Some(sitemap) = urls.iter().find(|url| SITEMAP_FILE_REGEX.is_match(url)) {
-        found.push(sitemap.clone());
-    } else if let Ok(mut first) = Url::parse(&urls[0]) {
+    let first = urls[0].clone();
+    let robots = async move {
+        let found = abortable(RobotsTxtFile::find_with_options(&first, client, &send_options), deadline, options).await;
+        match found {
+            // All the sitemaps it lists, also on other sites: they are scoped when loaded.
+            Some(Ok(robots)) => robots.sitemaps_matching(EnqueueStrategy::All),
+            Some(Err(error)) => {
+                tracing::warn!(%error, "Failed to fetch robots.txt file for {hostname}");
+                Vec::new()
+            }
+            None => {
+                tracing::warn!(error = "This operation was aborted", "Failed to fetch robots.txt file for {hostname}");
+                Vec::new()
+            }
+        }
+    };
+    let rest = async move {
+        if let Some(sitemap) = urls.iter().find(|url| SITEMAP_FILE_REGEX.is_match(url)) {
+            return vec![sitemap.clone()];
+        }
+        let Ok(mut first) = Url::parse(&urls[0]) else { return Vec::new() };
         // Well-known paths of the same origin, without the query and fragment of the URL.
         first.set_query(None);
         first.set_fragment(None);
@@ -537,11 +580,13 @@ async fn discover_for_site(
                 first.to_string()
             })
             .collect();
-        let exists =
-            futures::future::join_all(candidates.iter().map(|url| url_exists(url.clone(), client, options))).await;
-        found.extend(candidates.into_iter().zip(exists).filter_map(|(url, exists)| exists.then_some(url)));
-    }
-    found
+        let exists = futures::future::join_all(candidates.iter().map(|url| async move {
+            abortable(url_exists(url.clone(), client, options), deadline, options).await.unwrap_or(false)
+        }))
+        .await;
+        candidates.into_iter().zip(exists).filter_map(|(url, exists)| exists.then_some(url)).collect()
+    };
+    stream::once(robots).chain(stream::once(rest)).flat_map(stream::iter).boxed()
 }
 
 /// The sitemaps of the sites of `urls` (`discoverValidSitemaps`): for each site (by hostname),
@@ -560,17 +605,13 @@ pub fn discover_valid_sitemaps<'a>(
         let hostname = Url::parse(url)?.host_str().unwrap_or_default().to_owned();
         sites.entry(hostname).or_default().push(url.clone());
     }
-    let per_site = sites.into_iter().filter(|(hostname, _)| !hostname.is_empty()).map(|(hostname, urls)| {
-        stream::once(discover_for_site(hostname, urls, client, options)).map(stream::iter).flatten().boxed()
-    });
-    let mut seen = HashSet::new();
     let deadline = tokio::time::Instant::now() + options.timeout;
-    // Ends when the timeout elapses, also while a request is pending; what is found after the
-    // deadline is dropped, so that the timeout holds whichever is polled first.
-    let discovered = stream::select_all(per_site)
-        .take_until(tokio::time::sleep_until(deadline))
-        .take_while(move |_| std::future::ready(tokio::time::Instant::now() < deadline))
-        .filter(move |url| std::future::ready(seen.insert(url.clone())));
+    let per_site = sites
+        .into_iter()
+        .filter(|(hostname, _)| !hostname.is_empty())
+        .map(|(hostname, urls)| discover_for_site(hostname, urls, client, options, deadline));
+    let mut seen = HashSet::new();
+    let discovered = stream::select_all(per_site).filter(move |url| std::future::ready(seen.insert(url.clone())));
     Ok(discovered.boxed())
 }
 

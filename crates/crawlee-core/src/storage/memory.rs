@@ -355,28 +355,35 @@ impl KeyValueStoreBackend for MemoryKeyValueStore {
     async fn list_keys(&self, options: KeyValueStoreListKeysOptions) -> StorageResult<KeyValueStoreListKeysResult> {
         let mut state = self.state.lock();
         state.timestamps.touch(false);
-        let limit = options.limit.unwrap_or(1000).max(1);
-
-        let mut matching = state
+        let limit = options.limit.map(|limit| limit.max(1));
+        let mut matching: Vec<&KeyValueStoreRecord> = state
             .records
             .values()
             .filter(|record| options.prefix.as_deref().is_none_or(|prefix| record.key.starts_with(prefix)))
-            .filter(|record| options.exclusive_start_key.as_deref().is_none_or(|start| record.key.as_str() > start));
-
+            .collect();
+        if let Some(start) = options.exclusive_start_key.as_deref().filter(|start| !start.is_empty()) {
+            let Some(position) = matching.iter().position(|record| record.key == start) else {
+                return Err(StorageError::InvalidArgument(format!(
+                    "exclusiveStartKey \"{start}\" was not found in the key-value store. This is likely a bug — the \
+                     key may have been deleted between paginated listKeys calls."
+                )));
+            };
+            matching.drain(..=position);
+        }
+        let is_truncated = limit.is_some_and(|limit| matching.len() > limit);
         let items: Vec<KeyValueStoreItemData> = matching
-            .by_ref()
-            .take(limit)
+            .into_iter()
+            .take(limit.unwrap_or(usize::MAX))
             .map(|record| KeyValueStoreItemData {
                 key: record.key.clone(),
                 size: record.value.len(),
                 content_type: record.content_type.clone().unwrap_or_else(|| "application/octet-stream".to_owned()),
             })
             .collect();
-        let is_truncated = matching.next().is_some();
 
         Ok(KeyValueStoreListKeysResult {
             count: items.len(),
-            limit,
+            limit: limit.unwrap_or(items.len()),
             exclusive_start_key: options.exclusive_start_key,
             is_truncated,
             next_exclusive_start_key: if is_truncated { items.last().map(|item| item.key.clone()) } else { None },
@@ -694,6 +701,34 @@ mod tests {
 
     async fn queue() -> Arc<dyn RequestQueueBackend> {
         MemoryStorageBackend::new().create_request_queue_backend(&StorageIdentifier::Default).await.unwrap()
+    }
+
+    /// As JS's memory client: all keys without a limit, and an unknown start key is an error.
+    #[tokio::test]
+    async fn listing_keys_follows_js() {
+        let store =
+            MemoryStorageBackend::new().create_key_value_store_backend(&StorageIdentifier::Default).await.unwrap();
+        for i in 0..1005 {
+            let record = KeyValueStoreRecord { key: format!("k{i:04}"), value: "v".into(), content_type: None };
+            store.set_value(record).await.unwrap();
+        }
+        let all = store.list_keys(KeyValueStoreListKeysOptions::default()).await.unwrap();
+        assert_eq!((all.count, all.limit, all.is_truncated, all.next_exclusive_start_key), (1005, 1005, false, None));
+
+        let options = |start: &str, limit| KeyValueStoreListKeysOptions {
+            exclusive_start_key: Some(start.to_owned()),
+            limit,
+            prefix: None,
+        };
+        let page = store.list_keys(options("k1000", Some(2))).await.unwrap();
+        let keys: Vec<_> = page.items.iter().map(|item| item.key.as_str()).collect();
+        assert_eq!(
+            (keys, page.is_truncated, page.next_exclusive_start_key.as_deref()),
+            (vec!["k1001", "k1002"], true, Some("k1002"))
+        );
+        let error = store.list_keys(options("k0000x", None)).await.unwrap_err();
+        assert!(error.to_string().starts_with("exclusiveStartKey \"k0000x\" was not found"), "{error}");
+        assert_eq!(store.list_keys(options("", Some(1))).await.unwrap().items[0].key, "k0000");
     }
 
     #[tokio::test]

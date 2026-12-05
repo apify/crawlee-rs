@@ -20,6 +20,61 @@ pub struct LoadSnapshot {
     pub is_overloaded: bool,
 }
 
+/// What a [`SnapshotStore`] keeps: a [`LoadSnapshot`], or a signal's own snapshot that adds its
+/// measurement to one (`T extends LoadSnapshot` in JS).
+pub trait Snapshot: Clone + Send + 'static {
+    fn load(&self) -> LoadSnapshot;
+}
+
+impl Snapshot for LoadSnapshot {
+    fn load(&self) -> LoadSnapshot {
+        *self
+    }
+}
+
+/// A snapshot of [`MemoryLoadSignal`] (`MemorySnapshot`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MemorySnapshot {
+    pub load: LoadSnapshot,
+    /// The memory in use, when the `SystemInfo` event had it.
+    pub used_bytes: Option<u64>,
+}
+
+/// A snapshot of [`CpuLoadSignal`] (`CpuSnapshot`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CpuSnapshot {
+    pub load: LoadSnapshot,
+    /// `Math.ceil(cpuCurrentUsage / 100)`, as in JS.
+    pub used_ratio: f64,
+}
+
+/// A snapshot of [`EventLoopLoadSignal`] (`EventLoopSnapshot`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EventLoopSnapshot {
+    pub load: LoadSnapshot,
+    /// How much later than `max_blocked` the snapshot came (`exceededMillis`).
+    pub exceeded: Duration,
+}
+
+/// A snapshot of [`StorageBackendLoadSignal`] (`StorageBackendSnapshot`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StorageBackendSnapshot {
+    pub load: LoadSnapshot,
+    /// The rate-limit errors the backend had counted by then (`rateLimitErrorCount`).
+    pub rate_limit_error_count: u64,
+}
+
+macro_rules! snapshot {
+    ($($name:ident),*) => {
+        $(impl Snapshot for $name {
+            fn load(&self) -> LoadSnapshot {
+                self.load
+            }
+        })*
+    };
+}
+snapshot!(MemorySnapshot, CpuSnapshot, EventLoopSnapshot, StorageBackendSnapshot);
+
 /// How loaded a resource was over a time window.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct LoadSignalInfo {
@@ -83,48 +138,74 @@ pub trait LoadSignal: Send + Sync + 'static {
 }
 
 /// Snapshots of one signal, pruned to the longest sample window.
-#[derive(Debug, Default)]
-pub struct SnapshotStore {
-    snapshots: VecDeque<LoadSnapshot>,
+#[derive(Debug)]
+pub struct SnapshotStore<T = LoadSnapshot> {
+    snapshots: VecDeque<T>,
     history: Option<Duration>,
 }
 
-impl SnapshotStore {
+impl<T> Default for SnapshotStore<T> {
+    fn default() -> Self {
+        SnapshotStore { snapshots: VecDeque::new(), history: None }
+    }
+}
+
+impl<T: Snapshot> SnapshotStore<T> {
+    /// Keeps the snapshots within `window` of the newest (`useSampleWindow`); until called,
+    /// nothing is pruned.
     pub fn use_sample_window(&mut self, window: Duration) {
         self.history = Some(window);
     }
 
-    pub fn push(&mut self, snapshot: LoadSnapshot) {
+    /// Adds `snapshot`, pruning those older than the window before its creation time.
+    pub fn push(&mut self, snapshot: T) {
+        let now = snapshot.load().created_at;
+        self.push_at(snapshot, now);
+    }
+
+    /// Adds `snapshot`, pruning those older than the window before `now` (`push(snapshot, now)`).
+    pub fn push_at(&mut self, snapshot: T, now: DateTime<Utc>) {
         if let Some(history) = self.history {
             let limit = chrono::Duration::from_std(history).unwrap_or(chrono::Duration::MAX);
-            while self.snapshots.front().is_some_and(|oldest| snapshot.created_at - oldest.created_at > limit) {
+            while self.snapshots.front().is_some_and(|oldest| now - oldest.load().created_at > limit) {
                 self.snapshots.pop_front();
             }
         }
         self.snapshots.push_back(snapshot);
     }
 
-    /// Snapshots within `duration` of the newest one; the window is relative to the newest
-    /// snapshot, not to now.
-    pub fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
+    /// Snapshots within `duration` of the newest one (`getSample`); the window is relative to
+    /// the newest snapshot, not to now. All of them without a duration.
+    pub fn sample(&self, duration: Option<Duration>) -> Vec<T> {
         let Some(duration) = duration.filter(|duration| !duration.is_zero()) else {
-            return self.snapshots.iter().copied().collect();
+            return self.snapshots.iter().cloned().collect();
         };
-        let Some(latest) = self.snapshots.back() else {
+        let Some(latest) = self.snapshots.back().map(|latest| latest.load().created_at) else {
             return Vec::new();
         };
         let limit = chrono::Duration::from_std(duration).unwrap_or(chrono::Duration::MAX);
-        let start = self.snapshots.iter().rposition(|s| latest.created_at - s.created_at > limit).map_or(0, |i| i + 1);
-        self.snapshots.range(start..).copied().collect()
+        let start = self.snapshots.iter().rposition(|s| latest - s.load().created_at > limit).map_or(0, |i| i + 1);
+        self.snapshots.range(start..).cloned().collect()
     }
 
-    pub fn last(&self) -> Option<&LoadSnapshot> {
+    /// Every snapshot kept, oldest first (`getAll`).
+    pub fn all(&self) -> &VecDeque<T> {
+        &self.snapshots
+    }
+
+    pub fn last(&self) -> Option<&T> {
         self.snapshots.back()
     }
 
+    /// Drops every snapshot (`clear`).
     pub fn clear(&mut self) {
         self.snapshots.clear();
     }
+}
+
+/// The base snapshots of `snapshots`, as [`LoadSignal::sample`] gives them.
+fn loads<T: Snapshot>(snapshots: Vec<T>) -> Vec<LoadSnapshot> {
+    snapshots.iter().map(Snapshot::load).collect()
 }
 
 /// The time-weighted share of overloaded snapshots. Each snapshot but the first weighs as much
@@ -227,7 +308,7 @@ impl Default for MemoryLoadSignalOptions {
 /// [`available_memory_ratio`](crawlee_core::Configuration::available_memory_ratio) of the total.
 pub struct MemoryLoadSignal {
     options: MemoryLoadSignalOptions,
-    store: Arc<Mutex<SnapshotStore>>,
+    store: Arc<Mutex<SnapshotStore<MemorySnapshot>>>,
     subscription: Subscription,
 }
 
@@ -260,6 +341,10 @@ impl LoadSignal for MemoryLoadSignal {
         let configuration = &services.configuration;
         let fixed_max_bytes = configuration.memory_mbytes.filter(|&mb| mb > 0).map(|mb| (mb * 1024 * 1024) as f64);
         let ratio = configuration.available_memory_ratio;
+        // `!availableMemoryRatio` in JS: 0 or NaN.
+        if fixed_max_bytes.is_none() && (ratio == 0.0 || ratio.is_nan()) {
+            return Err("availableMemoryRatio is not set in configuration.".into());
+        }
         if fixed_max_bytes.is_none() {
             tracing::debug!(
                 "Setting max memory of this run to {} % of available memory. Use the CRAWLEE_MEMORY_MBYTES or \
@@ -283,7 +368,10 @@ impl LoadSignal for MemoryLoadSignal {
             };
             // Without the used memory, JS compares `undefined`: never overloaded, but still recorded.
             let used = info.mem_current_bytes.map_or(f64::NAN, |used| used as f64);
-            store.lock().push(LoadSnapshot { created_at: info.created_at, is_overloaded: used / max_bytes > max_used_ratio });
+            store.lock().push(MemorySnapshot {
+                load: LoadSnapshot { created_at: info.created_at, is_overloaded: used / max_bytes > max_used_ratio },
+                used_bytes: info.mem_current_bytes,
+            });
 
             let critical = max_bytes * max_used_ratio + max_bytes * (1.0 - max_used_ratio) * RESERVE_MEMORY_RATIO;
             let mut last_warning = last_warning.lock();
@@ -307,7 +395,7 @@ impl LoadSignal for MemoryLoadSignal {
     }
 
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
-        self.store.lock().sample(duration)
+        loads(self.store.lock().sample(duration))
     }
 }
 
@@ -329,7 +417,7 @@ impl Default for CpuLoadSignalOptions {
 /// [`max_used_cpu_ratio`](crawlee_core::Configuration::max_used_cpu_ratio).
 pub struct CpuLoadSignal {
     options: CpuLoadSignalOptions,
-    store: Arc<Mutex<SnapshotStore>>,
+    store: Arc<Mutex<SnapshotStore<CpuSnapshot>>>,
     subscription: Subscription,
 }
 
@@ -358,7 +446,10 @@ impl LoadSignal for CpuLoadSignal {
         }
         let store = self.store.clone();
         self.subscription.subscribe(&services.events, move |info| {
-            store.lock().push(LoadSnapshot { created_at: info.created_at, is_overloaded: info.is_cpu_overloaded });
+            store.lock().push(CpuSnapshot {
+                load: LoadSnapshot { created_at: info.created_at, is_overloaded: info.is_cpu_overloaded },
+                used_ratio: (info.cpu_current_usage / 100.0).ceil(),
+            });
         });
         Ok(())
     }
@@ -368,7 +459,7 @@ impl LoadSignal for CpuLoadSignal {
     }
 
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
-        self.store.lock().sample(duration)
+        loads(self.store.lock().sample(duration))
     }
 }
 
@@ -395,7 +486,7 @@ impl Default for EventLoopLoadSignalOptions {
 /// handler code that does not yield).
 pub struct EventLoopLoadSignal {
     options: EventLoopLoadSignalOptions,
-    store: Arc<Mutex<SnapshotStore>>,
+    store: Arc<Mutex<SnapshotStore<EventLoopSnapshot>>>,
     ticker: Ticker,
 }
 
@@ -429,9 +520,12 @@ impl LoadSignal for EventLoopLoadSignal {
             let now = tokio::time::Instant::now();
             let late = previous.map(|previous| now.duration_since(previous).saturating_sub(interval));
             previous = Some(now);
-            store.lock().push(LoadSnapshot {
-                created_at: Utc::now(),
-                is_overloaded: late.is_some_and(|late| late > max_blocked),
+            store.lock().push(EventLoopSnapshot {
+                load: LoadSnapshot {
+                    created_at: Utc::now(),
+                    is_overloaded: late.is_some_and(|late| late > max_blocked),
+                },
+                exceeded: late.map_or(Duration::ZERO, |late| late.saturating_sub(max_blocked)),
             });
         });
         Ok(())
@@ -442,7 +536,7 @@ impl LoadSignal for EventLoopLoadSignal {
     }
 
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
-        self.store.lock().sample(duration)
+        loads(self.store.lock().sample(duration))
     }
 }
 
@@ -465,12 +559,15 @@ impl Default for StorageBackendLoadSignalOptions {
     }
 }
 
+/// The retry whose rate-limit errors the storage signal counts (`RATE_LIMIT_ERROR_RETRY_COUNT`).
+const RATE_LIMIT_ERROR_RETRY_COUNT: usize = 2;
+
 /// Rate-limit errors of the storage backend (from
 /// [`StorageBackend::rate_limit_errors`](crawlee_core::StorageBackend::rate_limit_errors)). Local
 /// storages never report any; a platform storage does.
 pub struct StorageBackendLoadSignal {
     options: StorageBackendLoadSignalOptions,
-    store: Arc<Mutex<SnapshotStore>>,
+    store: Arc<Mutex<SnapshotStore<StorageBackendSnapshot>>>,
     ticker: Ticker,
 }
 
@@ -500,14 +597,17 @@ impl LoadSignal for StorageBackendLoadSignal {
         let store = self.store.clone();
         let storage = services.storage.clone();
         let max_errors = self.options.max_errors;
-        let mut previous: Option<u64> = None;
         self.ticker.start(self.options.snapshot_interval, move || {
-            let errors = storage.rate_limit_errors();
-            let delta = previous.map(|previous| errors.saturating_sub(previous));
-            previous = Some(errors);
-            store.lock().push(LoadSnapshot {
-                created_at: Utc::now(),
-                is_overloaded: delta.is_some_and(|delta| delta > max_errors),
+            // The errors of requests that failed on their third attempt, as in JS.
+            let errors = storage.rate_limit_errors().get(RATE_LIMIT_ERROR_RETRY_COUNT).copied().unwrap_or(0);
+            let mut store = store.lock();
+            let delta = store.last().map(|previous| errors.saturating_sub(previous.rate_limit_error_count));
+            store.push(StorageBackendSnapshot {
+                load: LoadSnapshot {
+                    created_at: Utc::now(),
+                    is_overloaded: delta.is_some_and(|delta| delta > max_errors),
+                },
+                rate_limit_error_count: errors,
             });
         });
         Ok(())
@@ -518,7 +618,7 @@ impl LoadSignal for StorageBackendLoadSignal {
     }
 
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
-        self.store.lock().sample(duration)
+        loads(self.store.lock().sample(duration))
     }
 }
 
@@ -620,5 +720,42 @@ mod tests {
 
         let overloaded: Vec<bool> = signal.sample(None).iter().map(|snapshot| snapshot.is_overloaded).collect();
         assert_eq!(overloaded, [false, true, false]);
+    }
+
+    /// The memory snapshots keep the used memory, and a ratio of 0 cannot start, as in JS.
+    #[tokio::test]
+    async fn memory_snapshots_keep_the_used_bytes_and_a_zero_ratio_fails() {
+        let services = Services::in_memory();
+        let signal = MemoryLoadSignal::new(MemoryLoadSignalOptions::default());
+        let context = LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) };
+        signal.start(&context).unwrap();
+        services.events.emit(Event::SystemInfo(SystemInfo {
+            created_at: Utc::now(),
+            cpu_current_usage: 0.0,
+            is_cpu_overloaded: false,
+            mem_total_bytes: Some(1 << 30),
+            mem_current_bytes: Some(1 << 20),
+        }));
+        services.events.wait_for_all_listeners_to_complete().await;
+        signal.stop();
+        assert_eq!(signal.store.lock().all().iter().map(|s| s.used_bytes).collect::<Vec<_>>(), [Some(1 << 20)]);
+
+        let mut configuration = (*services.configuration).clone();
+        configuration.available_memory_ratio = 0.0;
+        let zero = Services::from_parts(configuration, services.storage.clone(), services.events.clone());
+        let context = LoadSignalStartContext { services: &zero, max_sample_window: Duration::from_secs(60) };
+        let error = MemoryLoadSignal::new(MemoryLoadSignalOptions::default()).start(&context).unwrap_err();
+        assert_eq!(error.to_string(), "availableMemoryRatio is not set in configuration.");
+    }
+
+    #[test]
+    fn stores_prune_against_the_time_given() {
+        let mut store = SnapshotStore::default();
+        store.use_sample_window(Duration::from_secs(1));
+        store.push(at(0, false));
+        store.push(at(500, true));
+        store.push_at(at(600, false), at(1_200, false).created_at);
+        assert_eq!(store.all().len(), 2, "the first is over 1 s before the time given");
+        assert_eq!(store.last(), Some(&at(600, false)));
     }
 }

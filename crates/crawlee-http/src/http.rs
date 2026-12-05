@@ -1,6 +1,5 @@
 //! [`HttpCrawler`]: fetches each request over HTTP and hands the response to the handler.
 
-use std::collections::HashSet;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
@@ -30,6 +29,7 @@ use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
 use crate::body::Body;
 use crate::charset::Charset;
 use crate::html::{Document, Element, Selection};
+use crate::inspect;
 
 type HookFuture<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 
@@ -87,6 +87,22 @@ pub const MIME_XHTML: &str = "application/xhtml+xml";
 pub const MIME_XML: &str = "application/xml";
 pub const MIME_TEXT_XML: &str = "text/xml";
 pub const MIME_JSON: &str = "application/json";
+
+/// The MIME types a pipeline accepts, in the order they were added (a JS `Set`).
+#[derive(Debug)]
+struct MimeTypes(Vec<String>);
+
+impl MimeTypes {
+    fn contains(&self, mime: &str) -> bool {
+        self.0.iter().any(|supported| supported == mime)
+    }
+
+    fn insert(&mut self, mime: String) {
+        if !self.contains(&mime) {
+            self.0.push(mime);
+        }
+    }
+}
 
 /// Settings of the HTTP pipeline, with the defaults of Crawlee for JS.
 #[derive(Clone)]
@@ -581,7 +597,7 @@ impl HttpContext {
 #[derive(Clone, Debug)]
 pub struct HttpPipeline {
     options: Arc<HttpCrawlerOptions>,
-    supported_mime_types: Arc<HashSet<String>>,
+    supported_mime_types: Arc<MimeTypes>,
     /// Why the options are not valid, which fails the crawler's `build()`.
     invalid: Option<Arc<str>>,
 }
@@ -590,8 +606,8 @@ impl HttpPipeline {
     /// The pipeline. An `additional_mime_types` entry that is not a valid type fails the
     /// crawler's `build()`, as the JS constructor throws; [`try_new`](Self::try_new) fails at once.
     pub fn new(options: HttpCrawlerOptions) -> Self {
-        let mut supported: HashSet<String> =
-            [MIME_HTML, MIME_XHTML, MIME_XML, MIME_TEXT_XML, MIME_JSON].into_iter().map(str::to_owned).collect();
+        let mut supported =
+            MimeTypes([MIME_HTML, MIME_TEXT_XML, MIME_XHTML, MIME_XML, MIME_JSON].map(str::to_owned).into());
         let mut invalid = None;
         for mime_type in &options.additional_mime_types {
             if mime_type == "*/*" {
@@ -655,13 +671,7 @@ impl HttpPipeline {
                     request.url,
                     request.id.as_deref().unwrap_or_default()
                 );
-                let jar = crawlee_http_client::CookieJar::new();
-                for pair in [lower, upper].into_iter().flat_map(|header| header.split(';')).map(str::trim) {
-                    if !pair.is_empty() {
-                        jar.set_cookie(pair, &url);
-                    }
-                }
-                Some(jar.cookie_header(&url).unwrap_or_default())
+                Some(crawlee_http_client::merge_cookies(&url, &[lower, upper]))
             }
             _ => None,
         };
@@ -718,12 +728,15 @@ impl HttpPipeline {
 
     /// The error of an error status code, from its body.
     fn error_status(&self, status: u16, content_type: &ContentType, text: &str) -> anyhow::Error {
-        // Errors are often sent as JSON, so its message comes first.
+        // Errors are often sent as JSON, so its message comes first: `${message}`, or the whole
+        // body as `util.inspect` writes it when the message is missing or falsy.
         if content_type.mime == MIME_JSON
             && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
         {
-            let message =
-                json.get("message").and_then(|m| m.as_str()).map(str::to_owned).unwrap_or_else(|| json.to_string());
+            let message = match json.get("message") {
+                Some(message) if !inspect::is_falsy(message) => inspect::template_string(message),
+                _ => inspect::inspect(&json),
+            };
             return anyhow::anyhow!("{status} - {message}");
         }
         if self.options.additional_http_error_status_codes.contains(&status) {
@@ -760,10 +773,7 @@ impl HttpPipeline {
         match err {
             HttpClientError::Proxy(message) => SessionError::new(message).into(),
             err @ HttpClientError::BodyTooLarge { .. } => NonRetryableError::new(err.to_string()).into(),
-            err @ HttpClientError::Timeout(_) => anyhow::anyhow!(
-                "Navigation timed out after {} seconds. ({err})",
-                self.options.navigation_timeout.as_secs_f64()
-            ),
+            HttpClientError::Timeout(_) => self.navigation_timed_out(),
             err => err.into(),
         }
     }
@@ -794,8 +804,7 @@ impl HttpPipeline {
         let supported =
             self.supported_mime_types.contains(&content_type.mime) || self.supported_mime_types.contains("*/*");
         if !supported && !transient {
-            let mut allowed: Vec<&str> = self.supported_mime_types.iter().map(String::as_str).collect();
-            allowed.sort_unstable();
+            let allowed = &self.supported_mime_types.0;
             return Err(NonRetryableError::new(format!(
                 "Resource {request_url} served Content-Type {}, but only {} are allowed. Skipping resource.",
                 content_type.mime,
@@ -855,7 +864,11 @@ impl Middleware<BasicContext> for HttpPipeline {
             }
         });
         let send_options = SendOptions {
-            proxy_url: ctx.proxy_info().map(|proxy| proxy.url.clone()),
+            proxy_url: ctx
+                .proxy_info()
+                .map(crawlee_basic::ProxyInfo::proxy_url)
+                .transpose()
+                .map_err(|err| self.map_client_error(err))?,
             cookie_jar,
             timeout: Some(self.remaining(&window)?),
             // A man-in-the-middle proxy can only turn verification off.
@@ -1008,6 +1021,28 @@ mod tests {
             .request_handler(|_ctx: HttpContext| async move { Ok(()) })
             .build();
         assert!(matches!(built, Err(crawlee_basic::BuildError::InvalidOptions(_))));
+    }
+
+    #[test]
+    fn error_messages_follow_js() {
+        let pipeline = HttpPipeline::new(HttpCrawlerOptions {
+            additional_mime_types: vec!["text/plain".into()],
+            ..HttpCrawlerOptions::default()
+        });
+        let json = parse_content_type("application/json");
+        let error = |body: &str| pipeline.error_status(500, &json, body).to_string();
+        assert_eq!(error(r#"{"message":"Nope"}"#), "500 - Nope");
+        assert_eq!(error(r#"{"message":404}"#), "500 - 404");
+        assert_eq!(error(r#"{"message":"","code":7}"#), "500 - { message: '', code: 7 }");
+        assert_eq!(error(r#"{"error":"x"}"#), "500 - { error: 'x' }");
+
+        // The allowed types in the order they were added, as JS's `Set`.
+        let error = pipeline.check_content_type("https://a.test/", 200, &parse_content_type("image/png")).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Resource https://a.test/ served Content-Type image/png, but only text/html, text/xml, \
+             application/xhtml+xml, application/xml, application/json, text/plain are allowed. Skipping resource."
+        );
     }
 
     fn content_type(header: Option<&str>, url: &str) -> (String, Option<String>) {

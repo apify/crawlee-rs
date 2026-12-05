@@ -7,6 +7,7 @@ pub mod events;
 pub mod global_storages;
 pub mod recoverable_state;
 pub mod request;
+pub mod serialization;
 pub mod services;
 pub mod storage;
 pub mod system_info;

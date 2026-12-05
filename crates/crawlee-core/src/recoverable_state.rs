@@ -152,6 +152,9 @@ struct Inner<S> {
     store: OnceCell<KeyValueStore>,
     listener: Mutex<Option<ListenerId>>,
     initialized: AtomicBool,
+    /// Whether [`initialize`](RecoverableState::initialize) or [`reset`](RecoverableState::reset)
+    /// established the state; before that it is not saved, as in JS (where it is `null`).
+    established: AtomicBool,
     loaded: AtomicBool,
     /// The record last saved or restored, which a save leaves alone when the state still gives it.
     /// Its lock also keeps saves from overtaking each other.
@@ -203,6 +206,7 @@ impl<S: PersistedState> RecoverableState<S> {
                 store: OnceCell::new(),
                 listener: Mutex::new(None),
                 initialized: AtomicBool::new(false),
+                established: AtomicBool::new(false),
                 loaded: AtomicBool::new(false),
                 saved: tokio::sync::Mutex::new(None),
                 timeout: Mutex::new(PERSISTENCE_TIMEOUT),
@@ -251,6 +255,7 @@ impl<S: PersistedState> RecoverableState<S> {
 
     /// Loads the saved record (once), then starts saving on every `PersistState` event.
     pub async fn initialize(&self) -> StorageResult<()> {
+        self.inner.established.store(true, Ordering::Release);
         if self.inner.initialized.swap(true, Ordering::AcqRel) || !self.inner.persistence_enabled {
             return Ok(());
         }
@@ -327,6 +332,7 @@ impl<S: PersistedState> RecoverableState<S> {
     /// Resets the state (not the saved record).
     pub fn reset(&self) {
         self.inner.state.reset();
+        self.inner.established.store(true, Ordering::Release);
     }
 
     /// Deletes the saved record. Fails while the state is being saved on events, which would
@@ -334,7 +340,9 @@ impl<S: PersistedState> RecoverableState<S> {
     pub async fn reset_store(&self) -> StorageResult<()> {
         if self.inner.listener.lock().is_some() {
             return Err(StorageError::InvalidArgument(format!(
-                "Cannot clear the state persisted under key '{}' while it is still being persisted; call teardown() first",
+                "Cannot clear the state persisted under key '{}' while it is still being persisted periodically - the \
+                 next PERSIST_STATE event would write it straight back. Use reset() to reset the state itself, or \
+                 teardown() before clearing the record.",
                 self.inner.key
             )));
         }
@@ -347,9 +355,10 @@ impl<S: PersistedState> RecoverableState<S> {
     }
 
     /// Saves the state now, unless the record would be the one last saved or restored (or, without
-    /// a record, the initial state).
+    /// a record, the initial state). Before [`initialize`](Self::initialize) or
+    /// [`reset`](Self::reset), there is no state to save yet, as in JS.
     pub async fn persist(&self) -> StorageResult<()> {
-        if !self.inner.persistence_enabled {
+        if !self.inner.persistence_enabled || !self.inner.established.load(Ordering::Acquire) {
             return Ok(());
         }
         let store = self.store().await?;
@@ -434,6 +443,24 @@ mod tests {
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 6 }));
         state.reset_store().await.unwrap();
         assert!(!store.record_exists("COUNTER").await.unwrap());
+    }
+
+    /// Before `initialize` or `reset` there is no state to save, as in JS: a previous run's record
+    /// stays.
+    #[tokio::test]
+    async fn nothing_is_saved_before_the_state_is_established() {
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        store.set_value("COUNTER", &Counter { count: 5 }).await.unwrap();
+        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+        state.state().lock().count = 1;
+        state.persist().await.unwrap();
+        state.teardown().await;
+        assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
+
+        state.reset();
+        state.persist().await.unwrap();
+        assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 0 }));
     }
 
     /// A key-value store in which a `PersistState` event arrives while a record is being read,

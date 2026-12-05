@@ -439,11 +439,19 @@ pub fn items_to_csv(items: &[Value], collect_all_keys: bool) -> String {
 pub fn serialize_items<T: Serialize + ?Sized>(data: &T) -> StorageResult<Vec<DatasetItem>> {
     let items = match data.serialize(SequenceItems) {
         Ok(items) => items,
-        Err(SequenceError::NotASequence) => vec![serde_json::value::to_raw_value(data)?],
+        Err(SequenceError::NotASequence) => {
+            let item = serde_json::value::to_raw_value(data)?;
+            if !item.get().starts_with('{') {
+                return Err(not_an_object(item.get()));
+            }
+            vec![item]
+        }
         Err(SequenceError::Json(err)) => return Err(err.into()),
     };
-    if let Some(bad) = items.iter().find(|item| !item.get().starts_with('{')) {
-        return Err(not_an_object(bad.get()));
+    if let Some(index) = items.iter().position(|item| !item.get().starts_with('{')) {
+        return Err(StorageError::InvalidArgument(format!(
+            "Data item at index {index} is not an object. You can push only objects into a dataset."
+        )));
     }
     Ok(items)
 }
@@ -613,15 +621,55 @@ impl serde::Serializer for SequenceItems {
     }
 }
 
+/// The data pushed is neither an object nor an array (the message of `@apify/validations`).
 fn not_an_object(json: &str) -> StorageError {
-    let preview: String = json.chars().take(50).collect();
-    StorageError::InvalidArgument(format!("Dataset items must be JSON objects, got: {preview}"))
+    let received = match serde_json::from_str::<Value>(json) {
+        Ok(Value::Null) => "received null".to_owned(),
+        Ok(Value::String(text)) if text.is_empty() => "received an empty string".to_owned(),
+        Ok(Value::String(text)) => {
+            const MAX: usize = 200;
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let text = match units.len() > MAX {
+                true => format!("{}… ({} more characters)", String::from_utf16_lossy(&units[..MAX]), units.len() - MAX),
+                false => text,
+            };
+            format!("received the string `{text}`")
+        }
+        Ok(Value::Number(number)) => format!(
+            "received the number `{}`",
+            crawlee_utils::js::number_to_string(number.as_f64().unwrap_or(f64::NAN))
+        ),
+        Ok(Value::Bool(value)) => format!("received the boolean `{value}`"),
+        _ => "received object".to_owned(),
+    };
+    StorageError::InvalidArgument(format!("Invalid input: expected object, {received}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::storage::backend::StorageIdentifier;
+
+    #[test]
+    fn items_that_are_not_objects_are_rejected_with_the_messages_of_js() {
+        let message = |error: StorageError| match error {
+            StorageError::InvalidArgument(message) => message,
+            other => panic!("{other}"),
+        };
+        assert_eq!(
+            message(serialize_items(&serde_json::json!([{ "a": 1 }, [1]])).unwrap_err()),
+            "Data item at index 1 is not an object. You can push only objects into a dataset."
+        );
+        assert_eq!(
+            message(serialize_items("abc").unwrap_err()),
+            "Invalid input: expected object, received the string `abc`"
+        );
+        assert_eq!(
+            message(serialize_items(&5).unwrap_err()),
+            "Invalid input: expected object, received the number `5`"
+        );
+        assert_eq!(message(serialize_items(&()).unwrap_err()), "Invalid input: expected object, received null");
+    }
 
     #[tokio::test]
     async fn pages_and_reduce_without_a_memo_as_in_js() {

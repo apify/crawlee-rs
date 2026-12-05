@@ -31,8 +31,6 @@ pub struct Services {
     /// Set once the run-scoped storages were purged, so that they are purged once per backend
     /// even when several crawlers, or several `Services` over the backend, use it.
     purged: Arc<tokio::sync::OnceCell<()>>,
-    /// The storages opened so far, so that every open of one storage returns the same instance.
-    storages: Arc<StorageCache>,
 }
 
 impl std::fmt::Debug for Services {
@@ -43,7 +41,94 @@ impl std::fmt::Debug for Services {
 
 static GLOBAL: OnceLock<Services> = OnceLock::new();
 
+/// The process-wide services, each set or created on first use (the global `serviceLocator` of
+/// JS). Once read or set, a part cannot be replaced by another instance.
+#[derive(Default)]
+struct GlobalParts {
+    configuration: Option<Arc<Configuration>>,
+    storage: Option<Arc<dyn StorageBackend>>,
+    events: Option<EventManager>,
+}
+
+static PARTS: Mutex<GlobalParts> = Mutex::new(GlobalParts { configuration: None, storage: None, events: None });
+
+impl GlobalParts {
+    fn configuration(&mut self) -> Arc<Configuration> {
+        self.configuration
+            .get_or_insert_with(|| {
+                tracing::debug!("No configuration set, implicitly creating and using default Configuration.");
+                Arc::new(Configuration::from_env())
+            })
+            .clone()
+    }
+
+    fn storage(&mut self) -> Arc<dyn StorageBackend> {
+        if let Some(storage) = &self.storage {
+            return storage.clone();
+        }
+        tracing::debug!(
+            "No storage backend set, implicitly creating and using the default storage backend \
+             (FileSystemStorageBackend when persistStorage is enabled, MemoryStorageBackend otherwise)."
+        );
+        if self.configuration.is_none() {
+            tracing::warn!(
+                "Implicit creation of storage backend will implicitly set configuration as side effect. It is \
+                 advised to explicitly first set the configuration instead."
+            );
+        }
+        let storage = default_storage(&self.configuration());
+        self.storage = Some(storage.clone());
+        storage
+    }
+
+    /// The event manager, created from `configuration` (else the global one) on first use.
+    fn events(&mut self, configuration: Option<&Configuration>) -> EventManager {
+        if let Some(events) = &self.events {
+            return events.clone();
+        }
+        tracing::debug!("No event manager set, implicitly creating and using default LocalEventManager.");
+        let events = match configuration {
+            Some(configuration) => EventManager::local(configuration),
+            None => {
+                if self.configuration.is_none() {
+                    tracing::warn!(
+                        "Implicit creation of event manager will implicitly set configuration as side effect. It \
+                         is advised to explicitly first set the configuration instead."
+                    );
+                }
+                EventManager::local(&self.configuration())
+            }
+        };
+        self.events = Some(events.clone());
+        events
+    }
+}
+
+/// The storage `configuration` asks for: files under
+/// [`storage_dir`](Configuration::storage_dir) when
+/// [`persist_storage`](Configuration::persist_storage) is set (and the `fs-storage` feature is
+/// enabled), process memory otherwise.
+fn default_storage(configuration: &Configuration) -> Arc<dyn StorageBackend> {
+    #[cfg(feature = "fs-storage")]
+    if configuration.persist_storage {
+        return Arc::new(crate::storage::file_system::FileSystemStorageBackend::new(configuration.storage_dir.clone()));
+    }
+    let _ = configuration;
+    Arc::new(MemoryStorageBackend::new())
+}
+
+/// The storages opened so far, by backend, shared by every `Services` of the process as JS's one
+/// `StorageInstanceManager`.
+fn shared_storages() -> &'static StorageCache {
+    static STORAGES: OnceLock<StorageCache> = OnceLock::new();
+    STORAGES.get_or_init(StorageCache::default)
+}
+
 type PurgeMark = Arc<tokio::sync::OnceCell<()>>;
+
+fn same_backend(a: &Arc<dyn StorageBackend>, b: &Arc<dyn StorageBackend>) -> bool {
+    std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b))
+}
 
 /// The purge mark of `storage`, shared by every `Services` over it: JS keeps it on the backend
 /// (`__purged`), so that a backend is purged once however it is reached.
@@ -61,9 +146,13 @@ fn purge_mark(storage: &Arc<dyn StorageBackend>) -> PurgeMark {
     mark
 }
 
+/// A global service was set after it had been read, or set to another instance.
 #[derive(Debug, thiserror::Error)]
-#[error("the global services were already initialized; set them before first use")]
-pub struct ServiceConflictError;
+#[error("Service {service} is already in use.")]
+pub struct ServiceConflictError {
+    /// `Configuration`, `StorageBackend` or `EventManager`.
+    pub service: &'static str,
+}
 
 impl Services {
     /// Services with the given storage and the [`Configuration`] of the environment and
@@ -79,13 +168,7 @@ impl Services {
     }
 
     pub fn from_parts(configuration: Configuration, storage: Arc<dyn StorageBackend>, events: EventManager) -> Self {
-        Services {
-            configuration: Arc::new(configuration),
-            purged: purge_mark(&storage),
-            storage,
-            events,
-            storages: Arc::default(),
-        }
+        Services { configuration: Arc::new(configuration), purged: purge_mark(&storage), storage, events }
     }
 
     /// These services with some parts replaced; the others stay those of `self`. A crawler's own
@@ -110,13 +193,8 @@ impl Services {
     /// [`persist_storage`](Configuration::persist_storage) is set (and the `fs-storage` feature
     /// is enabled), process memory otherwise.
     pub fn from_configuration(configuration: Configuration) -> Self {
-        #[cfg(feature = "fs-storage")]
-        if configuration.persist_storage {
-            let storage =
-                Arc::new(crate::storage::file_system::FileSystemStorageBackend::new(configuration.storage_dir.clone()));
-            return Services::with_configuration(configuration, storage);
-        }
-        Services::with_configuration(configuration, Arc::new(MemoryStorageBackend::new()))
+        let storage = default_storage(&configuration);
+        Services::with_configuration(configuration, storage)
     }
 
     /// Services backed by a fresh in-memory storage, with the built-in defaults of
@@ -126,22 +204,125 @@ impl Services {
         Services::with_configuration(Configuration::default(), Arc::new(MemoryStorageBackend::new()))
     }
 
-    /// The process-wide services. Unless [`set_global`](Self::set_global) was called first, they
-    /// are created on first use from [`Configuration::from_env`]: with the defaults, storages are
-    /// files under `./storage`, as in Crawlee for JS.
+    /// The process-wide services (the global `serviceLocator` of JS). Each part not set before
+    /// is created now: the configuration from [`Configuration::from_env`], the storage it asks for
+    /// (with the defaults, files under `./storage`) and the local event manager. Reading them
+    /// locks every part.
     pub fn global() -> &'static Services {
-        GLOBAL.get_or_init(|| Services::from_configuration(Configuration::from_env()))
+        GLOBAL.get_or_init(|| {
+            let mut parts = PARTS.lock();
+            let configuration = parts.configuration();
+            let storage = parts.storage();
+            let events = parts.events(None);
+            Services { configuration, purged: purge_mark(&storage), storage, events }
+        })
     }
 
-    /// Whether the process-wide services exist yet (read or set). An SDK that installs its own
+    /// The global configuration (`serviceLocator.getConfiguration()`), created from
+    /// [`Configuration::from_env`] if none was set. Locks it.
+    pub fn global_configuration() -> Arc<Configuration> {
+        PARTS.lock().configuration()
+    }
+
+    /// The global storage backend (`serviceLocator.getStorageBackend()`), created from the global
+    /// configuration if none was set. Locks both.
+    pub fn global_storage() -> Arc<dyn StorageBackend> {
+        PARTS.lock().storage()
+    }
+
+    /// The process-wide event manager (`serviceLocator.getEventManager()`), the local one of the
+    /// global configuration if none was set. Locks both.
+    pub fn global_event_manager() -> EventManager {
+        PARTS.lock().events(None)
+    }
+
+    /// Sets the global configuration (`serviceLocator.setConfiguration()`). Fails once another
+    /// instance was read or set.
+    pub fn set_global_configuration(configuration: impl Into<Arc<Configuration>>) -> Result<(), ServiceConflictError> {
+        let configuration = configuration.into();
+        let mut parts = PARTS.lock();
+        match &parts.configuration {
+            Some(current) if Arc::ptr_eq(current, &configuration) => Ok(()),
+            Some(_) => Err(ServiceConflictError { service: "Configuration" }),
+            None => {
+                parts.configuration = Some(configuration);
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets the global storage backend (`serviceLocator.setStorageBackend()`). Fails once
+    /// another instance was read or set.
+    pub fn set_global_storage(storage: Arc<dyn StorageBackend>) -> Result<(), ServiceConflictError> {
+        let mut parts = PARTS.lock();
+        match &parts.storage {
+            Some(current) if same_backend(current, &storage) => Ok(()),
+            Some(_) => Err(ServiceConflictError { service: "StorageBackend" }),
+            None => {
+                parts.storage = Some(storage);
+                Ok(())
+            }
+        }
+    }
+
+    /// Sets the process-wide event manager (`serviceLocator.setEventManager()`). Fails once
+    /// another one was read or set.
+    pub fn set_global_event_manager(events: EventManager) -> Result<(), ServiceConflictError> {
+        let mut parts = PARTS.lock();
+        match &parts.events {
+            Some(current) if current.same_as(&events) => Ok(()),
+            Some(_) => Err(ServiceConflictError { service: "EventManager" }),
+            None => {
+                parts.events = Some(events);
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether any global service exists yet (read or set). An SDK that installs its own
     /// services checks this to detect storages used before it was initialized.
     pub fn is_global_set() -> bool {
-        GLOBAL.get().is_some()
+        let parts = PARTS.lock();
+        parts.configuration.is_some() || parts.storage.is_some() || parts.events.is_some()
     }
 
-    /// Sets the process-wide services. Fails once they have been read or set.
+    /// Sets the configuration, the storage and the event manager of `services` as the global
+    /// ones, all or none: fails if another instance of any of them was read or set.
     pub fn set_global(services: Services) -> Result<(), ServiceConflictError> {
-        GLOBAL.set(services).map_err(|_| ServiceConflictError)
+        let mut parts = PARTS.lock();
+        if parts.configuration.as_ref().is_some_and(|current| !Arc::ptr_eq(current, &services.configuration)) {
+            return Err(ServiceConflictError { service: "Configuration" });
+        }
+        if parts.storage.as_ref().is_some_and(|current| !same_backend(current, &services.storage)) {
+            return Err(ServiceConflictError { service: "StorageBackend" });
+        }
+        if parts.events.as_ref().is_some_and(|current| !current.same_as(&services.events)) {
+            return Err(ServiceConflictError { service: "EventManager" });
+        }
+        parts.configuration = Some(services.configuration.clone());
+        parts.storage = Some(services.storage.clone());
+        parts.events = Some(services.events.clone());
+        // Unless the global services were built already, from these same parts.
+        let _ = GLOBAL.set(services);
+        Ok(())
+    }
+
+    /// The services of a crawler given its own `configuration` or `storage` (a scoped
+    /// `ServiceLocator` in JS): what is not given is the global part if it was read or set,
+    /// else created for the crawler alone (the storage from the crawler's configuration). The
+    /// event manager is the process-wide one. With neither given, the global services.
+    pub fn scoped(configuration: Option<Configuration>, storage: Option<Arc<dyn StorageBackend>>) -> Services {
+        if configuration.is_none() && storage.is_none() {
+            return Services::global().clone();
+        }
+        let mut parts = PARTS.lock();
+        let configuration = match configuration {
+            Some(configuration) => Arc::new(configuration),
+            None => parts.configuration.clone().unwrap_or_else(|| Arc::new(Configuration::from_env())),
+        };
+        let storage = storage.or_else(|| parts.storage.clone()).unwrap_or_else(|| default_storage(&configuration));
+        let events = parts.events(Some(&configuration));
+        Services { configuration, purged: purge_mark(&storage), storage, events }
     }
 
     /// Empties the run-scoped storages (the default and aliased ones) if
@@ -232,12 +413,13 @@ impl Services {
             StorageIdentifier::Name(name) => CacheKey::Name(name.clone()),
             StorageIdentifier::Id(id) => CacheKey::Id(id.clone()),
         };
-        let cache = &self.storages.instances;
+        let storages = shared_storages();
+        let cache = &storages.instances;
         if let Some(cached) = cache.lock().get(kind, backend_key, &lookup) {
             return Ok(cached);
         }
 
-        let _opening = self.storages.opening.lock().await;
+        let _opening = storages.opening.lock().await;
         // Another caller may have opened it while this one waited.
         if let Some(cached) = cache.lock().get(kind, backend_key, &lookup) {
             return Ok(cached);
@@ -276,12 +458,12 @@ impl Services {
 
         let (id, name) = metadata;
         let mut instances = cache.lock();
-        instances.insert(kind, backend_key, CacheKey::Id(id), storage.clone());
+        instances.insert(&self.storage, kind, CacheKey::Id(id), storage.clone());
         if let Some(name) = name {
-            instances.insert(kind, backend_key, CacheKey::Name(name), storage.clone());
+            instances.insert(&self.storage, kind, CacheKey::Name(name), storage.clone());
         }
         if let CacheKey::Alias(alias) = lookup {
-            instances.insert(kind, backend_key, CacheKey::Alias(alias), storage.clone());
+            instances.insert(&self.storage, kind, CacheKey::Alias(alias), storage.clone());
         }
         Ok(storage)
     }
@@ -315,20 +497,27 @@ impl CachedStorage {
     }
 }
 
-/// The storage instances opened through one [`Services`] (and its clones), by kind, backend and
+/// The storage instances opened through every [`Services`] of the process, by kind, backend and
 /// id, name or alias, like the three-tier cache of `StorageInstanceManager` in JS.
 #[derive(Default)]
 pub(crate) struct StorageInstances {
-    entries: HashMap<(StorageKind, usize, CacheKey), CachedStorage>,
+    /// With the backend, whose address is only a key while it is alive.
+    entries: HashMap<InstanceKey, (Weak<dyn StorageBackend>, CachedStorage)>,
 }
+
+/// The kind of a storage, the address of its backend, and its id, name or alias.
+type InstanceKey = (StorageKind, usize, CacheKey);
 
 impl StorageInstances {
     fn get(&self, kind: StorageKind, backend: usize, key: &CacheKey) -> Option<CachedStorage> {
-        self.entries.get(&(kind, backend, key.clone())).cloned()
+        let (owner, storage) = self.entries.get(&(kind, backend, key.clone()))?;
+        (owner.strong_count() > 0).then(|| storage.clone())
     }
 
-    fn insert(&mut self, kind: StorageKind, backend: usize, key: CacheKey, storage: CachedStorage) {
-        self.entries.insert((kind, backend, key), storage);
+    fn insert(&mut self, owner: &Arc<dyn StorageBackend>, kind: StorageKind, key: CacheKey, storage: CachedStorage) {
+        self.entries.retain(|_, (owner, _)| owner.strong_count() > 0);
+        let backend = Arc::as_ptr(owner) as *const () as usize;
+        self.entries.insert((kind, backend, key), (Arc::downgrade(owner), storage));
     }
 
     /// The same string cannot name a storage and alias another one.
@@ -365,7 +554,7 @@ impl CacheLink {
     /// Forgets every cache entry of the storage with this backend.
     pub(crate) fn evict(&self, backend: *const ()) {
         if let Some(instances) = self.0.as_ref().and_then(Weak::upgrade) {
-            instances.lock().entries.retain(|_, storage| storage.backend_ptr() != backend);
+            instances.lock().entries.retain(|_, (_, storage)| storage.backend_ptr() != backend);
         }
     }
 }
@@ -417,6 +606,20 @@ mod tests {
     fn counting() -> (Services, Arc<CountingBackend>) {
         let backend = Arc::new(CountingBackend::default());
         (Services::new(backend.clone()), backend)
+    }
+
+    #[tokio::test]
+    async fn the_storages_of_a_dropped_backend_are_not_served_again() {
+        // Another backend may get the address of a dropped one, which keys the cache.
+        let backend: Arc<dyn StorageBackend> = Arc::new(MemoryStorageBackend::new());
+        let services = Services::with_configuration(Configuration::default(), backend.clone());
+        let dataset = services.open_dataset(&StorageIdentifier::Default).await.unwrap();
+        let address = Arc::as_ptr(&backend) as *const () as usize;
+        let key = CacheKey::Alias(DEFAULT_STORAGE_ALIAS.to_owned());
+        assert!(shared_storages().instances.lock().get(StorageKind::Dataset, address, &key).is_some());
+        drop((services, backend));
+        assert!(shared_storages().instances.lock().get(StorageKind::Dataset, address, &key).is_none());
+        drop(dataset);
     }
 
     #[tokio::test]

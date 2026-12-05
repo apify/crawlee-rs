@@ -22,7 +22,9 @@ pub mod timeout;
 pub use crate::autoscaling::{
     ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalStartContext, LoadSignalsOptions,
 };
-pub use crate::context::{BasicContext, ContextDataset, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource};
+pub use crate::context::{
+    BasicContext, CleanupFailure, ContextDataset, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource,
+};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, HttpUrlListFetcher,
     SetStatusMessageOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode, StorageWritePolicy,
@@ -33,8 +35,8 @@ pub use crate::enqueue::{
     SkippedRequestOutput, skipped_request_callback,
 };
 pub use crate::errors::{
-    ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError, PersistentRateLimitError,
-    RequestSkipped, SkipRequestError,
+    ContextPipelineCleanupError, ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError,
+    PersistentRateLimitError, RequestSkipped, SkipRequestError,
 };
 pub use crate::handler::{ErrorHandler, FnMiddleware, Identity, Middleware, RequestHandler, Then};
 pub use crate::proxy::{ProxyConfiguration, ProxyInfo, ProxySource};

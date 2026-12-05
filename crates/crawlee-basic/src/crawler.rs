@@ -438,6 +438,8 @@ struct Inner<P: Middleware<BasicContext>> {
     run: parking_lot::Mutex<Option<Arc<RunState>>>,
     has_finished_before: std::sync::atomic::AtomicBool,
     shared: OnceCell<Arc<CrawlerShared>>,
+    /// The warnings logged once (`log.warningOnce` of the crawler's logger), by message.
+    warned: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 /// A crawler that runs a handler for every request of its queue, with retries, sessions and
@@ -807,10 +809,10 @@ where
         };
         let identity = CrawlerIdentity::claim(self.options.id.clone())?;
 
-        let services = self
-            .services
-            .unwrap_or_else(|| Services::global().clone())
-            .with_parts(self.configuration, self.storage_backend);
+        let services = match self.services {
+            Some(services) => services.with_parts(self.configuration, self.storage_backend),
+            None => Services::scoped(self.configuration, self.storage_backend),
+        };
         let owns_session_pool = self.session_pool.is_none();
         // The pool and the statistics take only an explicit id, as the instantiation index would
         // collide with their own generated ids.
@@ -860,6 +862,7 @@ where
                 concurrency_options,
                 concurrency: parking_lot::Mutex::new(None),
                 run: parking_lot::Mutex::new(None),
+                warned: Default::default(),
                 has_finished_before: Default::default(),
                 shared: OnceCell::new(),
             }),
@@ -911,7 +914,7 @@ where
                             ..ThrottlingOptions::default()
                         };
                         request_manager =
-                            Arc::new(ThrottlingRequestManager::new(options, &inner.services, request_manager));
+                            Arc::new(ThrottlingRequestManager::new(options, &inner.services, request_manager)?);
                     }
                 }
                 // The list is read first, while new requests still have somewhere writable to go.
@@ -1103,21 +1106,17 @@ where
         }
     }
 
-    /// Ends the run in progress now, and returns once the run is over: the session pool torn down,
-    /// the state saved and an owned event manager closed (`crawler.teardown()` in JS). No new
-    /// request starts, and the running ones are cancelled at their next `.await`, without waiting
-    /// for them (JS does not wait for them either, but leaves them running). Their requests are
-    /// not given back to the queue, and requests still in the queue are left there. To let the
-    /// running requests finish instead, use [`stop`](Self::stop). Without a run, a session pool
-    /// the crawler built is torn down and the state saved.
+    /// Ends the run in progress now, without waiting for it (`crawler.teardown()` in JS): tears
+    /// down a session pool the crawler built, saves every state, then aborts the run. No new
+    /// request starts, and the running ones are cancelled at their next `.await` (JS leaves them
+    /// running). Their requests are not given back to the queue, and requests still in the queue
+    /// are left there. [`run`](Self::run) returns once its own end is done. To let the running
+    /// requests finish instead, use [`stop`](Self::stop). Without a run, the pool is torn down
+    /// and the state saved all the same.
     pub async fn teardown(&self) {
-        match self.live_run() {
-            Some(run) => {
-                run.abort();
-                run.wait_finished().await;
-            }
-            // Without a run, an owned session pool is torn down and the state saved, as in JS.
-            None => self.tear_down_owned_state().await,
+        self.tear_down_owned_state().await;
+        if let Some(run) = self.live_run() {
+            run.abort();
         }
     }
 
@@ -1130,6 +1129,13 @@ where
         }
         inner.services.events.emit(Event::PersistState { is_migrating: false });
         inner.services.events.wait_for_all_listeners_to_complete().await;
+    }
+
+    /// Logs `message` as a warning unless this crawler logged it before (`log.warningOnce`).
+    fn warn_once(&self, message: String) {
+        if self.inner.warned.lock().insert(message.clone()) {
+            tracing::warn!("{message}");
+        }
     }
 
     /// Whether [`run`](Self::run) is in progress.
@@ -1504,15 +1510,14 @@ where
         if stats.requests_total == 0 {
             // Starting against handled requests is resuming a crawl; doing nothing then is a mistake.
             let already_handled = shared.request_manager.handled_count().await.unwrap_or(0);
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if already_handled > 0 && !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+            if already_handled > 0 {
+                self.warn_once(format!(
                     "This crawl processed no requests - the request manager holds {already_handled} request{}, all of \
                      them already handled, and a failed request counts as handled too. Nothing empties a queue \
                      between runs, so to crawl them again, purge it or use a fresh one (e.g. a request queue opened \
                      with an alias) with a freshly created crawler instance.",
                     if already_handled == 1 { "" } else { "s" }
-                );
+                ));
             }
         }
         let total_errors: u64 = stats.errors.values().sum();
@@ -1913,8 +1918,8 @@ where
             Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err).await,
         };
         // After the error handlers have seen the context, as the cleanups of the context
-        // pipeline in Crawlee for JS.
-        scope.run_deferred_cleanups().await;
+        // pipeline in Crawlee for JS. A failing one is critical, and takes over the outcome.
+        scope.run_deferred_cleanups().await?;
         outcome
     }
 
@@ -1975,7 +1980,12 @@ where
         let (request, err) = match skip_of(&err) {
             Some((reason, message)) => {
                 match self.try_skip_request(shared, SkippedRequest { request, reason, message }).await {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if let Some(attempt) = attempt {
+                            attempt.record_failure(Arc::new(err));
+                        }
+                        return Ok(());
+                    }
                     // A failing skip makes this an ordinary failure, retried.
                     Err(failed) => *failed,
                 }
@@ -2114,6 +2124,9 @@ where
                 Ok(manager.reclaim_request(request, true).await?)
             })
             .await?;
+            if let Some(attempt) = attempt {
+                attempt.record_failure(Arc::new(error));
+            }
             return Ok(());
         }
 
@@ -2121,10 +2134,17 @@ where
         request.push_error_message(message.clone());
 
         if kind == ErrorKind::Critical {
+            // The error itself stops the crawl; the cleanups get its text.
+            if let Some(attempt) = attempt {
+                attempt.record_failure(Arc::new(anyhow::anyhow!("{error:#}")));
+            }
             return Err(error);
         }
 
         let error = Arc::new(error);
+        if let Some(attempt) = attempt {
+            attempt.record_failure(error.clone());
+        }
 
         if self.can_be_retried(request, kind) {
             if shared.statistics.add_retry_error(&message) {
@@ -2267,7 +2287,7 @@ where
         };
         // Without an attempt, nothing else runs what the handler registered.
         if attempt.is_none() {
-            scope.run_deferred_cleanups().await;
+            scope.run_deferred_cleanups().await?;
         }
         result
     }
@@ -2338,9 +2358,6 @@ struct RunState {
     paused: std::sync::atomic::AtomicBool,
     resumed: Notify,
     logged: parking_lot::Mutex<std::collections::HashSet<&'static str>>,
-    /// Set once [`run`](BasicCrawler::run) is over, its state saved, and [`finished`] notified.
-    done: std::sync::atomic::AtomicBool,
-    finished: Notify,
 }
 
 impl RunState {
@@ -2355,19 +2372,6 @@ impl RunState {
             paused: Default::default(),
             resumed: Notify::new(),
             logged: Default::default(),
-            done: Default::default(),
-            finished: Notify::new(),
-        }
-    }
-
-    /// Waits until the run is over (see [`done`](Self::done)).
-    async fn wait_finished(&self) {
-        loop {
-            let finished = self.finished.notified();
-            if self.done.load(Ordering::Acquire) {
-                return;
-            }
-            finished.await;
         }
     }
 
@@ -2397,10 +2401,7 @@ struct LiveRun<'a>(&'a parking_lot::Mutex<Option<Arc<RunState>>>);
 
 impl Drop for LiveRun<'_> {
     fn drop(&mut self) {
-        if let Some(run) = self.0.lock().take() {
-            run.done.store(true, Ordering::Release);
-            run.finished.notify_waiters();
-        }
+        self.0.lock().take();
     }
 }
 

@@ -114,7 +114,7 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
         let session_proxy = ctx.session().and_then(|session| session.proxy_info());
         let send_options = SendOptions {
             // The session's proxy, as JS hands the client the session.
-            proxy_url: session_proxy.map(|proxy| proxy.url.clone()),
+            proxy_url: session_proxy.map(crawlee_basic::ProxyInfo::proxy_url).transpose()?,
             cookie_jar: ctx.session().map(|session| session.cookie_jar().clone()),
             // No timeout: the download takes what it takes, within the handler's timeout, which
             // ends it.

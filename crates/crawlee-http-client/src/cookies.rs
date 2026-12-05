@@ -100,8 +100,7 @@ impl CookieJar {
 
     /// Stores every `Set-Cookie` header of a response received from `url`.
     pub fn store_response_cookies<'a>(&self, set_cookie_headers: impl Iterator<Item = &'a str>, url: &Url) {
-        let cookies: Vec<RawCookie<'static>> =
-            set_cookie_headers.filter_map(|header| RawCookie::parse(header.to_owned()).ok()).collect();
+        let cookies = cookies_from_response(set_cookie_headers);
         if cookies.is_empty() {
             return;
         }
@@ -133,10 +132,65 @@ impl CookieJar {
     /// without persisting the header's cookies into the jar, as Crawlee for JS does.
     pub fn merged_cookie_header(&self, url: &Url, request_cookie_header: &str) -> Option<String> {
         let merged = self.clone();
-        for pair in request_cookie_header.split(';').map(str::trim).filter(|pair| !pair.is_empty()) {
+        for pair in split_cookie_header(request_cookie_header) {
             merged.set_cookie(pair, url);
         }
         merged.cookie_header(url)
+    }
+}
+
+/// The cookies of a response's `Set-Cookie` headers (`getCookiesFromResponse` of Crawlee for
+/// JS). A header that doesn't parse as a cookie is left out.
+pub fn cookies_from_response<'a>(set_cookie_headers: impl IntoIterator<Item = &'a str>) -> Vec<RawCookie<'static>> {
+    set_cookie_headers.into_iter().filter_map(|header| parse_cookie(header.to_owned())).collect()
+}
+
+/// tough-cookie's `Cookie.parse`: a name is required, control characters are refused.
+fn parse_cookie(text: String) -> Option<RawCookie<'static>> {
+    if text.trim().chars().any(|c| c < '\u{20}') {
+        return None;
+    }
+    RawCookie::parse(text).ok().filter(|cookie| !cookie.name().is_empty())
+}
+
+/// Merges `Cookie` header values into one (`mergeCookies` of Crawlee for JS): later cookies of
+/// the same name win, names are compared case-sensitively, and a warning is logged (once) for
+/// two names that differ only in case, and for each fragment that isn't a cookie.
+pub fn merge_cookies(url: &Url, source_cookies: &[&str]) -> String {
+    let jar = CookieJar::new();
+    for source in source_cookies.iter().filter(|source| !source.is_empty()) {
+        for fragment in split_cookie_header(source) {
+            let Some(cookie) = parse_cookie(fragment.to_owned()) else {
+                tracing::warn!("Skipping malformed cookie fragment: '{fragment}'");
+                continue;
+            };
+            let similar = jar
+                .cookies_for(url)
+                .into_iter()
+                .map(|(name, _)| name)
+                .find(|name| name != cookie.name() && name.to_lowercase() == cookie.name().to_lowercase());
+            if let Some(similar) = similar {
+                warn_once(format!(
+                    "Found cookies with similar name during cookie merging: '{}' and '{similar}'",
+                    cookie.name()
+                ));
+            }
+            jar.set_cookie(fragment, url);
+        }
+    }
+    jar.cookie_header(url).unwrap_or_default()
+}
+
+/// `header.split(/ *; */)` without the empty pieces.
+fn split_cookie_header(header: &str) -> impl Iterator<Item = &str> {
+    header.split(';').map(|piece| piece.trim_matches(' ')).filter(|piece| !piece.is_empty())
+}
+
+/// `log.warningOnce` of the global logger: each message once per process.
+fn warn_once(message: String) {
+    static WARNED: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+    if WARNED.lock().get_or_insert_with(Default::default).insert(message.clone()) {
+        tracing::warn!("{message}");
     }
 }
 
@@ -267,6 +321,21 @@ impl CookieJar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cookies_are_merged_as_in_js() {
+        let url = Url::parse("https://x.dev/p").unwrap();
+        assert_eq!(merge_cookies(&url, &["b=1; a=2", "", "B=3;  ; a=4"]), "b=1; a=4; B=3");
+        assert_eq!(merge_cookies(&url, &["foo; =x; a=b=c; c=\u{1}d"]), "a=b=c");
+        assert_eq!(merge_cookies(&url, &[]), "");
+    }
+
+    #[test]
+    fn response_cookies_leave_out_what_is_not_a_cookie() {
+        let cookies = cookies_from_response(["a=1; Path=/x", "foo", "b=\"q\""]);
+        let pairs: Vec<_> = cookies.iter().map(|cookie| (cookie.name(), cookie.value())).collect();
+        assert_eq!(pairs, [("a", "1"), ("b", "\"q\"")]);
+    }
 
     #[test]
     fn stores_and_sends_cookies() {
