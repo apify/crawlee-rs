@@ -1123,6 +1123,42 @@ async fn max_requests_per_crawl_is_respected() {
     assert_eq!(stats.requests_succeeded, 5);
 }
 
+/// As in JS, only handled requests count against the limit, so the requests already running when it
+/// is reached still finish ("might be slightly higher than this value").
+#[tokio::test]
+async fn requests_in_flight_can_take_the_crawl_past_max_requests_per_crawl() {
+    let services = services();
+    let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    queue.add_requests((0..6).map(|i| Request::new(format!("https://a.dev/{i}"))).collect(), false).await.unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        // Only the first crawler of the process uses the default queue.
+        .request_manager(Arc::new(queue))
+        .min_concurrency(3)
+        .max_concurrency(3)
+        .max_requests_per_crawl(2)
+        .request_handler({
+            let started = started.clone();
+            move |_ctx: BasicContext| {
+                let started = started.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // All three slots are taken before any request finishes.
+                    while started.load(Ordering::SeqCst) < 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(Vec::<String>::new()).await.unwrap();
+    // The three in flight finish; slots freed before the second was counted may start more.
+    assert!(stats.requests_succeeded >= 3, "{stats:#?}");
+}
+
 #[tokio::test]
 async fn skipped_requests_do_not_count_towards_max_requests_per_crawl() {
     let crawler = BasicCrawler::builder()

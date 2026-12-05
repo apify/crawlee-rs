@@ -177,7 +177,6 @@ the parity checklist.
 
 | Area | Crawlee for JS | crawlee-rs now | Fix |
 |---|---|---|---|
-| `maxRequestsPerCrawl` | Can overshoot by the requests in flight (5042 of 5000 in the benchmark) | Never exceeded: running tasks are counted before another one starts. What is enqueued is capped as in JS | h23: Not a JS bug: JS documents the overshoot. Drop the count of running tasks. |
 | `transactionalStorage: false` | The request's writes are applied as they are made | They are applied when the attempt ends, whatever its outcome, so a failed attempt keeps them as in JS; a write that fails fails the request then, rather than at the call | h24: Async context writes, applied on the spot. |
 | `pushData` to another dataset in a handler | `context.pushData(data, datasetIdOrName)` | `ctx.push_data_to(&dataset, data)`, with a `Dataset` opened before (for example with `crawler.get_dataset`) | h24: `push_data(data, dataset)` replaces `push_data_to`. |
 | Writes of error handlers | The attempt's transaction is rolled back before `errorHandler` runs, so the handler writes to the storages directly: a handler that throws keeps what it wrote before | The handler's writes go into a transaction of its own, committed when it returns `Ok` and rolled back when it fails (committed with `transactional_storage` off) | h24: Error handlers write straight to the storages. |

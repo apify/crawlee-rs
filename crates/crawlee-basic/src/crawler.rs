@@ -202,7 +202,9 @@ pub struct CrawlerOptions {
     pub max_requests_per_minute: Option<u64>,
     /// Retries per request after the first attempt (`maxRequestRetries`).
     pub max_request_retries: u32,
-    /// Stop after this many requests finished (`maxRequestsPerCrawl`).
+    /// Start no request once this many have been handled (`maxRequestsPerCrawl`). The requests
+    /// still running then finish, so the count may end slightly higher, as in JS. What is added to
+    /// the queue is capped by the same limit.
     pub max_requests_per_crawl: Option<u64>,
     /// Links deeper than this are not enqueued (`maxCrawlDepth`).
     pub max_crawl_depth: Option<u32>,
@@ -1587,7 +1589,7 @@ where
                 // booking, which applies the cap (`maybeRunTask`).
                 let consumer = self.inner.identity.id.as_str();
                 let ready = concurrency.has_capacity_for_task(consumer)
-                    && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await.inspect_err(|err| {
+                    && self.is_task_ready(shared, run, &mut wake_at).await.inspect_err(|err| {
                         tracing::error!(error = %format!("{err:#}"), "isTaskReadyFunction failed");
                     })?;
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
@@ -1639,18 +1641,26 @@ where
         }
     }
 
+    /// `isMaxPagesExceeded`: `maxRequestsPerCrawl && maxRequestsPerCrawl <= handledRequestsCount`.
+    fn max_requests_per_crawl_reached(&self) -> bool {
+        self.inner
+            .options
+            .max_requests_per_crawl
+            .is_some_and(|max| max > 0 && max <= self.inner.statistics.requests_handled())
+    }
+
     /// Whether a task may start: the limits are not reached and the request manager has a
     /// request (`isTaskReadyFunction`). A manager that will have one later sets `wake_at`.
     async fn is_task_ready(
         &self,
         shared: &CrawlerShared,
         run: &RunState,
-        in_flight: usize,
         wake_at: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<bool> {
-        // In-flight requests count too, so that the limit is never exceeded.
+        // As in JS, only the handled requests count: the requests in flight may take the crawl past
+        // the limit ("might be slightly higher than this value"), and 0 sets no limit here.
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_handled() + in_flight as u64 >= max
+            && self.max_requests_per_crawl_reached()
         {
             run.log_once("shuttingDown", || {
                 format!(
@@ -1689,7 +1699,7 @@ where
     /// (`isFinishedFunction`).
     async fn is_finished(&self, shared: &CrawlerShared, run: &RunState) -> anyhow::Result<bool> {
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_handled() >= max
+            && self.max_requests_per_crawl_reached()
         {
             tracing::info!(
                 "Earlier, the crawler reached the maxRequestsPerCrawl limit of {max} requests and all requests that \
