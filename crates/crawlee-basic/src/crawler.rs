@@ -438,6 +438,8 @@ struct Inner<P: Middleware<BasicContext>> {
     run: parking_lot::Mutex<Option<Arc<RunState>>>,
     has_finished_before: std::sync::atomic::AtomicBool,
     shared: OnceCell<Arc<CrawlerShared>>,
+    /// The warnings logged once (`log.warningOnce` of the crawler's logger), by message.
+    warned: parking_lot::Mutex<std::collections::HashSet<String>>,
 }
 
 /// A crawler that runs a handler for every request of its queue, with retries, sessions and
@@ -860,6 +862,7 @@ where
                 concurrency_options,
                 concurrency: parking_lot::Mutex::new(None),
                 run: parking_lot::Mutex::new(None),
+                warned: Default::default(),
                 has_finished_before: Default::default(),
                 shared: OnceCell::new(),
             }),
@@ -1126,6 +1129,13 @@ where
         }
         inner.services.events.emit(Event::PersistState { is_migrating: false });
         inner.services.events.wait_for_all_listeners_to_complete().await;
+    }
+
+    /// Logs `message` as a warning unless this crawler logged it before (`log.warningOnce`).
+    fn warn_once(&self, message: String) {
+        if self.inner.warned.lock().insert(message.clone()) {
+            tracing::warn!("{message}");
+        }
     }
 
     /// Whether [`run`](Self::run) is in progress.
@@ -1500,15 +1510,14 @@ where
         if stats.requests_total == 0 {
             // Starting against handled requests is resuming a crawl; doing nothing then is a mistake.
             let already_handled = shared.request_manager.handled_count().await.unwrap_or(0);
-            static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            if already_handled > 0 && !WARNED.swap(true, Ordering::Relaxed) {
-                tracing::warn!(
+            if already_handled > 0 {
+                self.warn_once(format!(
                     "This crawl processed no requests - the request manager holds {already_handled} request{}, all of \
                      them already handled, and a failed request counts as handled too. Nothing empties a queue \
                      between runs, so to crawl them again, purge it or use a fresh one (e.g. a request queue opened \
                      with an alias) with a freshly created crawler instance.",
                     if already_handled == 1 { "" } else { "s" }
-                );
+                ));
             }
         }
         let total_errors: u64 = stats.errors.values().sum();

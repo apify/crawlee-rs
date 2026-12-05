@@ -191,9 +191,10 @@ impl RequestManager for LaterBatchesFail {
     }
 }
 
-/// Collects the messages of the errors logged while it is the default subscriber.
+/// Collects the messages of the errors (and apart, the warnings) logged while it is the default
+/// subscriber.
 #[derive(Clone, Default)]
-struct ErrorLog(Arc<Mutex<Vec<String>>>);
+struct ErrorLog(Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<String>>>);
 
 impl tracing::Subscriber for ErrorLog {
     fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
@@ -213,14 +214,36 @@ impl tracing::Subscriber for ErrorLog {
                 }
             }
         }
-        if *event.metadata().level() == tracing::Level::ERROR {
-            let mut message = Message(String::new());
-            event.record(&mut message);
-            self.0.lock().push(message.0);
-        }
+        let messages = match *event.metadata().level() {
+            tracing::Level::ERROR => &self.0,
+            tracing::Level::WARN => &self.1,
+            _ => return,
+        };
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        messages.lock().push(message.0);
     }
     fn enter(&self, _: &tracing::span::Id) {}
     fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[tokio::test]
+async fn the_nothing_processed_warning_is_logged_once_per_crawler() {
+    let log = ErrorLog::default();
+    let _subscriber = tracing::subscriber::set_default(log.clone());
+    let services = services();
+    let crawler = noop_crawler().services(services.clone()).build().unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    let warned = || log.1.lock().iter().filter(|message| message.starts_with("This crawl processed no requests")).count();
+    for _ in 0..2 {
+        crawler.run(["https://a.dev/"]).await.unwrap();
+    }
+    assert_eq!(warned(), 1, "once for this crawler");
+    let other = noop_crawler().services(services).build().unwrap();
+    for _ in 0..3 {
+        other.run(["https://a.dev/"]).await.unwrap();
+    }
+    assert_eq!(warned(), 2, "and once for another");
 }
 
 /// The requests of a background batch that could not be added are not lost silently.
