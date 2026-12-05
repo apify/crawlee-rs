@@ -835,7 +835,7 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
     assert_eq!((first.method.as_str(), first.url.as_str()), ("POST", "https://a.dev/api"));
     assert_eq!(first.body.as_deref(), Some(&b"{}"[..]));
     assert!(first_options.cookie_jar.is_some(), "the session's cookies");
-    assert_eq!(first_options.timeout, Some(Duration::from_secs(30)));
+    assert_eq!(first_options.timeout, None, "the client's default, as JS passes no timeoutMillis");
     let (_, second_options) = &sent[1];
     assert_eq!(second_options.proxy_url.as_ref().unwrap().as_str(), "http://per-call.proxy:8000/");
     assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));

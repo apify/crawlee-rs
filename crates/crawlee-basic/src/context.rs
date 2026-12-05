@@ -33,10 +33,6 @@ use crate::session::Session;
 use crate::statistics::StatisticsRecorder;
 use crate::timeout::{TimeoutExtensions, TimeoutWindow};
 
-/// Timeout of `send_request` from handlers, unless a call sets its own (`timeoutMillis`): 30 s,
-/// the request timeout of impit, the default client of Crawlee for JS.
-pub const SEND_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-
 /// Everything request tasks of one crawler share.
 pub struct CrawlerShared {
     pub services: Services,
@@ -605,7 +601,6 @@ impl BasicContext {
         let options = SendOptions {
             proxy_url: self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
-            timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
@@ -627,7 +622,7 @@ impl BasicContext {
                 .cookie_jar
                 .clone()
                 .or_else(|| self.session().map(|session| session.cookie_jar().clone())),
-            timeout: Some(options.timeout.unwrap_or(SEND_REQUEST_TIMEOUT)),
+            timeout: options.timeout,
             ignore_tls_errors: options.ignore_tls_errors
                 || self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
