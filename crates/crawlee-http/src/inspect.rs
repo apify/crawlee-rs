@@ -68,12 +68,8 @@ impl Inspector {
             }
             Value::Number(n) => number(n),
             Value::String(s) => self.string(s),
-            Value::Array(items) if depth > DEPTH => {
-                if items.is_empty() { "[]" } else { "[Array]" }.to_owned()
-            }
-            Value::Object(entries) if depth > DEPTH => {
-                if entries.is_empty() { "{}" } else { "[Object]" }.to_owned()
-            }
+            Value::Array(items) if depth > DEPTH => if items.is_empty() { "[]" } else { "[Array]" }.to_owned(),
+            Value::Object(entries) if depth > DEPTH => if entries.is_empty() { "{}" } else { "[Object]" }.to_owned(),
             Value::Array(items) => {
                 if items.is_empty() {
                     return "[]".to_owned();
@@ -176,9 +172,7 @@ impl Inspector {
             return output;
         }
         let max_line_lengths: Vec<usize> = (0..columns)
-            .map(|column| {
-                lengths.iter().skip(column).step_by(columns).copied().max().unwrap_or(0) + SEPARATOR
-            })
+            .map(|column| lengths.iter().skip(column).step_by(columns).copied().max().unwrap_or(0) + SEPARATOR)
             .collect();
         // Numbers are aligned to the right, anything else to the left.
         let pad_start = items.iter().take(output.len()).all(Value::is_number);
@@ -273,7 +267,10 @@ mod tests {
                 "{\n  a: { b: [Object] },\n  l: [\n    1, 2, 3, 4,  5,\n    6, 7, 8, 9, 10,\n    ... 2 more items\n  ]\n}",
             ),
             (json!("str"), "'str'"),
-            (json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]), "[\n  1, 2, 3, 4,  5,\n  6, 7, 8, 9, 10,\n  ... 1 more item\n]"),
+            (
+                json!([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]),
+                "[\n  1, 2, 3, 4,  5,\n  6, 7, 8, 9, 10,\n  ... 1 more item\n]",
+            ),
             (
                 json!({ "a-b": "it's", "x": null, "y": true, "z": 1e21, "w": 1.5e-7,
                         "longer_key_name_for_breaking": "a".repeat(79) }),

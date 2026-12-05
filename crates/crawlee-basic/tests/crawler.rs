@@ -234,7 +234,8 @@ async fn the_nothing_processed_warning_is_logged_once_per_crawler() {
     let services = services();
     let crawler = noop_crawler().services(services.clone()).build().unwrap();
     crawler.run(["https://a.dev/"]).await.unwrap();
-    let warned = || log.1.lock().iter().filter(|message| message.starts_with("This crawl processed no requests")).count();
+    let warned =
+        || log.1.lock().iter().filter(|message| message.starts_with("This crawl processed no requests")).count();
     for _ in 0..2 {
         crawler.run(["https://a.dev/"]).await.unwrap();
     }

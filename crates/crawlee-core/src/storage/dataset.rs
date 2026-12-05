@@ -664,7 +664,10 @@ mod tests {
             message(serialize_items("abc").unwrap_err()),
             "Invalid input: expected object, received the string `abc`"
         );
-        assert_eq!(message(serialize_items(&5).unwrap_err()), "Invalid input: expected object, received the number `5`");
+        assert_eq!(
+            message(serialize_items(&5).unwrap_err()),
+            "Invalid input: expected object, received the number `5`"
+        );
         assert_eq!(message(serialize_items(&()).unwrap_err()), "Invalid input: expected object, received null");
     }
 

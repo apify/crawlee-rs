@@ -168,12 +168,7 @@ impl Services {
     }
 
     pub fn from_parts(configuration: Configuration, storage: Arc<dyn StorageBackend>, events: EventManager) -> Self {
-        Services {
-            configuration: Arc::new(configuration),
-            purged: purge_mark(&storage),
-            storage,
-            events,
-        }
+        Services { configuration: Arc::new(configuration), purged: purge_mark(&storage), storage, events }
     }
 
     /// These services with some parts replaced; the others stay those of `self`. A crawler's own
@@ -219,12 +214,7 @@ impl Services {
             let configuration = parts.configuration();
             let storage = parts.storage();
             let events = parts.events(None);
-            Services {
-                configuration,
-                purged: purge_mark(&storage),
-                storage,
-                events,
-                }
+            Services { configuration, purged: purge_mark(&storage), storage, events }
         })
     }
 
