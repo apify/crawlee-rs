@@ -1090,10 +1090,10 @@ where
     /// Ends the run in progress now, and returns once the run is over: the session pool torn down,
     /// the state saved and an owned event manager closed (`crawler.teardown()` in JS). No new
     /// request starts, and the running ones are cancelled at their next `.await`, without waiting
-    /// for them, as in JS (where they are left to the process exit). Their requests are not given
-    /// back to the queue, and requests still in the queue are left there. To let the running
-    /// requests finish instead, use [`stop`](Self::stop). Without a run, a session pool the crawler
-    /// built is torn down and the state saved.
+    /// for them (JS does not wait for them either, but leaves them running). Their requests are
+    /// not given back to the queue, and requests still in the queue are left there. To let the
+    /// running requests finish instead, use [`stop`](Self::stop). Without a run, a session pool
+    /// the crawler built is torn down and the state saved.
     pub async fn teardown(&self) {
         match self.live_run() {
             Some(run) => {
