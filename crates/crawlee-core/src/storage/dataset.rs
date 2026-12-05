@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::future::Future;
 
 use bytes::Bytes;
+use crawlee_utils::js;
 use indexmap::IndexSet;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -133,7 +134,7 @@ impl Dataset {
     pub async fn get_data<T: DeserializeOwned>(&self, options: DatasetListOptions) -> StorageResult<DatasetPage<T>> {
         self.counters.read.fetch_add(1, Ordering::Relaxed);
         let page = self.backend.get_data(options).await?;
-        let items = page.items.iter().map(|item| serde_json::from_str(item.get())).collect::<Result<Vec<T>, _>>()?;
+        let items = page.items.iter().map(|item| js::from_json(item.get())).collect::<Result<Vec<T>, _>>()?;
         Ok(DatasetPage {
             total: page.total,
             offset: page.offset,
@@ -421,7 +422,7 @@ pub fn serialize_items<T: Serialize + ?Sized>(data: &T) -> StorageResult<Vec<Dat
     let items = match data.serialize(SequenceItems) {
         Ok(items) => items,
         Err(SequenceError::NotASequence) => {
-            let item = serde_json::value::to_raw_value(data)?;
+            let item = raw_item(data)?;
             if !item.get().starts_with('{') {
                 return Err(not_an_object(item.get()));
             }
@@ -435,6 +436,12 @@ pub fn serialize_items<T: Serialize + ?Sized>(data: &T) -> StorageResult<Vec<Dat
         )));
     }
     Ok(items)
+}
+
+/// One dataset item, with its keys in JavaScript's order, as `JSON.stringify` writes an object.
+fn raw_item<T: Serialize + ?Sized>(data: &T) -> serde_json::Result<DatasetItem> {
+    let json = js::to_json(data, false)?;
+    serde_json::value::RawValue::from_string(String::from_utf8(json).expect("serde_json writes UTF-8"))
 }
 
 /// Serializes the elements of a sequence (a slice, a `Vec`, a tuple, `Value::Array`...) into one
@@ -469,7 +476,7 @@ struct SequenceCollector(Vec<DatasetItem>);
 
 impl SequenceCollector {
     fn push<T: Serialize + ?Sized>(&mut self, element: &T) -> Result<(), SequenceError> {
-        self.0.push(serde_json::value::to_raw_value(element).map_err(SequenceError::Json)?);
+        self.0.push(raw_item(element).map_err(SequenceError::Json)?);
         Ok(())
     }
 }
@@ -630,6 +637,14 @@ fn not_an_object(json: &str) -> StorageError {
 mod tests {
     use super::*;
     use crate::storage::backend::StorageIdentifier;
+
+    #[test]
+    fn items_have_their_keys_in_javascript_order() {
+        let items =
+            serialize_items(&serde_json::json!([{ "b": 1, "2": 2, "1": { "z": 0, "0": 0 } }, { "a": 1 }])).unwrap();
+        let items: Vec<&str> = items.iter().map(|item| item.get()).collect();
+        assert_eq!(items, [r#"{"1":{"0":0,"z":0},"2":2,"b":1}"#, r#"{"a":1}"#]);
+    }
 
     #[test]
     fn items_that_are_not_objects_are_rejected_with_the_messages_of_js() {

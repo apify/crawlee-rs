@@ -584,7 +584,7 @@ impl HttpContext {
         if response.content_type.mime != MIME_JSON {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(response.body.text())?))
+        Ok(Some(crawlee_utils::js::from_json(response.body.text())?))
     }
 }
 

@@ -211,7 +211,7 @@ Never `unsafe impl Send`.
 4. **JSON edge cases differ:**
    - Integers above 2^53 keep full precision in Rust; JS loses it.
    - `serde_json` rejects lone surrogate escapes that JS accepts.
-   - Integer-like keys are reordered first in JS objects, but keep insertion order with `preserve_order`.
+   - Integer-like keys come first, as in JS objects: stored items and records, `ctx.json()` and user data order them as JS does (`crawlee_utils::js::order_keys`).
 5. The router uses enums and serde-typed `user_data`.
 6. `Services` is explicit. Teardown is an explicit `close().await`.
 7. Transaction capture is task-local (`ctx.spawn`).

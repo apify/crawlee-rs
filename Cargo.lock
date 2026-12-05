@@ -560,6 +560,7 @@ dependencies = [
  "quick-xml",
  "regex",
  "serde",
+ "serde_json",
  "thiserror",
  "tracing",
  "url",

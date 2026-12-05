@@ -310,6 +310,7 @@ impl RequestBuilder {
         match serde_json::to_value(data)? {
             Value::Object(map) => {
                 self.user_data = map;
+                order_user_data(&mut self.user_data);
                 Ok(self)
             }
             other => Err(serde::ser::Error::custom(format!("user data must be a JSON object, got {other}"))),
@@ -318,6 +319,7 @@ impl RequestBuilder {
 
     pub fn user_data_map(mut self, data: Map<String, Value>) -> Self {
         self.user_data = data;
+        order_user_data(&mut self.user_data);
         self
     }
 
@@ -691,6 +693,15 @@ impl<'de> Deserialize<'de> for Request {
             loaded_url: wire.loaded_url,
             handled_at: wire.handled_at,
         })
+    }
+}
+
+/// Orders the keys of user data as a JavaScript object orders them: array indices first.
+fn order_user_data(data: &mut Map<String, Value>) {
+    let mut value = Value::Object(std::mem::take(data));
+    crawlee_utils::js::order_keys(&mut value);
+    if let Value::Object(ordered) = value {
+        *data = ordered;
     }
 }
 

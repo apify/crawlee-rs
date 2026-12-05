@@ -313,6 +313,78 @@ pub fn regex(source: &str, case_insensitive: bool) -> fancy_regex::Regex {
         .unwrap_or_else(|err| panic!("invalid JavaScript regular expression /{source}/: {err}"))
 }
 
+/// The array index a property key is (`"0"` to `"4294967294"`, written as JavaScript writes the
+/// number), which JavaScript objects order before their other keys, ascending.
+fn array_index(key: &str) -> Option<u32> {
+    let canonical = key == "0" || (!key.starts_with('0') && key.len() <= 10);
+    if !canonical || key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
+}
+
+/// Orders the keys of every object in `value` as a JavaScript object orders its properties
+/// (`JSON.parse`, object literals): array indices first, ascending, then the other keys in the
+/// order they came.
+pub fn order_keys(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(order_keys),
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(order_keys);
+            if map.keys().any(|key| array_index(key).is_some()) {
+                let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+                entries.sort_by_key(|(key, _)| array_index(key).map_or((1, 0), |index| (0, index)));
+                *map = entries.into_iter().collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether JSON text may have a key that is an array index (a quoted run of digits followed by
+/// `:`), so that its keys may need [ordering](order_keys). A cheap scan: it may say yes for a
+/// string value that looks like one, never no for such a key.
+pub fn may_have_index_keys(json: &[u8]) -> bool {
+    let mut rest = json;
+    while let Some(quote) = rest.iter().position(|&b| b == b'"') {
+        rest = &rest[quote + 1..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && rest.get(digits) == Some(&b'"') {
+            let after = &rest[digits + 1..];
+            if after.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `value` as JSON, its object keys in [JavaScript's order](order_keys), as `JSON.stringify`
+/// writes a JavaScript object; `pretty` indents by two spaces, as `JSON.stringify(value, null, 2)`.
+pub fn to_json<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
+    fn write<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
+        if pretty { serde_json::to_vec_pretty(value) } else { serde_json::to_vec(value) }
+    }
+    let json = write(value, pretty)?;
+    if !may_have_index_keys(&json) {
+        return Ok(json);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&json)?;
+    order_keys(&mut value);
+    write(&value, pretty)
+}
+
+/// Parses JSON as `JSON.parse` does, with its object keys in [JavaScript's order](order_keys)
+/// where the target keeps an order (`serde_json::Value`, `Map`, `IndexMap`).
+pub fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> serde_json::Result<T> {
+    if !may_have_index_keys(json.as_bytes()) {
+        return serde_json::from_str(json);
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json)?;
+    order_keys(&mut value);
+    serde_json::from_value(value)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -378,6 +450,19 @@ mod tests {
         assert!(regex(r#"[\'\"\?\.\/]"#, false).is_match("/").unwrap());
         assert!(regex(r"\s", false).is_match("\u{feff}").unwrap());
         assert!(!regex(r"\d", false).is_match("\u{661}").unwrap());
+    }
+
+    #[test]
+    fn json_keys_are_ordered_as_javascript_orders_them() {
+        let parsed: serde_json::Value =
+            from_json(r#"{"b":1,"10":2,"a":{"2":0,"x":0,"1":0},"2":3,"01":4,"4294967295":5,"-1":6}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            r#"{"2":3,"10":2,"b":1,"a":{"1":0,"2":0,"x":0},"01":4,"4294967295":5,"-1":6}"#
+        );
+        let written = to_json(&serde_json::json!({ "b": [{ "y": 1, "3": 2 }], "7": null }), false).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), r#"{"7":null,"b":[{"3":2,"y":1}]}"#);
+        assert!(!may_have_index_keys(br#"{"a":"1","b":["2"]}"#));
     }
 
     #[test]

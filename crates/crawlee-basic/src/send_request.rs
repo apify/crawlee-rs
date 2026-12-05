@@ -185,7 +185,7 @@ impl SendRequestOptions {
             if !headers.contains_key(CONTENT_TYPE) {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             }
-            Some(Bytes::from(serde_json::to_vec(json)?))
+            Some(Bytes::from(crawlee_utils::js::to_json(json, false)?))
         } else if let Some(body) = &self.body {
             Some(body.clone())
         } else {
