@@ -189,5 +189,4 @@ the parity checklist.
 
 | Area | Crawlee for JS | crawlee-rs now | Fix |
 |---|---|---|---|
-| `deferred` request queue policy | An add reports a request as already present (and handled) from the transaction's buffer, the queue's caches or a probe of the backend; `maxRequestsPerCrawl` limits the adds when they are made | Already present only when the same transaction holds it, with the id its unique key gives; the `max_requests_per_crawl` budget left at the call limits the adds when they are committed, and the requests over it are reported then. Only the requests added through the crawler are deferred: `RequestQueue::add_request(s)` in a transaction adds right away, under either policy, without recording the requests in the transaction, and the queue's reads do not see the deferred ones | h34: Probe the queue as JS does; the request queue journals and defers its own adds. |
 | XML attribute order | htmlparser2 keeps attributes in source order | xml5ever's tokenizer moves namespace declarations (`xmlns`, `xmlns:*`) before the other attributes, in reverse order, which shows in `html()` | Tokenize XML without xml5ever (low priority) |

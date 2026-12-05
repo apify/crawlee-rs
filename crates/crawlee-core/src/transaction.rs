@@ -23,6 +23,7 @@ use crate::errors::{AfterCommitError, NonRetryableError, StorageError, StorageRe
 use crate::storage::backend::{DatasetItem, KeyValueStoreRecord};
 use crate::storage::dataset::Dataset;
 use crate::storage::key_value_store::KeyValueStore;
+use crate::storage::request_queue::RequestQueue;
 
 /// A key-value write recorded in a transaction. `value: None` is a deletion.
 #[derive(Clone, Debug)]
@@ -38,9 +39,6 @@ type PendingValue = Option<(Bytes, String)>;
 /// A callback of [`StorageTransaction::after_commit`].
 type AfterCommit =
     Box<dyn FnOnce(Option<Arc<anyhow::Error>>) -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send>;
-
-/// Requests added when the transaction commits (the `deferred` request queue policy).
-type DeferredAdd = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = anyhow::Result<()>> + Send>> + Send>;
 
 /// How a transaction treats requests added to a request queue (`StorageWriteMode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -71,10 +69,16 @@ struct Journal {
     /// The URLs and labels of the requests added during the transaction, under either policy.
     enqueued: Vec<EnqueuedUrl>,
     key_value: Vec<KeyValueWrite>,
-    /// Requests to add on commit, and their unique keys.
-    request_adds: Vec<DeferredAdd>,
-    deferred_requests: std::collections::HashSet<String>,
+    /// The requests to add on commit (the `deferred` policy), by queue.
+    request_queues: Vec<BufferedRequests>,
     after_commit: Vec<AfterCommit>,
+}
+
+/// The requests a transaction adds to a queue when it commits: snapshots without the `id` and
+/// `handled_at` the backend owns, by unique key, each with whether it goes to the forefront.
+pub(crate) struct BufferedRequests {
+    pub(crate) queue: RequestQueue,
+    pub(crate) requests: IndexMap<String, (crate::Request, bool)>,
 }
 
 /// Where a transaction is in its life (`StorageTransactionState`).
@@ -295,31 +299,39 @@ impl StorageTransaction {
         Ok(())
     }
 
-    /// Adds requests when the transaction commits (the `deferred` policy): `add` runs after the
-    /// key-value store writes and before the dataset pushes, as in JS. `unique_keys` are the
-    /// requests it adds, which [`is_request_deferred`](Self::is_request_deferred) then reports.
-    ///
-    /// Fails once the transaction is closed: add the requests right away then.
-    pub fn defer_request_adds<F, Fut>(&self, unique_keys: impl IntoIterator<Item = String>, add: F) -> StorageResult<()>
-    where
-        F: FnOnce() -> Fut + Send + 'static,
-        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
-    {
-        self.ensure_active("record a journal entry")?;
+    /// Journals a request to add to `queue` on commit (the `deferred` policy), with the `id` and
+    /// `handled_at` the backend owns removed, and records it for [`view`](Self::view). Returns
+    /// `false`, recording nothing, once the transaction is closed: the request is added right
+    /// away then.
+    pub(crate) fn buffer_request(&self, queue: &RequestQueue, mut request: crate::Request, forefront: bool) -> bool {
         let mut journal = self.journal.lock();
-        journal.deferred_requests.extend(unique_keys);
-        journal.request_adds.push(Box::new(move || Box::pin(add())));
-        Ok(())
+        if !self.is_active() {
+            return false;
+        }
+        journal.enqueued.push(EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) });
+        request.id = None;
+        request.handled_at = None;
+        let position = match journal.request_queues.iter().position(|buffered| buffered.queue.same_storage(queue)) {
+            Some(position) => position,
+            None => {
+                journal.request_queues.push(BufferedRequests { queue: queue.clone(), requests: IndexMap::new() });
+                journal.request_queues.len() - 1
+            }
+        };
+        journal.request_queues[position].requests.insert(request.unique_key.clone(), (request, forefront));
+        true
     }
 
-    /// Whether a request with `unique_key` is waiting for the commit to be added.
-    pub fn is_request_deferred(&self, unique_key: &str) -> bool {
-        self.journal.lock().deferred_requests.contains(unique_key)
+    /// The request with `unique_key` this transaction adds to `queue` when it commits, if any.
+    pub(crate) fn buffered_request(&self, queue: &RequestQueue, unique_key: &str) -> Option<crate::Request> {
+        let journal = self.journal.lock();
+        let buffered = journal.request_queues.iter().find(|buffered| buffered.queue.same_storage(queue))?;
+        buffered.requests.get(unique_key).map(|(request, _)| request.clone())
     }
 
     pub fn is_empty(&self) -> bool {
         let journal = self.journal.lock();
-        journal.datasets.is_empty() && journal.key_value.is_empty() && journal.request_adds.is_empty()
+        journal.datasets.is_empty() && journal.key_value.is_empty() && journal.request_queues.is_empty()
     }
 
     /// Where the transaction is in its life.
@@ -354,10 +366,9 @@ impl StorageTransaction {
         }
     }
 
-    /// Records requests added to the request queue during the transaction, for
-    /// [`view`](Self::view). The crawler records the requests its context adds. Nothing is
-    /// recorded once the transaction is closed.
-    pub fn record_enqueued(&self, urls: impl IntoIterator<Item = EnqueuedUrl>) {
+    /// Records requests added to a request queue during the transaction, for
+    /// [`view`](Self::view). Nothing is recorded once the transaction is closed.
+    pub(crate) fn record_enqueued(&self, urls: impl IntoIterator<Item = EnqueuedUrl>) {
         if self.is_active() {
             self.journal.lock().enqueued.extend(urls);
         }
@@ -450,8 +461,8 @@ impl StorageTransaction {
                 }
             }
         }
-        for add in journal.request_adds {
-            add().await?;
+        for buffered in journal.request_queues {
+            buffered.queue.commit_buffered_requests(buffered.requests).await?;
         }
         for (dataset, items) in datasets {
             if !items.is_empty() {
@@ -549,6 +560,50 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// As `#addRequestDeferred` in JS: a request already in the queue is found by a lookup, even
+    /// when this handle never added it, and the new ones wait for the commit.
+    #[tokio::test]
+    async fn deferred_adds_look_up_the_queue_and_wait_for_the_commit() {
+        use crate::Request;
+        use crate::storage::request_queue::RequestQueue;
+
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        // In the queue, but not through this handle, so not in its cache.
+        let (old, done) = (Request::new("https://a.dev/old"), Request::new("https://a.dev/done"));
+        queue.backend().add_batch_of_requests(vec![old.clone(), done.clone()], false).await.unwrap();
+        while let Some(fetched) = queue.backend().fetch_next_request().await.unwrap() {
+            if fetched.unique_key == done.unique_key {
+                queue.backend().mark_request_as_handled(&fetched).await.unwrap();
+            }
+        }
+
+        let options = StorageTransactionOptions {
+            policy: StorageWritePolicy { request_queue: StorageWriteMode::Deferred },
+            ..Default::default()
+        };
+        let tx = Arc::new(StorageTransaction::with_options(options));
+        let new = Request::new("https://a.dev/new");
+        let requests = vec![new.clone(), new.clone(), old, done];
+        let added = tx.run(queue.add_requests(requests, false)).await.unwrap().processed_requests;
+        let flags: Vec<(bool, bool)> =
+            added.iter().map(|added| (added.was_already_present, added.was_already_handled)).collect();
+        assert_eq!(flags, [(false, false), (true, false), (true, false), (true, true)]);
+        assert_eq!(tx.view().enqueued_urls.len(), 4, "recorded as requested");
+        assert!(tx.run(queue.get_request(&new.unique_key)).await.unwrap().is_some(), "the transaction sees it");
+        assert!(queue.get_request(&new.unique_key).await.unwrap().is_none(), "nothing else does");
+        let writes = queue.stats().write_count;
+        tx.commit().await.unwrap();
+        assert!(queue.get_request(&new.unique_key).await.unwrap().is_some());
+        assert_eq!(queue.stats().write_count, writes + 1, "one call for the requests at the back");
+
+        let rolled_back = Arc::new(StorageTransaction::with_options(options));
+        let later = Request::new("https://a.dev/later");
+        rolled_back.run(queue.add_request(later.clone(), true)).await.unwrap();
+        rolled_back.rollback();
+        assert!(queue.get_request(&later.unique_key).await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn a_closed_transaction_keeps_its_state_and_passes_writes_through() {

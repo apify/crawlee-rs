@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use super::backend::ProcessedRequest;
 use crate::errors::{StorageError, StorageResult};
 use crate::request::Request;
+use crate::transaction::{StorageWriteMode, active_storage_transaction};
 
 /// The requests given to
 /// [`RequestManager::add_requests_batched`](super::request_queue::RequestManager::add_requests_batched)
@@ -212,6 +213,10 @@ impl Chunks {
 /// With [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests), only that many
 /// requests new to the manager are added; the rest is read and reported as over the limit only
 /// when every batch is awaited.
+///
+/// In a storage transaction under the `deferred` request queue policy, every batch is added
+/// before returning, without a wait between them: the batches only journal their requests, and a
+/// batch added after the transaction would have nothing to journal them in.
 pub async fn drain_request_batches<F, Fut>(
     requests: RequestStream,
     options: &AddRequestsBatchedOptions,
@@ -238,6 +243,20 @@ where
     chunks.spend(&added_requests);
     let next = chunks.next().await?;
     if next.is_empty() {
+        let requests_over_limit = over_limit(chunks).await?;
+        return Ok(AddRequestsBatchedResult { added_requests, requests_over_limit, ..Default::default() });
+    }
+
+    if active_storage_transaction()
+        .is_some_and(|transaction| transaction.policy().request_queue == StorageWriteMode::Deferred)
+    {
+        let mut chunk = next;
+        while !chunk.is_empty() {
+            let processed = process_chunk(chunk, false).await?;
+            chunks.spend(&processed);
+            added_requests.extend(processed);
+            chunk = chunks.next().await?;
+        }
         let requests_over_limit = over_limit(chunks).await?;
         return Ok(AddRequestsBatchedResult { added_requests, requests_over_limit, ..Default::default() });
     }

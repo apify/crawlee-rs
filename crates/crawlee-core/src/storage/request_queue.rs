@@ -21,7 +21,9 @@ use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
 use crate::storage::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
-use crate::transaction::reject_operation_in_transaction;
+use crate::transaction::{
+    EnqueuedUrl, StorageTransaction, StorageWriteMode, active_storage_transaction, reject_operation_in_transaction,
+};
 use serde_json::Value;
 
 /// Source and sink of requests for a crawler (`IRequestManager`): a [`RequestLoader`] that also
@@ -525,6 +527,11 @@ impl RequestQueue {
         &self.backend
     }
 
+    /// Whether two handles point at the same storage.
+    pub fn same_storage(&self, other: &RequestQueue) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+    }
+
     /// Adds one request (`addRequest`). Fails with [`StorageError::InvalidArgument`] when the
     /// backend rejects it (reports it as unprocessed), as it does with malformed request data.
     /// Crawlee for JS returns a result without an id there, which reads as "added".
@@ -546,6 +553,13 @@ impl RequestQueue {
 
     /// Adds requests in one batch (`addRequests`), deduplicated by unique key: the first request
     /// of each key in the batch, and none this handle added before.
+    ///
+    /// In an open storage transaction, the requests are recorded in it. Under the `deferred`
+    /// request queue policy, they are added when it commits: until then, a request is reported as
+    /// already present when the transaction already holds it, when this handle added it before,
+    /// or when the queue has it (one lookup a request), and as new otherwise, with the id its
+    /// unique key gives. [`get_request`](Self::get_request) in the transaction sees the requests
+    /// it holds.
     pub async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         // Before anything is added, as the `Request` constructor throws in JS.
         if let Some(request) = requests.iter().find(|request| !crawlee_utils::is_allowed_url_scheme(&request.url)) {
@@ -555,6 +569,103 @@ impl RequestQueue {
                 crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
             )));
         }
+        if let Some(transaction) = active_storage_transaction() {
+            if transaction.policy().request_queue == StorageWriteMode::Deferred {
+                return self.add_requests_deferred(&transaction, requests, forefront).await;
+            }
+            transaction.record_enqueued(requests.iter().map(enqueued_url));
+        }
+        self.add_requests_now(requests, forefront).await
+    }
+
+    /// [`add_requests`](Self::add_requests) under the `deferred` policy (`#addRequestDeferred`),
+    /// one request after the other, as each may need a lookup in the queue.
+    async fn add_requests_deferred(
+        &self,
+        transaction: &StorageTransaction,
+        requests: Vec<Request>,
+        forefront: bool,
+    ) -> StorageResult<BatchAddRequestsResult> {
+        let mut result = BatchAddRequestsResult::default();
+        for request in requests {
+            let present = |handled: bool, request_id: Option<String>| ProcessedRequest {
+                request_id: request_id.unwrap_or_else(|| unique_key_to_request_id(&request.unique_key)),
+                unique_key: request.unique_key.clone(),
+                was_already_present: true,
+                was_already_handled: handled,
+            };
+            // This transaction's own requests, then those this handle added, then a lookup: the
+            // cache is bounded, so a miss does not prove the queue lacks the request.
+            let known = if transaction.buffered_request(self, &request.unique_key).is_some() {
+                Some(present(false, None))
+            } else if let Some(cached) = self.added.lock().get(&request.unique_key) {
+                Some(present(cached.handled, None))
+            } else {
+                let existing = self.backend.get_request(&request.unique_key).await?;
+                existing.map(|existing| present(existing.handled_at.is_some(), existing.id))
+            };
+            if let Some(known) = known {
+                transaction.record_enqueued([enqueued_url(&request)]);
+                result.processed_requests.push(known);
+                continue;
+            }
+            let processed = ProcessedRequest {
+                request_id: unique_key_to_request_id(&request.unique_key),
+                unique_key: request.unique_key.clone(),
+                was_already_present: false,
+                was_already_handled: false,
+            };
+            if transaction.buffer_request(self, request.clone(), forefront) {
+                result.processed_requests.push(processed);
+                continue;
+            }
+            // The transaction closed during the lookup: the request is added now, as a
+            // transaction that is closed takes no more writes.
+            let added = self.add_requests_now(vec![request], forefront).await?;
+            result.processed_requests.extend(added.processed_requests);
+            result.unprocessed_requests.extend(added.unprocessed_requests);
+        }
+        Ok(result)
+    }
+
+    /// Adds the requests a transaction held (`commitJournalEntries`): those for the back of the
+    /// queue in one call, then those for the forefront in another. The requests the backend
+    /// rejects are warned about and skipped, as retrying them would fail again.
+    pub(crate) async fn commit_buffered_requests(
+        &self,
+        requests: indexmap::IndexMap<String, (Request, bool)>,
+    ) -> StorageResult<()> {
+        let (forefront, back): (Vec<_>, Vec<_>) = requests.into_values().partition(|(_, forefront)| *forefront);
+        for (requests, forefront) in [(back, false), (forefront, true)] {
+            if requests.is_empty() {
+                continue;
+            }
+            let requests = requests.into_iter().map(|(request, _)| request).collect();
+            self.count_write();
+            let added = self.backend.add_batch_of_requests(requests, forefront).await?;
+            {
+                let mut cache = self.added.lock();
+                for processed in &added.processed_requests {
+                    cache.insert(
+                        &processed.unique_key,
+                        CachedRequest { handled: processed.was_already_handled, forefront },
+                    );
+                }
+            }
+            if !added.unprocessed_requests.is_empty() {
+                tracing::warn!(
+                    unprocessed_requests = ?added.unprocessed_requests,
+                    "Some requests were rejected by the request queue while committing a storage transaction and \
+                     will be skipped. This usually means the request data is malformed (e.g. an invalid 'userData' \
+                     shape)."
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Adds the requests to the backend, those this handle added before aside.
+    async fn add_requests_now(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
         let mut result = BatchAddRequestsResult::default();
         let mut to_add = Vec::with_capacity(requests.len());
         // A batch keeps the first request of each unique key, as in Crawlee for JS: the Apify
@@ -595,7 +706,14 @@ impl RequestQueue {
         Ok(result)
     }
 
+    /// The request with `unique_key` (`getRequest`): in a storage transaction, one it adds on
+    /// commit (the `deferred` policy) as well.
     pub async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>> {
+        if let Some(buffered) =
+            active_storage_transaction().and_then(|transaction| transaction.buffered_request(self, unique_key))
+        {
+            return Ok(Some(buffered));
+        }
         self.backend.get_request(unique_key).await
     }
 
@@ -684,6 +802,11 @@ impl RequestQueue {
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
         Ok(())
     }
+}
+
+/// How a transaction records an added request.
+fn enqueued_url(request: &Request) -> EnqueuedUrl {
+    EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) }
 }
 
 /// Why the queue operations the crawler processes requests with fail within a storage

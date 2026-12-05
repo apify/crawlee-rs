@@ -10,12 +10,8 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crawlee_core::errors::StorageError;
-use crawlee_core::request::unique_key_to_request_id;
-use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
-use crawlee_core::{
-    EnqueuedUrl, Request, RequestOptions, StorageTransaction, StorageWriteMode, active_storage_transaction,
-};
+use crawlee_core::{Request, RequestOptions};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};
@@ -508,20 +504,14 @@ impl CrawlerShared {
     /// batch is read, as JS's generator is. The skipped requests are reported once the call has
     /// added its first batch, and again when the background batches are added.
     ///
-    /// In an open storage transaction, the requests that passed the filters before the call
-    /// returned are recorded in it, and under the `deferred` policy they are added when it
-    /// commits ([`defer_requests_filtered`](Self::defer_requests_filtered)).
+    /// In an open storage transaction, the request queue records the requests, and under the
+    /// `deferred` policy adds them when it commits; every batch is added before the call returns
+    /// then.
     pub(crate) async fn add_requests_filtered(
         self: &Arc<Self>,
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
     ) -> Result<AddRequestsBatchedResult, EnqueueError> {
-        let transaction = active_storage_transaction();
-        if let Some(transaction) = &transaction
-            && transaction.policy().request_queue == StorageWriteMode::Deferred
-        {
-            return self.defer_requests_filtered(requests, options, transaction).await;
-        }
         let filter = Arc::new(RequestFilter::new(self.clone(), options)?);
         let request_limit = self.enqueued_request_limit(options.limit).await?;
         let stream_filter = filter.clone();
@@ -537,11 +527,8 @@ impl CrawlerShared {
                     Err(error) => Some(Err(StorageError::Backend(Box::new(error)))),
                 })
             });
-        let result = self.add_accepted(RequestStream::new(accepted), options, request_limit).await;
-        if let Some(transaction) = &transaction {
-            transaction.record_enqueued(std::mem::take(&mut *filter.accepted.lock()));
-        }
-        let mut result = result.map_err(enqueue_error)?;
+        let mut result =
+            self.add_accepted(RequestStream::new(accepted), options, request_limit).await.map_err(enqueue_error)?;
         filter
             .skipped
             .lock()
@@ -564,51 +551,6 @@ impl CrawlerShared {
         Ok(result)
     }
 
-    /// [`add_requests_filtered`](Self::add_requests_filtered) under the `deferred` request queue
-    /// policy: the requests are filtered now and added when `transaction` commits, within the
-    /// `max_requests_per_crawl` budget left at the call. Until then they are reported as added,
-    /// with the ids their unique keys give, and as already present only when this transaction
-    /// already holds them (there is no lookup in the request manager).
-    pub(crate) async fn defer_requests_filtered(
-        self: &Arc<Self>,
-        requests: Vec<Request>,
-        options: &CrawlerAddRequestsOptions,
-        transaction: &StorageTransaction,
-    ) -> Result<AddRequestsBatchedResult, EnqueueError> {
-        let (accepted, skipped, request_limit) = self.filter_requests(requests, options).await?;
-        record_enqueued(transaction, &accepted);
-        self.report_skipped_requests(&skipped, options, request_limit).await.map_err(EnqueueError::OnSkippedRequest)?;
-        if accepted.is_empty() {
-            return Ok(AddRequestsBatchedResult::default());
-        }
-
-        let mut seen = std::collections::HashSet::new();
-        let added_requests = accepted
-            .iter()
-            .map(|request| ProcessedRequest {
-                unique_key: request.unique_key.clone(),
-                request_id: unique_key_to_request_id(&request.unique_key),
-                was_already_present: transaction.is_request_deferred(&request.unique_key)
-                    || !seen.insert(request.unique_key.clone()),
-                was_already_handled: false,
-            })
-            .collect();
-        let keys: Vec<String> = accepted.iter().map(|request| request.unique_key.clone()).collect();
-        let (shared, options) = (self.clone(), options.clone());
-        let deferred = transaction.defer_request_adds(keys, move || async move {
-            // Every batch is awaited: the commit is what adds them.
-            let options = CrawlerAddRequestsOptions { wait_for_all_requests_to_be_added: true, ..options };
-            let result = shared.add_accepted(accepted.into(), &options, request_limit).await?;
-            let over_limit: Vec<(Request, SkipReason)> =
-                result.requests_over_limit.into_iter().map(|request| (request, SkipReason::Limit)).collect();
-            shared.report_skipped_requests(&over_limit, &options, request_limit).await
-        });
-        if let Err(error) = deferred {
-            return Err(EnqueueError::Storage(error.into()));
-        }
-        Ok(AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() })
-    }
-
     /// Adds the requests that passed the filters, in batches, within `request_limit`.
     async fn add_accepted(
         &self,
@@ -627,26 +569,6 @@ impl CrawlerShared {
         let result = self.request_manager.add_requests_batched(accepted, batched).await?;
         self.requests_added.notify_one();
         Ok(result)
-    }
-
-    /// Fills in the labels and options of `requests`, and splits them into those that pass the
-    /// depth, patterns, strategy, robots.txt and transform, and those skipped. Also returns what
-    /// is left of the `max_requests_per_crawl` budget.
-    #[allow(clippy::type_complexity)]
-    async fn filter_requests(
-        self: &Arc<Self>,
-        requests: Vec<Request>,
-        options: &CrawlerAddRequestsOptions,
-    ) -> Result<(Vec<Request>, Vec<(Request, SkipReason)>, Option<usize>), EnqueueError> {
-        let filter = RequestFilter::new(self.clone(), options)?;
-        let request_limit = self.enqueued_request_limit(options.limit).await?;
-        let mut accepted = Vec::with_capacity(requests.len());
-        for request in requests {
-            if let Some(request) = filter.apply(request).await? {
-                accepted.push(request);
-            }
-        }
-        Ok((accepted, filter.take_skipped(), request_limit))
     }
 
     async fn report_skipped_requests(
@@ -702,8 +624,6 @@ struct RequestFilter {
     strategy: EnqueueStrategy,
     /// The requests skipped and not reported yet.
     skipped: Mutex<Vec<(Request, SkipReason)>>,
-    /// The requests that passed, for the transaction's view.
-    accepted: Mutex<Vec<EnqueuedUrl>>,
     scheme_warned: std::sync::atomic::AtomicBool,
 }
 
@@ -735,7 +655,6 @@ impl RequestFilter {
             filter,
             strategy: options.strategy.unwrap_or(EnqueueStrategy::All),
             skipped: Mutex::new(Vec::new()),
-            accepted: Mutex::new(Vec::new()),
             scheme_warned: std::sync::atomic::AtomicBool::new(false),
         })
     }
@@ -809,7 +728,6 @@ impl RequestFilter {
         if let Some(validate) = &self.shared.user_data_validator {
             validate(&mut request).map_err(EnqueueError::Validation)?;
         }
-        self.accepted.lock().push(EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) });
         Ok(Some(request))
     }
 }
@@ -823,15 +741,6 @@ fn enqueue_error(error: StorageError) -> EnqueueError {
         }
         error => EnqueueError::Storage(error.into()),
     }
-}
-
-/// Records requests in a transaction's [`view`](StorageTransaction::view).
-fn record_enqueued(transaction: &StorageTransaction, requests: &[Request]) {
-    transaction.record_enqueued(
-        requests
-            .iter()
-            .map(|request| EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) }),
-    );
 }
 
 impl BasicContext {
