@@ -28,7 +28,7 @@ use crate::errors::{ContextPipelineCleanupError, SkipRequestError};
 use crate::proxy::ProxyInfo;
 use crate::robots::RobotsCache;
 use crate::send_request::SendRequestOptions;
-use crate::session::Session;
+use crate::session::CrawlerSession;
 use crate::statistics::StatisticsRecorder;
 use crate::timeout::{TimeoutExtensions, TimeoutWindow};
 
@@ -161,7 +161,7 @@ impl Drop for InFlight {
 /// Per-request state shared between the crawler and the context.
 pub struct RequestScope {
     pub(crate) shared: Arc<CrawlerShared>,
-    pub(crate) session: Option<Arc<Session>>,
+    pub(crate) session: Option<Arc<dyn CrawlerSession>>,
     /// The attempt's storage transaction; `None` with transactional storage disabled. The error
     /// handlers of the attempt get it rolled back, so their writes are made right away.
     pub(crate) transaction: Option<Arc<StorageTransaction>>,
@@ -220,7 +220,7 @@ struct UnpersistedState(Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>);
 impl RequestScope {
     pub(crate) fn new(
         shared: Arc<CrawlerShared>,
-        session: Option<Arc<Session>>,
+        session: Option<Arc<dyn CrawlerSession>>,
         transaction: Option<Arc<StorageTransaction>>,
     ) -> Arc<Self> {
         Arc::new(RequestScope {
@@ -364,7 +364,7 @@ impl BasicContext {
         self.scope.timeouts.window(timeout)
     }
 
-    pub fn session(&self) -> Option<&Arc<Session>> {
+    pub fn session(&self) -> Option<&Arc<dyn CrawlerSession>> {
         self.scope.session.as_ref()
     }
 
@@ -597,7 +597,7 @@ impl BasicContext {
             proxy_url: self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
             ignore_tls_errors: self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
+            fingerprint: self.session().and_then(|session| session.fingerprint()),
             ..SendOptions::default()
         };
         self.scope.shared.http_client.send_request(request, &options).await
@@ -620,7 +620,7 @@ impl BasicContext {
             timeout: options.timeout,
             ignore_tls_errors: options.ignore_tls_errors
                 || self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
+            fingerprint: self.session().and_then(|session| session.fingerprint()),
             redirect: match options.follow_redirect {
                 Some(false) => RedirectMode::Manual,
                 _ => RedirectMode::Follow,

@@ -59,7 +59,7 @@ pub struct SendRequestOptions {
     /// Instead of the session's proxy.
     pub proxy_url: Option<Url>,
     /// Instead of the session's cookie jar.
-    pub cookie_jar: Option<Arc<CookieJar>>,
+    pub cookie_jar: Option<Arc<dyn CookieJar>>,
     /// For the whole exchange (`timeoutMillis`). Without one, the client's default applies: 30 s
     /// for the built-in transports, as for impit in JS; none for a custom one.
     pub timeout: Option<Duration>,
@@ -120,7 +120,7 @@ impl SendRequestOptions {
         self
     }
 
-    pub fn cookie_jar(mut self, cookie_jar: Arc<CookieJar>) -> Self {
+    pub fn cookie_jar(mut self, cookie_jar: Arc<dyn CookieJar>) -> Self {
         self.cookie_jar = Some(cookie_jar);
         self
     }

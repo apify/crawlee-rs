@@ -398,7 +398,7 @@ mod tests {
     async fn real_http_roundtrip() {
         let base = serve().await;
         let client = RedirectingClient::new(ReqwestTransport::new());
-        let jar = std::sync::Arc::new(crate::CookieJar::new());
+        let jar = std::sync::Arc::new(crate::MemoryCookieJar::new());
 
         let response = client
             .send_request(

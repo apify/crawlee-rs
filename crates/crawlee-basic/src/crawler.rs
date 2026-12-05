@@ -35,7 +35,7 @@ use crate::errors::{
 use crate::handler::{BoxFuture, ErrorHandler, Identity, Middleware, RequestHandler};
 use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
-use crate::session::{Session, SessionPool, SessionPoolOptions, SessionSource};
+use crate::session::{CrawlerSession, SessionPool, SessionPoolOptions, SessionSource, proxied_session_function};
 use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
@@ -398,8 +398,8 @@ pub enum BuildError {
     ConcurrencyShortcutsWithSystem,
     #[error(
         "Both `session_pool` and `proxy_configuration` were provided to the crawler, but a supplied pool ignores \
-         `proxy_configuration`. Configure proxies on the pool instead, e.g. via `SessionPool::new(options, proxies)` \
-         or a custom `create_session_function`."
+         `proxy_configuration`. Configure proxies on the pool instead, e.g. via `add_session_with(NewSessionOptions {{ \
+         proxy_info, .. }})` or a custom `create_session_function`."
     )]
     SessionPoolWithProxyConfiguration,
     #[error(
@@ -636,7 +636,8 @@ where
     /// [`proxy_configuration`](Self::proxy_configuration) does not apply to it. Unlike the
     /// crawler's own, it is not reset when the crawler runs again.
     pub fn session_pool<S: SessionSource>(mut self, pool: Arc<S>) -> Self {
-        let concrete = (pool.clone() as Arc<dyn std::any::Any + Send + Sync>).downcast::<SessionPool>().ok();
+        let pool: Arc<dyn SessionSource> = pool;
+        let concrete = pool.clone().downcast::<SessionPool>().ok();
         self.session_pool = Some((pool, concrete));
         self
     }
@@ -843,10 +844,13 @@ where
         // The pool and the statistics take only an explicit id, as the instantiation index would
         // collide with their own generated ids.
         let (sessions, session_pool) = self.session_pool.unwrap_or_else(|| {
-            let options = SessionPoolOptions::default();
+            // The proxies of the sessions, restored ones included, come from the proxy
+            // configuration, which gets the proxy a session was given or saved with.
+            let create = self.proxies.clone().map(proxied_session_function);
+            let options = SessionPoolOptions { create_session_function: create, ..Default::default() };
             let pool = Arc::new(match &self.options.id {
-                Some(id) => SessionPool::with_id(id.clone(), options, self.proxies.clone()),
-                None => SessionPool::new(options, self.proxies.clone()),
+                Some(id) => SessionPool::with_id(id.clone(), options),
+                None => SessionPool::new(options),
             });
             (pool.clone(), Some(pool))
         });
@@ -1017,15 +1021,10 @@ where
         &self.inner.statistics
     }
 
-    /// Where the crawler takes its sessions from (`sessionPool`).
-    pub fn sessions(&self) -> &Arc<dyn SessionSource> {
+    /// Where the crawler takes its sessions from (`sessionPool`): its own [`SessionPool`], or the
+    /// source supplied. `downcast_ref` of `dyn SessionSource` gives its concrete type.
+    pub fn session_pool(&self) -> &Arc<dyn SessionSource> {
         &self.inner.sessions
-    }
-
-    /// The crawler's `SessionPool`: its own, or the one supplied. `None` when another
-    /// [`SessionSource`] was supplied.
-    pub fn session_pool(&self) -> Option<&SessionPool> {
-        self.inner.session_pool.as_deref()
     }
 
     /// The crawler's id; see [`CrawlerOptions::id`].
@@ -1839,7 +1838,7 @@ where
     /// The session of a request (`resolveSession`): the one it is pinned to, or one from the pool.
     /// A pinned session the pool does not have (or that is no longer usable) is an error, and so
     /// is a session that could not be created.
-    async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<Session>> {
+    async fn session_for(&self, request: &Request) -> anyhow::Result<Arc<dyn CrawlerSession>> {
         let session = self.inner.sessions.get_session(request.session_id()).await?;
         let missing = || MissingSessionError { session_id: request.session_id().map(str::to_owned) };
         Ok(session.ok_or_else(missing)?)
