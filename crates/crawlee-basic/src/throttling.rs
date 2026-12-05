@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use indexmap::IndexMap;
+use indexmap::{IndexMap, IndexSet};
 use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use url::Url;
@@ -165,7 +165,10 @@ struct Inner {
     /// In the order domains were first seen; ties between fetchable domains go to the older one, as in JS.
     states: IndexMap<String, DomainState>,
     listed: HashSet<String>,
-    discovered: HashSet<String>,
+    /// In the order discovered, as JS's `Set` saves them.
+    discovered: IndexSet<String>,
+    /// Bumped on each discovery; the saved list is the one of `saved_discoveries`.
+    discoveries: u64,
     queues: HashMap<String, Arc<RequestQueue>>,
     /// Requests handed out from the inner manager, by id or unique key.
     in_flight_from_inner: HashSet<String>,
@@ -199,26 +202,39 @@ struct Shared {
     expected_processing_time: Mutex<Option<Duration>>,
     /// Batches still being added in the background, which keep the manager unfinished.
     in_progress_batches: InProgressBatches,
+    /// How many discoveries the saved domain list holds. Its lock serializes the writes, so a
+    /// slower, older one cannot overwrite a newer list, and lets one write cover the discoveries
+    /// made while the one before it ran, as in JS.
+    saved_discoveries: tokio::sync::Mutex<u64>,
+    /// Whether requests were handed out from the inner manager, unthrottled, and warned about.
+    warned_inner_not_throttled: std::sync::atomic::AtomicBool,
+}
+
+impl std::fmt::Debug for ThrottlingRequestManager {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ThrottlingRequestManager").field("id", &self.0.id).finish_non_exhaustive()
+    }
 }
 
 impl ThrottlingRequestManager {
-    /// Wraps `inner`, which keeps the requests of unthrottled domains.
-    pub fn new(options: ThrottlingOptions, services: &Services, inner: Arc<dyn RequestManager>) -> Self {
+    /// Wraps `inner`, which keeps the requests of unthrottled domains. Fails on a listed domain
+    /// that isn't a hostname, as in JS.
+    pub fn new(options: ThrottlingOptions, services: &Services, inner: Arc<dyn RequestManager>) -> StorageResult<Self> {
         let manager = Self::with_inner_factory(options, services, {
             let inner = inner.clone();
             Arc::new(move || {
                 let inner = inner.clone();
                 Box::pin(async move { Ok(inner) })
             })
-        });
+        })?;
         // Nothing to open: resolved from the start, so `inner` sees it right away.
         let _ = manager.0.inner_manager.set(inner);
-        manager
+        Ok(manager)
     }
 
     /// Wraps the default request queue of `services`, opened on first use (`inner` omitted in
     /// Crawlee for JS): a manager nobody fetches from opens no storage.
-    pub fn with_default_queue(options: ThrottlingOptions, services: &Services) -> Self {
+    pub fn with_default_queue(options: ThrottlingOptions, services: &Services) -> StorageResult<Self> {
         let opener = services.clone();
         Self::with_inner_factory(
             options,
@@ -235,11 +251,16 @@ impl ThrottlingRequestManager {
     }
 
     /// Wraps the manager `factory` opens on first use (`inner` as a factory in Crawlee for JS).
-    pub fn with_inner_factory(options: ThrottlingOptions, services: &Services, factory: InnerFactory) -> Self {
+    pub fn with_inner_factory(
+        options: ThrottlingOptions,
+        services: &Services,
+        factory: InnerFactory,
+    ) -> StorageResult<Self> {
         let mut state = Inner {
             states: IndexMap::new(),
             listed: HashSet::new(),
-            discovered: HashSet::new(),
+            discovered: IndexSet::new(),
+            discoveries: 0,
             queues: HashMap::new(),
             in_flight_from_inner: HashSet::new(),
             in_flight_by_request: HashMap::new(),
@@ -248,7 +269,17 @@ impl ThrottlingRequestManager {
         };
         if let ThrottledDomains::List(domains) = &options.domains {
             for domain in domains {
-                let key = domain_key(domain, options.throttle_by);
+                // Bare hostnames reach the URL parser, and with it IDNA, through a synthetic URL.
+                let host = Url::parse(&format!("http://{domain}"))
+                    .ok()
+                    .and_then(|url| url.host_str().map(str::to_owned))
+                    .ok_or_else(|| {
+                        StorageError::InvalidArgument(format!(
+                            "\"{domain}\" is not a valid hostname. The `domains` option takes bare hostnames such as \
+                             \"example.com\"; an IPv6 address has to be bracketed, as in \"[::1]\"."
+                        ))
+                    })?;
+                let key = domain_key(&host, options.throttle_by);
                 state.listed.insert(key.clone());
                 state.states.insert(key, DomainState::default());
             }
@@ -256,7 +287,7 @@ impl ThrottlingRequestManager {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = options.id.clone().unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string());
         let persist_state_key = options.persist_state_key.clone().unwrap_or_else(|| format!("{STATE_KEY}_{id}"));
-        ThrottlingRequestManager(Arc::new(Shared {
+        Ok(ThrottlingRequestManager(Arc::new(Shared {
             options,
             id,
             persist_state_key,
@@ -267,7 +298,9 @@ impl ThrottlingRequestManager {
             ready: OnceCell::new(),
             expected_processing_time: Mutex::new(None),
             in_progress_batches: InProgressBatches::default(),
-        }))
+            saved_discoveries: tokio::sync::Mutex::new(0),
+            warned_inner_not_throttled: std::sync::atomic::AtomicBool::new(false),
+        })))
     }
 
     /// [`ThrottlingOptions::id`], or the one generated for this manager.
@@ -371,12 +404,22 @@ impl Shared {
                 return Ok(None);
             } else {
                 state.discovered.insert(domain.clone());
+                state.discoveries += 1;
                 true
             }
         };
         if newly_discovered && let Some(Some(store)) = self.ready.get() {
-            let discovered: Vec<String> = self.state.lock().discovered.iter().cloned().collect();
-            store.set_value(&self.persist_state_key, &discovered).await?;
+            // Saved before the request lands in the domain's queue: a crash in between would leave
+            // that queue with nothing to reopen it.
+            let mut saved = self.saved_discoveries.lock().await;
+            let (discoveries, discovered) = {
+                let state = self.state.lock();
+                (state.discoveries, state.discovered.iter().cloned().collect::<Vec<String>>())
+            };
+            if *saved < discoveries {
+                store.set_value(&self.persist_state_key, &discovered).await?;
+                *saved = discoveries;
+            }
         }
         let queue: Arc<dyn RequestManager> = self.queue_for(&domain).await?;
         Ok(Some(queue))
@@ -385,11 +428,24 @@ impl Shared {
     /// The error for a request of `url`, whose domain would be one more than
     /// `max_throttled_domains`.
     fn domain_limit_error(&self, url: &str) -> StorageError {
-        let domain = self.domain_of(url).unwrap_or_default();
+        self.domains_limit_error(&[self.domain_of(url).unwrap_or_default()])
+    }
+
+    /// The error for requests of `domains`, the first of which is named, then up to 10 others.
+    fn domains_limit_error(&self, domains: &[String]) -> StorageError {
+        let (first, rest) = domains.split_first().map_or(("", &[][..]), |(first, rest)| (first.as_str(), rest));
+        let named = &rest[..rest.len().min(10)];
+        let ellipsis = if rest.len() > named.len() { ", ..." } else { "" };
+        let others = if rest.is_empty() {
+            String::new()
+        } else {
+            format!(" (and {} other new domain(s): {}{ellipsis})", rest.len(), named.join(", "))
+        };
         StorageError::InvalidArgument(format!(
-            "Refusing to throttle \"{domain}\": {} domains are already being throttled (max_throttled_domains). \
-             Each of them holds a request queue of its own. Narrow the crawl down, pace it with \
-             max_requests_per_minute instead, or raise max_throttled_domains.",
+            "Refusing to throttle \"{first}\"{others}: {} domains are already being throttled \
+             (`maxThrottledDomains`). Each of them holds a request queue of its own, so a crawl that keeps \
+             discovering new domains will bury the storage backend in them. Narrow the crawl down, pace it with \
+             `maxRequestsPerMinute` instead, or raise `maxThrottledDomains` if you are prepared to pay for it.",
             self.options.max_throttled_domains
         ))
     }
@@ -576,10 +632,11 @@ impl Shared {
     /// domains over `max_throttled_domains` are refused after the others are added.
     async fn add_batch(&self, chunk: Vec<Request>, forefront: bool) -> StorageResult<Vec<ProcessedRequest>> {
         let mut groups: Vec<(Arc<dyn RequestManager>, Vec<Request>)> = Vec::new();
-        let mut overflowing = None;
+        // Collected, not refused on sight, so that an overflow does not discard the requests that fit.
+        let mut overflowing = IndexSet::new();
         for request in chunk {
             let Some(manager) = self.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| request.url.clone());
+                overflowing.insert(self.domain_of(&request.url).unwrap_or_default());
                 continue;
             };
             match groups
@@ -601,8 +658,8 @@ impl Shared {
             manager.add_requests_batched(slice.into(), options).await
         }))
         .await?;
-        if let Some(url) = overflowing {
-            return Err(self.domain_limit_error(&url));
+        if !overflowing.is_empty() {
+            return Err(self.domains_limit_error(&Vec::from_iter(overflowing)));
         }
         Ok(results.into_iter().flat_map(|result| result.added_requests).collect())
     }
@@ -696,6 +753,16 @@ impl RequestLoader for ThrottlingRequestManager {
         if let Some(request) = &request {
             let key = request.id.clone().unwrap_or_else(|| request.unique_key.clone());
             self.0.state.lock().in_flight_from_inner.insert(key);
+            // Requests never routed by domain (a request list, a `requestsFromUrl` expansion) are
+            // handed out as fast as the crawler asks: there is no domain queue to hold them in.
+            if self.0.throttles_every_domain() && !self.0.warned_inner_not_throttled.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "Requests read directly from the wrapped request manager (for instance from a `RequestList` or a \
+                     `requestsFromUrl` list) are not throttled, because they are not stored per domain. Enqueue them \
+                     through the crawler - `crawler.run(requests)` or `crawler.addRequests()` - to have their \
+                     domains paced."
+                );
+            }
         }
         Ok(request)
     }
@@ -858,6 +925,20 @@ impl RequestManager for ThrottlingRequestManager {
         self.0.inner().await?.purge().await
     }
 
+    /// Drops the wrapped manager and every domain queue (`drop`), opening the wrapped one first.
+    async fn drop_storage(&self) -> StorageResult<()> {
+        let inner = self.0.inner().await?;
+        let queues = self.0.all_queues();
+        inner.drop_storage().await?;
+        for queue in queues {
+            queue.drop_storage().await?;
+        }
+        let mut state = self.0.state.lock();
+        state.queues.clear();
+        drop(state);
+        Ok(())
+    }
+
     /// Adds the request to the manager of its domain (`addRequest`).
     async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
         self.0.ensure_ready().await?;
@@ -1003,7 +1084,7 @@ mod tests {
     async fn manager(options: ThrottlingOptions) -> ThrottlingRequestManager {
         let services = Services::in_memory();
         let inner = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await.unwrap());
-        ThrottlingRequestManager::new(options, &services, inner)
+        ThrottlingRequestManager::new(options, &services, inner).unwrap()
     }
 
     /// The id names the per-domain queues, with its `-` escaped, and the saved domains.
@@ -1015,7 +1096,7 @@ mod tests {
             id: Some("my-crawler".into()),
             ..Default::default()
         };
-        let manager = ThrottlingRequestManager::with_default_queue(options, &services);
+        let manager = ThrottlingRequestManager::with_default_queue(options, &services).unwrap();
         assert_eq!(manager.id(), "my-crawler");
         assert_eq!(manager.0.persist_state_key, "CRAWLEE_THROTTLED_DOMAINS_my-crawler");
         manager.add_requests(vec!["https://a.test/1".into()], false).await.unwrap();
@@ -1023,8 +1104,8 @@ mod tests {
         assert_eq!(services.open_request_queue(&alias).await.unwrap().total_count().await.unwrap(), 1);
 
         // Without one, managers number themselves.
-        let first = ThrottlingRequestManager::with_default_queue(ThrottlingOptions::default(), &services);
-        let second = ThrottlingRequestManager::with_default_queue(ThrottlingOptions::default(), &services);
+        let first = ThrottlingRequestManager::with_default_queue(ThrottlingOptions::default(), &services).unwrap();
+        let second = ThrottlingRequestManager::with_default_queue(ThrottlingOptions::default(), &services).unwrap();
         assert_ne!(first.id(), second.id());
         assert_eq!(second.0.persist_state_key, format!("CRAWLEE_THROTTLED_DOMAINS_{}", second.id()));
     }
@@ -1034,7 +1115,7 @@ mod tests {
         let services = Services::in_memory();
         let options =
             ThrottlingOptions { domains: ThrottledDomains::List(vec!["a.test".into()]), ..Default::default() };
-        let manager = ThrottlingRequestManager::with_default_queue(options, &services);
+        let manager = ThrottlingRequestManager::with_default_queue(options, &services).unwrap();
         assert!(manager.inner().is_none(), "not opened by the constructor");
         // Telling it something does not open it either; it is applied once it opens.
         manager.set_expected_request_processing_time(Duration::from_secs(7)).await.unwrap();
@@ -1066,7 +1147,8 @@ mod tests {
                 })
             })
         };
-        let manager = ThrottlingRequestManager::with_inner_factory(ThrottlingOptions::default(), &services, factory);
+        let manager =
+            ThrottlingRequestManager::with_inner_factory(ThrottlingOptions::default(), &services, factory).unwrap();
         assert_eq!(opened.load(Ordering::SeqCst), 0);
         // Counts include the wrapped manager, so they open it.
         assert_eq!(manager.pending_count().await.unwrap(), 0);
@@ -1361,6 +1443,55 @@ mod tests {
             (state.last_dispatched_at, state.crawl_delay_until, state.declared_crawl_delay),
             (None, 0, Some(5000))
         );
+    }
+
+    /// Listed domains are read as the hosts of URLs (so in punycode), and a domain that isn't one
+    /// fails the construction, as in JS.
+    #[tokio::test]
+    async fn listed_domains_are_url_hosts() {
+        let listed = manager(ThrottlingOptions {
+            domains: ThrottledDomains::List(vec!["Bücher.Test".into(), "[::1]".into()]),
+            ..Default::default()
+        })
+        .await;
+        let mut keys: Vec<String> = listed.0.state.lock().listed.iter().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["[::1]", "xn--bcher-kva.test"]);
+
+        let services = Services::in_memory();
+        let inner = Arc::new(services.open_request_queue(&StorageIdentifier::Default).await.unwrap());
+        let options = ThrottlingOptions { domains: ThrottledDomains::List(vec!["::1".into()]), ..Default::default() };
+        let error = ThrottlingRequestManager::new(options, &services, inner).unwrap_err().to_string();
+        assert!(error.starts_with("\"::1\" is not a valid hostname."), "{error}");
+    }
+
+    /// A batch names every domain over the limit; the discovered domains are saved in the order
+    /// found; `drop_storage` removes every queue.
+    #[tokio::test]
+    async fn the_domain_limit_names_the_refused_domains_and_drop_removes_the_queues() {
+        let services = Services::in_memory();
+        let options = ThrottlingOptions { max_throttled_domains: 2, ..Default::default() };
+        let manager = ThrottlingRequestManager::with_default_queue(options, &services).unwrap();
+        let urls: Vec<Request> =
+            ["https://b.test/", "https://a.test/", "https://c.test/", "https://d.test/", "https://c.test/2"]
+                .map(Request::from)
+                .into();
+        let options = AddRequestsBatchedOptions { wait_for_all_requests_to_be_added: true, ..Default::default() };
+        let error = manager.add_requests_batched(urls.into(), options).await.unwrap_err().to_string();
+        assert!(
+            error.starts_with("Refusing to throttle \"c.test\" (and 1 other new domain(s): d.test): 2 domains are"),
+            "{error}"
+        );
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        let saved: Vec<String> = store.get_value(&manager.0.persist_state_key).await.unwrap().unwrap();
+        assert_eq!(saved, ["b.test", "a.test"]);
+
+        let queue = manager.0.state.lock().queues["a.test"].clone();
+        assert_eq!(queue.total_count().await.unwrap(), 1);
+        RequestManager::drop_storage(&manager).await.unwrap();
+        assert!(manager.0.state.lock().queues.is_empty());
+        let alias = StorageIdentifier::Alias(format!("throttled-{}-a.test", manager.id()));
+        assert_eq!(services.open_request_queue(&alias).await.unwrap().total_count().await.unwrap(), 0);
     }
 
     async fn manager_with_limit() -> ThrottlingRequestManager {

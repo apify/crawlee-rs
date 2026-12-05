@@ -914,7 +914,7 @@ where
                             ..ThrottlingOptions::default()
                         };
                         request_manager =
-                            Arc::new(ThrottlingRequestManager::new(options, &inner.services, request_manager));
+                            Arc::new(ThrottlingRequestManager::new(options, &inner.services, request_manager)?);
                     }
                 }
                 // The list is read first, while new requests still have somewhere writable to go.

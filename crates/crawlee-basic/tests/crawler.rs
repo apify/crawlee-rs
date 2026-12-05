@@ -1934,7 +1934,7 @@ async fn same_domain_delay_is_offered_to_a_supplied_throttling_manager() {
     let build = |options: ThrottlingOptions| {
         BasicCrawler::builder()
             .services(services.clone())
-            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone())))
+            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone()).unwrap()))
             .same_domain_delay(Duration::from_secs(1))
             .request_handler(|_ctx: BasicContext| async move { Ok(()) })
             .build()
@@ -2785,7 +2785,7 @@ async fn always_rate_limited(services: &Services, keep_alive: bool, hits: Arc<At
     };
     let queue = services.open_request_queue(&crawlee_core::StorageIdentifier::alias("stall")).await.unwrap();
     let queue = Arc::new(queue);
-    let manager = Arc::new(ThrottlingRequestManager::new(options, services, queue));
+    let manager = Arc::new(ThrottlingRequestManager::new(options, services, queue).unwrap());
     let throttler = manager.clone();
     BasicCrawler::builder()
         .services(services.clone())

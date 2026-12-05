@@ -51,6 +51,11 @@ pub trait RequestManager: RequestLoader {
     async fn purge(&self) -> StorageResult<()> {
         Ok(())
     }
+    /// Removes the manager's storages (`drop`). A manager that cannot does nothing, as a call of
+    /// the optional `drop?.()` on one in JS.
+    async fn drop_storage(&self) -> StorageResult<()> {
+        Ok(())
+    }
     async fn set_expected_request_processing_time(&self, _duration: Duration) -> StorageResult<()> {
         Ok(())
     }
@@ -669,7 +674,8 @@ impl RequestQueue {
         self.added.lock().insert(unique_key, CachedRequest { handled, forefront });
     }
 
-    pub async fn drop_storage(self) -> StorageResult<()> {
+    /// Removes the queue from its storage (`drop`).
+    pub async fn drop_storage(&self) -> StorageResult<()> {
         self.added.lock().clear();
         self.backend.drop_storage().await?;
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
@@ -749,6 +755,10 @@ impl RequestManager for RequestQueue {
 
     async fn purge(&self) -> StorageResult<()> {
         RequestQueue::purge(self).await
+    }
+
+    async fn drop_storage(&self) -> StorageResult<()> {
+        RequestQueue::drop_storage(self).await
     }
 
     async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
