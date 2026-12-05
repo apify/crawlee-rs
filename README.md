@@ -38,7 +38,6 @@ These templates are ready to run; see [templates/README.md](templates/README.md)
 ```sh
 cd templates/getting-started && cargo run   # HtmlCrawler on crawlee.dev → storage/datasets/default
 cd templates/html && cargo run              # router with list and detail pages
-cd templates/json-api && cargo run          # typed JSON from the Hacker News API
 ```
 
 To start your own project from one of them:
@@ -118,8 +117,7 @@ storage/
   requests are saved, so a resumed crawl continues where it stopped. As in JS, the list's
   requests go through the queue. `.request_manager(Arc::new(list.with_queue(None).await?))`
   instead keeps them out of it: the list tracks them, and their retries, itself (see
-  `RequestListAndQueue`). Set `persist_state_interval` to save its position more often than on
-  `PersistState` events.
+  `RequestListAndQueue`).
 - **A queue that starts in memory.** `SpillingRequestQueueBackend` keeps a request queue in memory
   and moves ("spills") it to another backend, typically a remote queue where each write is an API
   call, once `SpillingOptions::spill_after` has passed (30 s by default), once
@@ -163,8 +161,7 @@ process). The statistics, session pool and throttler a crawler creates take its 
 was set explicitly, and number themselves otherwise. Two live crawlers cannot share an id.
 
 `RecoverableState` is the building block for all of them, and is public for custom state. Unlike in
-JS, it does not write a record equal to the one it last saved or restored, and
-`persist_every(interval)` also saves it on an interval of its own.
+JS, it does not write a record equal to the one it last saved or restored.
 
 ## Politeness: robots.txt, rate limits and sitemaps
 

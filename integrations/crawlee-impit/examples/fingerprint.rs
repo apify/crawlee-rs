@@ -29,7 +29,7 @@ async fn fingerprint(name: &str, client: Arc<dyn HttpClient>) -> anyhow::Result<
         })
         .build()?;
     crawler.run(["https://tls.peet.ws/api/all"]).await?;
-    let items: Vec<serde_json::Value> = crawler.dataset().await?.get_all().await?;
+    let items: Vec<serde_json::Value> = crawler.get_data(Default::default()).await?.items;
     println!("{name:>8}: {}", serde_json::to_string_pretty(&items.first())?);
     Ok(())
 }

@@ -212,7 +212,6 @@ impl RequestManager for RequestListAndQueue {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
 
     use serde_json::{Value, json};
 
@@ -245,7 +244,7 @@ mod tests {
         }
         // What the run added before the next input.
         assert_eq!(urls, [url("1"), url("queued"), url("2")]);
-        assert!(manager.is_finished().await.unwrap());
+        assert_eq!(manager.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(queue.total_count().await.unwrap(), 1, "only the request added during the run");
         assert_eq!(manager.handled_count().await.unwrap(), 3);
         assert_eq!(manager.total_count().await.unwrap(), 3);
@@ -329,7 +328,7 @@ mod tests {
         let mut second = manager.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(second.url, url("2"));
         manager.mark_request_as_handled(&mut second).await.unwrap();
-        assert!(manager.is_finished().await.unwrap());
+        assert_eq!(manager.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(manager.handled_count().await.unwrap(), 3, "the moved request counts once");
         assert_eq!(manager.total_count().await.unwrap(), 3);
     }
@@ -361,7 +360,6 @@ mod tests {
         let options = || RequestListOptions {
             sources: ["a", "b", "c"].iter().map(|path| url(path).into()).collect(),
             persist_state_key: Some("LIST".into()),
-            persist_state_interval: Some(Duration::from_secs(5)),
             ..RequestListOptions::default()
         };
         let list = RequestList::open_with_options(&services, options()).await.unwrap();

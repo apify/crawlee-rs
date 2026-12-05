@@ -6,6 +6,7 @@
 use std::path::Path;
 
 use crawlee_core::storage::backend::StorageKind;
+use crawlee_core::storage::request_loader::RequestSourceStatus;
 use crawlee_core::{
     Dataset, FileSystemStorageBackend, KeyValueStore, RequestLoader, RequestQueue, StorageBackend, StorageIdentifier,
 };
@@ -34,7 +35,7 @@ async fn dataset_items_are_numbered_files() {
     assert_eq!(read_json(default.join("000000002.json")), json!({ "title": "b" }));
     assert_eq!(read_json(default.join("__metadata__.json"))["itemCount"], 2);
 
-    let items: Vec<Value> = dataset.get_all().await.unwrap();
+    let items: Vec<Value> = dataset.values(Default::default()).await.unwrap();
     assert_eq!(items, vec![json!({ "title": "a", "z": 1, "a": 2 }), json!({ "title": "b" })]);
     assert_eq!(dataset.get_info().await.unwrap().item_count, 2);
 }
@@ -94,7 +95,7 @@ async fn request_queue_survives_a_restart() {
     let mut request = queue.fetch_next_request().await.unwrap().unwrap();
     assert_eq!(request.url, "https://a.test/2");
     queue.mark_request_as_handled(&mut request).await.unwrap();
-    assert!(queue.is_finished().await.unwrap());
+    assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
 
     // One JSON file per request, next to the queue metadata.
     let stored: Vec<Value> = std::fs::read_dir(dir.path().join("request_queues/default"))

@@ -243,10 +243,10 @@ async fn crawls_the_pages_of_sitemaps() {
     let stats = crawler.run(Vec::<String>::new()).await.unwrap();
 
     let mut urls: Vec<String> = crawler
-        .dataset()
+        .get_dataset(crawlee_core::StorageIdentifier::Default)
         .await
         .unwrap()
-        .get_all::<serde_json::Value>()
+        .values::<serde_json::Value>(Default::default())
         .await
         .unwrap()
         .into_iter()

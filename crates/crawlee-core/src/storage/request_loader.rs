@@ -91,16 +91,6 @@ pub trait RequestLoader: Send + Sync {
     /// (`checkReadiness`). A source that holds requests back says when they are ready in
     /// [`Waiting`](RequestSourceStatus::Waiting), and one that can stall says so here.
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus>;
-    /// No request can be fetched right now: [`check_readiness`](Self::check_readiness) is not
-    /// `Ready` (extra).
-    async fn is_empty(&self) -> StorageResult<bool> {
-        Ok(self.check_readiness().await? != RequestSourceStatus::Ready)
-    }
-    /// All work is done, nothing pending and nothing in progress:
-    /// [`check_readiness`](Self::check_readiness) is `Finished` (extra).
-    async fn is_finished(&self) -> StorageResult<bool> {
-        Ok(self.check_readiness().await? == RequestSourceStatus::Finished)
-    }
     /// Requests handled (`getHandledCount`).
     async fn handled_count(&self) -> StorageResult<u64>;
     /// Requests not handled yet, in progress included (`getPendingCount`).
@@ -326,7 +316,7 @@ mod tests {
         }
         // Loader requests go to the front of the queue.
         assert_eq!(urls, ["https://a.test/1", "https://a.test/2", "https://a.test/queued"]);
-        assert!(tandem.is_finished().await.unwrap());
+        assert_eq!(tandem.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(loader.handled_count().await.unwrap(), 2);
         assert_eq!(tandem.handled_count().await.unwrap(), 3);
     }
@@ -413,7 +403,7 @@ mod tests {
         let mut request = tandem.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(request.url, "https://a.test/1");
         tandem.mark_request_as_handled(&mut request).await.unwrap();
-        assert!(tandem.is_finished().await.unwrap());
+        assert_eq!(tandem.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
         assert_eq!(*opened.lock(), 1, "opened once");
     }
 

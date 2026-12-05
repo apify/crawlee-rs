@@ -30,8 +30,6 @@ const DEFAULT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// [`BasicCrawlerBuilder::statistics`](crate::BasicCrawlerBuilder::statistics).
 pub struct Statistics {
     id: String,
-    /// Set by [`with_persist_state_key`](Self::with_persist_state_key).
-    persist_state_key: Option<String>,
     log_interval: Duration,
     log_message: String,
     persistence_enabled: bool,
@@ -209,22 +207,18 @@ fn parse_error_groups(value: Value) -> (BTreeMap<String, u64>, BTreeMap<String, 
 }
 
 /// The saved record, with the fields in the order Crawlee for JS writes them. Values that are
-/// `Infinity` in JS until something finished are `null`. The record of Crawlee for JS 3 is read
-/// too: it says "finished" for "succeeded", and its `statsId` is a number.
+/// `Infinity` in JS until something finished are `null`.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StatisticsRecord {
-    #[serde(alias = "requestsFinished")]
     requests_succeeded: u64,
     requests_failed: u64,
     requests_retries: u64,
     requests_failed_per_minute: Option<u64>,
-    #[serde(alias = "requestsFinishedPerMinute")]
     requests_succeeded_per_minute: Option<u64>,
     request_min_duration_millis: Option<u64>,
     request_max_duration_millis: u64,
     request_total_failed_duration_millis: u64,
-    #[serde(alias = "requestTotalFinishedDurationMillis")]
     request_total_succeeded_duration_millis: u64,
     crawler_started_at: Option<String>,
     crawler_finished_at: Option<String>,
@@ -232,30 +226,14 @@ struct StatisticsRecord {
     crawler_runtime_millis: u64,
     crawler_last_start_timestamp: i64,
     request_retry_histogram: Vec<Option<u64>>,
-    #[serde(deserialize_with = "string_or_number")]
     stats_id: String,
     request_avg_failed_duration_millis: Option<u64>,
-    #[serde(alias = "requestAvgFinishedDurationMillis")]
     request_avg_succeeded_duration_millis: Option<u64>,
     request_total_duration_millis: u64,
     requests_total: u64,
     requests_with_status_code: BTreeMap<String, u64>,
     errors: Value,
     retry_errors: Value,
-}
-
-/// The `statsId` of Crawlee for JS 3 is a number.
-fn string_or_number<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Id {
-        String(String),
-        Number(serde_json::Number),
-    }
-    Ok(match Id::deserialize(deserializer)? {
-        Id::String(id) => id,
-        Id::Number(id) => id.to_string(),
-    })
 }
 
 fn parse_time(value: Option<&str>) -> Result<Option<DateTime<Utc>>, BoxError> {
@@ -272,7 +250,6 @@ impl Statistics {
     pub fn with_id(id: impl Into<String>) -> Self {
         Statistics {
             id: id.into(),
-            persist_state_key: None,
             log_interval: DEFAULT_LOG_INTERVAL,
             log_message: "Statistics".to_owned(),
             persistence_enabled: true,
@@ -393,16 +370,9 @@ impl Statistics {
         &self.id
     }
 
-    /// Saves the statistics under `key` instead of `CRAWLEE_CRAWLER_STATISTICS_{id}`, for example
-    /// under the `SDK_CRAWLER_STATISTICS_{id}` of Crawlee for JS 3. Not in Crawlee for JS 4.
-    pub fn with_persist_state_key(mut self, key: impl Into<String>) -> Self {
-        self.persist_state_key = Some(key.into());
-        self
-    }
-
     /// The key the statistics are saved under.
     pub fn persist_state_key(&self) -> String {
-        self.persist_state_key.clone().unwrap_or_else(|| format!("CRAWLEE_CRAWLER_STATISTICS_{}", self.id))
+        format!("CRAWLEE_CRAWLER_STATISTICS_{}", self.id)
     }
 
     /// How often a crawler using these statistics logs them (`logIntervalSecs`, 60 s).
@@ -653,7 +623,6 @@ impl Statistics {
     }
 
     /// Requests that succeeded or failed; skipped ones are not counted (`handledRequestsCount`).
-    /// Not `requests_finished`: Crawlee for JS 3 used that name for the successes alone.
     pub fn requests_handled(&self) -> u64 {
         self.requests_succeeded() + self.requests_failed()
     }
@@ -1199,9 +1168,9 @@ mod tests {
     }
 
     /// A record saved by Crawlee for JS 3 (`Statistics.toJSON`), which says "finished" for
-    /// "succeeded" and has a numeric `statsId`.
+    /// "succeeded" and has a numeric `statsId`, does not match the record of JS 4.
     #[test]
-    fn restores_a_record_of_crawlee_for_js_3() {
+    fn a_record_of_crawlee_for_js_3_is_not_restored() {
         let record = serde_json::json!({
             "requestsFinished": 5,
             "requestsFailed": 2,
@@ -1227,14 +1196,10 @@ mod tests {
             "errors": { "file:///main.js:10:5": { "Error": { "boom": { "count": 2 } } } },
             "retryErrors": {},
         });
-        let stats = Statistics::with_id("0").with_persist_state_key("SDK_CRAWLER_STATISTICS_0");
+        let stats = Statistics::with_id("0");
         stats.restore(record).unwrap();
         let snapshot = stats.snapshot();
-        assert_eq!((snapshot.requests_succeeded, snapshot.requests_failed, snapshot.requests_retries), (5, 2, 1));
-        assert_eq!(snapshot.request_avg_succeeded_duration_millis, 300);
-        assert_eq!((snapshot.request_min_duration_millis, snapshot.request_max_duration_millis), (40, 900));
-        assert_eq!(snapshot.retry_histogram, [6, 1]);
-        assert_eq!(snapshot.status_codes, BTreeMap::from([(200, 5), (404, 2)]));
+        assert_eq!((snapshot.requests_succeeded, snapshot.requests_failed, snapshot.requests_retries), (0, 0, 0));
     }
 
     #[test]

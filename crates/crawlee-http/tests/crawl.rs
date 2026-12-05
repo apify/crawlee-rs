@@ -165,10 +165,6 @@ async fn serve() -> (SocketAddr, Hits) {
     (addr, hits)
 }
 
-async fn items(dataset: crawlee_core::Dataset) -> Vec<Value> {
-    dataset.get_all().await.unwrap()
-}
-
 #[tokio::test]
 async fn html_crawl_follows_same_hostname_links() {
     let (addr, hits) = serve().await;
@@ -194,7 +190,7 @@ async fn html_crawl_follows_same_hostname_links() {
     assert_eq!(hits.get("/page/a"), 1, "the #fragment duplicate is deduplicated");
     assert_eq!(stats.status_codes.get(&500), Some(&2));
 
-    let mut items = items(crawler.dataset().await.unwrap()).await;
+    let mut items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
     let summary: Vec<(String, u64)> =
         items.iter().map(|i| (i["title"].as_str().unwrap().to_owned(), i["depth"].as_u64().unwrap())).collect();
@@ -431,7 +427,7 @@ async fn blocked_unsupported_and_error_statuses() {
     assert_eq!(stats.requests_succeeded, 1, "a 404 still reaches the handler");
     assert_eq!(stats.requests_failed, 3);
 
-    let items = items(crawler.dataset().await.unwrap()).await;
+    let items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     let errors_of = |suffix: &str| -> Vec<String> {
         let item = items.iter().find(|i| i["failed"].as_str().is_some_and(|u| u.ends_with(suffix))).unwrap();
         serde_json::from_value(item["errors"].clone()).unwrap()
@@ -488,7 +484,7 @@ async fn typed_json_legacy_charsets_and_cookies() {
         .unwrap();
     assert_eq!(stats.requests_failed, 0, "{stats:#?}");
 
-    let items = items(crawler.dataset().await.unwrap()).await;
+    let items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     assert!(items.contains(&json!({ "id": 2, "name": "two" })));
     assert!(items.contains(&json!({ "title": "Žluťoučký kůň" })), "decoded from windows-1250");
     assert!(items.contains(&json!({ "title": "Private" })));
@@ -643,7 +639,7 @@ async fn file_download_streams_files() {
     assert_eq!(stats.requests_succeeded, 4);
 
     let expected = file.iter().fold(0u64, |acc, byte| acc.wrapping_mul(31).wrapping_add(u64::from(*byte)));
-    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let mut items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by_key(|item| item["status"].as_u64());
     assert_eq!(items.len(), 3);
     for item in &items[..2] {
@@ -675,7 +671,7 @@ async fn dom_crawler_with_the_scraper_parser() {
         .build()
         .unwrap();
     crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
-    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let mut items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by_key(|item| item["title"].as_str().unwrap_or_default().to_owned());
     let titles: Vec<&str> = items.iter().map(|item| item["title"].as_str().unwrap()).collect();
     assert_eq!(titles.len(), 3, "links were enqueued through the parser: {titles:?}");
@@ -744,7 +740,7 @@ async fn dom_crawler_with_a_parser_of_its_own() {
         .unwrap();
     let stats = crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
     assert_eq!(stats.requests_succeeded, 1);
-    let items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     assert_eq!(items, [json!({ "anchors": 6, "links": 6 })]);
 }
 
@@ -762,7 +758,7 @@ async fn json_is_none_for_other_types() {
         .build()
         .unwrap();
     crawler.run([format!("http://{addr}/page/start"), format!("http://{addr}/api/items")]).await.unwrap();
-    let mut items: Vec<Value> = crawler.dataset().await.unwrap().get_all().await.unwrap();
+    let mut items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by_key(|item| item["type"].as_str().unwrap_or_default().to_owned());
     assert_eq!(
         items,

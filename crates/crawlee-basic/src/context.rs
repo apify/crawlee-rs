@@ -691,11 +691,6 @@ impl ContextDataset {
     pub async fn get_data<T: DeserializeOwned>(&self, options: DatasetListOptions) -> anyhow::Result<DatasetPage<T>> {
         Ok(self.scope.transaction.get_data(&self.dataset, options).await?)
     }
-
-    /// Every item, with this attempt's pushes last.
-    pub async fn get_all<T: DeserializeOwned>(&self) -> anyhow::Result<Vec<T>> {
-        Ok(self.get_data(DatasetListOptions::default()).await?.items)
-    }
 }
 
 /// A key-value store as [`BasicContext::get_key_value_store`] hands it to a handler (the
