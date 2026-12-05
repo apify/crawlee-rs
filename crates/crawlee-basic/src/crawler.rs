@@ -380,8 +380,6 @@ pub type StatusMessageCallback<P = Identity> = Arc<dyn Fn(StatusMessageInfo<P>) 
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("a request handler is required: call `request_handler()` or `router()`")]
-    MissingRequestHandler,
     #[error(
         "The `request_manager` option cannot be used in conjunction with `request_list`: combine them with \
          `RequestManagerTandem::new(list, manager)` (or `RequestList::to_tandem`) and pass the tandem as the \
@@ -426,6 +424,8 @@ pub enum BuildError {
 struct Inner<P: Middleware<BasicContext>> {
     pipeline: P,
     handler: Arc<dyn RequestHandler<P::Out>>,
+    /// The default router, the handler when none was given.
+    router: crate::Router<P::Out>,
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
@@ -556,15 +556,11 @@ where
         }
     }
 
-    /// The handler run for every request. A [`Router`](crate::Router) is a handler too.
+    /// The handler run for every request (`requestHandler`). A [`Router`](crate::Router) is a
+    /// handler too. Without one, the crawler's own [`router`](BasicCrawler::router) is.
     pub fn request_handler(mut self, handler: impl RequestHandler<P::Out>) -> Self {
         self.handler = Some(Arc::new(handler));
         self
-    }
-
-    /// Alias of [`request_handler`](Self::request_handler) for routers.
-    pub fn router(self, router: crate::Router<P::Out>) -> Self {
-        self.request_handler(router)
     }
 
     /// Called before each retry of a failed request.
@@ -801,7 +797,10 @@ where
 
     pub fn build(self) -> Result<BasicCrawler<P>, BuildError> {
         let concurrency_options = self.default_concurrency_options();
-        let handler = self.handler.ok_or(BuildError::MissingRequestHandler)?;
+        // Without a request handler, requests go to the crawler's own router (`requestHandler ??
+        // this.router`), which takes routes after the crawler is built.
+        let router = crate::Router::new();
+        let handler = self.handler.unwrap_or_else(|| Arc::new(router.clone()));
         self.pipeline.validate().map_err(BuildError::InvalidOptions)?;
         if self.request_list.is_some() && self.request_manager.is_some() {
             return Err(BuildError::RequestListWithRequestManager);
@@ -870,6 +869,7 @@ where
             inner: Arc::new(Inner {
                 pipeline: self.pipeline,
                 handler,
+                router,
                 error_handler: self.error_handler,
                 failed_request_handler: self.failed_request_handler,
                 on_skipped_request: self.on_skipped_request,
@@ -1019,6 +1019,22 @@ where
     /// What the crawler records its requests in (`statistics`).
     pub fn statistics(&self) -> &Arc<dyn StatisticsRecorder> {
         &self.inner.statistics
+    }
+
+    /// The crawler's default router (`router`): the request handler when the builder was given
+    /// none. Routes can be added to it after the crawler is built, also while it runs.
+    ///
+    /// ```
+    /// use crawlee_basic::{BasicContext, BasicCrawler};
+    ///
+    /// let crawler = BasicCrawler::builder().build().unwrap();
+    /// crawler.router().add_default_handler(|ctx: BasicContext| async move {
+    ///     println!("{}", ctx.request().url);
+    ///     Ok(())
+    /// });
+    /// ```
+    pub fn router(&self) -> &crate::Router<P::Out> {
+        &self.inner.router
     }
 
     /// Where the crawler takes its sessions from (`sessionPool`): its own [`SessionPool`], or the

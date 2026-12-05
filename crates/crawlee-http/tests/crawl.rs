@@ -363,7 +363,7 @@ async fn enqueue_options_filter_and_label() {
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let log = seen.clone();
 
-    let mut router = crawlee_basic::Router::<HtmlContext>::new();
+    let router = crawlee_basic::Router::<HtmlContext>::new();
     router.add_default_handler(|ctx: HtmlContext| async move {
         let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = skipped.clone();
@@ -391,7 +391,7 @@ async fn enqueue_options_filter_and_label() {
         }
     });
 
-    let crawler = HtmlCrawler::builder().services(Services::in_memory()).router(router).build().unwrap();
+    let crawler = HtmlCrawler::builder().services(Services::in_memory()).request_handler(router).build().unwrap();
     crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
 
     let mut seen = seen.lock().clone();

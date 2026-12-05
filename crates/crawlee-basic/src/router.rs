@@ -5,6 +5,7 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
+use parking_lot::RwLock;
 use serde::de::DeserializeOwned;
 
 use crawlee_core::Request;
@@ -21,6 +22,12 @@ type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 
 /// Dispatches requests to handlers by label, falling back to the default handler.
 ///
+/// Routes can be added at any time, also while a crawler runs: clones of a router share their
+/// routes, so the one a crawler was given (or its own default, [`BasicCrawler::router`]) takes
+/// routes after the crawler is built.
+///
+/// [`BasicCrawler::router`]: crate::BasicCrawler::router
+///
 /// ```
 /// use crawlee_basic::{BasicContext, Router};
 /// use serde::Deserialize;
@@ -30,7 +37,7 @@ type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 ///     category: String,
 /// }
 ///
-/// let mut router = Router::<BasicContext>::new();
+/// let router = Router::<BasicContext>::new();
 /// router.add_default_handler(|ctx: BasicContext| async move {
 ///     println!("listing {}", ctx.request().url);
 ///     Ok(())
@@ -41,6 +48,16 @@ type RouteValidator = Arc<dyn Fn(&Request) -> Result<(), String> + Send + Sync>;
 /// });
 /// ```
 pub struct Router<C> {
+    inner: Arc<RwLock<Routes<C>>>,
+}
+
+impl<C> Clone for Router<C> {
+    fn clone(&self) -> Self {
+        Router { inner: self.inner.clone() }
+    }
+}
+
+struct Routes<C> {
     routes: HashMap<String, Route<C>>,
     default: Option<Route<C>>,
     /// Handler timeouts of the routes that override the crawler's.
@@ -54,14 +71,24 @@ pub struct Router<C> {
 
 impl<C> Default for Router<C> {
     fn default() -> Self {
-        Router {
+        let routes = Routes {
             routes: HashMap::new(),
             default: None,
             timeouts: HashMap::new(),
             middlewares: Vec::new(),
             validators: HashMap::new(),
             default_validator: None,
-        }
+        };
+        Router { inner: Arc::new(RwLock::new(routes)) }
+    }
+}
+
+impl<C> Routes<C> {
+    fn route_for(&self, label: Option<&str>) -> Result<&Route<C>, MissingRouteError> {
+        label
+            .and_then(|label| self.routes.get(label))
+            .or(self.default.as_ref())
+            .ok_or_else(|| MissingRouteError { label: label.unwrap_or("undefined").to_owned() })
     }
 }
 
@@ -75,10 +102,11 @@ impl<C: CrawlingContext> Router<C> {
     /// # Panics
     ///
     /// If `label` already has a route, as Crawlee for JS throws.
-    pub fn add_handler(&mut self, label: impl Into<String>, handler: impl RequestHandler<C>) -> &mut Self {
+    pub fn add_handler(&self, label: impl Into<String>, handler: impl RequestHandler<C>) -> &Self {
         let label = label.into();
-        assert!(!self.routes.contains_key(&label), "Route for label '{label}' is already defined!");
-        self.routes.insert(label, Arc::new(handler));
+        let mut routes = self.inner.write();
+        assert!(!routes.routes.contains_key(&label), "Route for label '{label}' is already defined!");
+        routes.routes.insert(label, Arc::new(handler));
         self
     }
 
@@ -87,33 +115,32 @@ impl<C: CrawlingContext> Router<C> {
     /// # Panics
     ///
     /// If there already is a default route, as Crawlee for JS throws.
-    pub fn add_default_handler(&mut self, handler: impl RequestHandler<C>) -> &mut Self {
-        assert!(self.default.is_none(), "Default route is already defined!");
-        self.default = Some(Arc::new(handler));
+    pub fn add_default_handler(&self, handler: impl RequestHandler<C>) -> &Self {
+        let mut routes = self.inner.write();
+        assert!(routes.default.is_none(), "Default route is already defined!");
+        routes.default = Some(Arc::new(handler));
         self
     }
 
     /// Like [`add_handler`](Self::add_handler), with a handler timeout of its own instead of the
     /// crawler's `request_handler_timeout` (`requestHandlerTimeoutSecs` of `RouteOptions`).
     pub fn add_handler_with_timeout(
-        &mut self,
+        &self,
         label: impl Into<String>,
         handler: impl RequestHandler<C>,
         timeout: Duration,
-    ) -> &mut Self {
+    ) -> &Self {
         let label = label.into();
-        self.timeouts.insert(Some(label.clone()), timeout);
-        self.add_handler(label, handler)
+        self.add_handler(label.clone(), handler);
+        self.inner.write().timeouts.insert(Some(label), timeout);
+        self
     }
 
     /// Like [`add_default_handler`](Self::add_default_handler), with a handler timeout of its own.
-    pub fn add_default_handler_with_timeout(
-        &mut self,
-        handler: impl RequestHandler<C>,
-        timeout: Duration,
-    ) -> &mut Self {
-        self.timeouts.insert(None, timeout);
-        self.add_default_handler(handler)
+    pub fn add_default_handler_with_timeout(&self, handler: impl RequestHandler<C>, timeout: Duration) -> &Self {
+        self.add_default_handler(handler);
+        self.inner.write().timeouts.insert(None, timeout);
+        self
     }
 
     /// Adds a handler that receives the request's `user_data` deserialized into `T`, like a
@@ -121,7 +148,7 @@ impl<C: CrawlingContext> Router<C> {
     /// a [`RequestValidationError`], not retried: when it is added to the crawler (by
     /// `add_requests`, `run` or `enqueue_links` of the crawler or a context), and else when it is
     /// handled.
-    pub fn add_typed_handler<T, F, Fut>(&mut self, label: impl Into<String>, handler: F) -> &mut Self
+    pub fn add_typed_handler<T, F, Fut>(&self, label: impl Into<String>, handler: F) -> &Self
     where
         T: DeserializeOwned + Send + 'static,
         F: Fn(C, T) -> Fut + Send + Sync + 'static,
@@ -130,11 +157,7 @@ impl<C: CrawlingContext> Router<C> {
         let label = label.into();
         let route_label = label.clone();
         let handler = Arc::new(handler);
-        self.validators.insert(
-            label.clone(),
-            Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())),
-        );
-        self.add_handler(label, move |ctx: C| {
+        self.add_handler(label.clone(), move |ctx: C| {
             let handler = handler.clone();
             let parsed = ctx.basic().request().user_data_as::<T>();
             let route_label = route_label.clone();
@@ -143,7 +166,12 @@ impl<C: CrawlingContext> Router<C> {
                     parsed.map_err(|err| RequestValidationError { label: route_label, issues: err.to_string() })?;
                 handler(ctx, data).await
             }
-        })
+        });
+        self.inner.write().validators.insert(
+            label,
+            Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())),
+        );
+        self
     }
 
     /// Like [`add_typed_handler`](Self::add_typed_handler), for the default route (a route map
@@ -153,7 +181,7 @@ impl<C: CrawlingContext> Router<C> {
     /// # Panics
     ///
     /// If there already is a default route, as Crawlee for JS throws.
-    pub fn add_typed_default_handler<T, F, Fut>(&mut self, handler: F) -> &mut Self
+    pub fn add_typed_default_handler<T, F, Fut>(&self, handler: F) -> &Self
     where
         T: DeserializeOwned + Send + 'static,
         F: Fn(C, T) -> Fut + Send + Sync + 'static,
@@ -170,7 +198,7 @@ impl<C: CrawlingContext> Router<C> {
                 handler(ctx, data).await
             }
         });
-        self.default_validator =
+        self.inner.write().default_validator =
             Some(Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())));
         self
     }
@@ -183,32 +211,25 @@ impl<C: CrawlingContext> Router<C> {
     /// ```
     /// use crawlee_basic::{BasicContext, Router};
     ///
-    /// let mut router = Router::<BasicContext>::new();
+    /// let router = Router::<BasicContext>::new();
     /// router.use_middleware(|ctx: BasicContext| async move {
     ///     tracing::info!("Handling {}", ctx.request().url);
     ///     Ok(ctx)
     /// });
     /// ```
-    pub fn use_middleware<F, Fut>(&mut self, middleware: F) -> &mut Self
+    pub fn use_middleware<F, Fut>(&self, middleware: F) -> &Self
     where
         F: Fn(C) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = anyhow::Result<C>> + Send + 'static,
     {
-        self.middlewares.push(Arc::new(move |ctx| Box::pin(middleware(ctx))));
+        self.inner.write().middlewares.push(Arc::new(move |ctx| Box::pin(middleware(ctx))));
         self
     }
 
     /// The handler of requests labeled `label` (`getHandler`): its route's, else the default
     /// route's. Its timeout is [`timeout_for`](RequestHandler::timeout_for).
     pub fn get_handler(&self, label: Option<&str>) -> Result<Arc<dyn RequestHandler<C>>, MissingRouteError> {
-        self.route_for(label).cloned()
-    }
-
-    fn route_for(&self, label: Option<&str>) -> Result<&Route<C>, MissingRouteError> {
-        label
-            .and_then(|label| self.routes.get(label))
-            .or(self.default.as_ref())
-            .ok_or_else(|| MissingRouteError { label: label.unwrap_or("undefined").to_owned() })
+        self.inner.read().route_for(label).cloned()
     }
 }
 
@@ -217,14 +238,17 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
         let request = ctx.basic().request();
         let label = request.label();
         tracing::debug!(label, url = request.loaded_url.as_deref().unwrap_or(&request.url), "Page opened.");
-        let route = self.route_for(label).cloned();
-        if self.middlewares.is_empty() {
+        let routes = self.inner.read();
+        let route = routes.route_for(label).cloned();
+        if routes.middlewares.is_empty() {
+            drop(routes);
             return match route {
                 Ok(route) => route.handle(ctx),
                 Err(err) => Box::pin(async move { Err(err.into()) }),
             };
         }
-        let middlewares = self.middlewares.clone();
+        let middlewares = routes.middlewares.clone();
+        drop(routes);
         Box::pin(async move {
             let mut ctx = ctx;
             for middleware in middlewares {
@@ -237,30 +261,28 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
 
     /// The route's timeout; a label without a route of its own gets the default route's.
     fn timeout_for(&self, label: Option<&str>) -> Option<Duration> {
-        match label.filter(|label| self.routes.contains_key(*label)) {
-            Some(label) => self.timeouts.get(&Some(label.to_owned())).copied(),
-            None => self.timeouts.get(&None).copied(),
+        let routes = self.inner.read();
+        match label.filter(|label| routes.routes.contains_key(*label)) {
+            Some(label) => routes.timeouts.get(&Some(label.to_owned())).copied(),
+            None => routes.timeouts.get(&None).copied(),
         }
     }
 
     fn max_timeout(&self) -> Option<Duration> {
-        self.timeouts.values().copied().max()
+        self.inner.read().timeouts.values().copied().max()
     }
 
     /// The check of the route a request's label leads to, if it is a typed one (`getSchema`). A
-    /// label without a route of its own, or no label, leads to the default route.
+    /// label without a route of its own, or no label, leads to the default route. Routes added
+    /// later are checked too.
     fn user_data_validator(&self) -> Option<crate::handler::UserDataValidator> {
-        if self.validators.is_empty() && self.default_validator.is_none() {
-            return None;
-        }
-        let validators = self.validators.clone();
-        let default_validator = self.default_validator.clone();
-        let labels: std::collections::HashSet<String> = self.routes.keys().cloned().collect();
+        let inner = self.inner.clone();
         Some(Arc::new(move |request: &Request| {
             let label = request.label();
+            let routes = inner.read();
             let validate = match label {
-                Some(label) if labels.contains(label) => validators.get(label),
-                _ => default_validator.as_ref(),
+                Some(label) if routes.routes.contains_key(label) => routes.validators.get(label),
+                _ => routes.default_validator.as_ref(),
             };
             match validate {
                 Some(validate) => validate(request).map_err(|issues| RequestValidationError {
@@ -282,7 +304,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Route for label 'DETAIL' is already defined!")]
     fn a_duplicate_label_panics() {
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         router.add_handler("DETAIL", |_ctx: BasicContext| async move { Ok(()) });
         router.add_handler_with_timeout("DETAIL", |_ctx: BasicContext| async move { Ok(()) }, Duration::from_secs(1));
     }
@@ -290,7 +312,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "Default route is already defined!")]
     fn a_second_default_route_panics() {
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         router.add_default_handler(|_ctx: BasicContext| async move { Ok(()) });
         router.add_default_handler(|_ctx: BasicContext| async move { Ok(()) });
     }

@@ -1,7 +1,7 @@
 use crawlee::{EnqueueLinksOptions, HtmlContext, Router};
 
 pub fn router(site_pattern: String) -> Router<HtmlContext> {
-    let mut router = Router::new();
+    let router = Router::new();
 
     router.add_default_handler(move |ctx: HtmlContext| {
         let site_pattern = site_pattern.clone();

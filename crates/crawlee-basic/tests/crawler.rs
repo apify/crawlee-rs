@@ -625,7 +625,7 @@ async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally
 async fn router_middlewares_run_in_order_before_the_route() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let router = || {
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         for name in ["first", "second"] {
             let seen = seen.clone();
             router.use_middleware(move |mut ctx: BasicContext| {
@@ -852,7 +852,7 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
 
     let handled = Arc::new(AtomicUsize::new(0));
     let counter = handled.clone();
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_typed_handler("DETAIL", move |ctx: BasicContext, _detail: Detail| {
         let counter = counter.clone();
         async move {
@@ -898,7 +898,7 @@ async fn a_typed_default_route_checks_requests_without_a_route() {
 
     let pages = Arc::new(Mutex::new(Vec::new()));
     let seen = pages.clone();
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler("PLAIN", |_ctx: BasicContext| async move { Ok(()) });
     router.add_typed_default_handler(move |_ctx: BasicContext, listing: Listing| {
         let seen = seen.clone();
@@ -1100,12 +1100,40 @@ async fn critical_errors_and_missing_routes_stop_the_crawl() {
     let err = crawler.run(["https://a.dev/"]).await.unwrap_err();
     assert_eq!(err.to_string(), "stop everything");
 
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler("KNOWN", |_ctx: BasicContext| async move { Ok(()) });
-    let crawler = BasicCrawler::builder().services(services()).router(router).build().unwrap();
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
     let request = Request::builder("https://a.dev/").label("UNKNOWN").build().unwrap();
     let err = crawler.run([request]).await.unwrap_err();
     assert!(err.to_string().contains("Route not found for label 'UNKNOWN'"), "{err}");
+}
+
+/// Without a request handler, the crawler's own router handles the requests, and takes routes
+/// after the crawler is built (`crawler.router.addHandler()` in JS), typed ones included.
+#[tokio::test]
+async fn the_default_router_takes_routes_after_the_crawler_is_built() {
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        id: u32,
+    }
+
+    let crawler = BasicCrawler::builder().services(services()).build().unwrap();
+    crawler.router().add_default_handler(|ctx: BasicContext| async move {
+        let detail = Request::builder("https://a.dev/item").label("DETAIL").user_data(&json!({ "id": 7 }))?.build()?;
+        ctx.add_requests([detail]).await?;
+        Ok(())
+    });
+    crawler.router().add_typed_handler("DETAIL", |ctx: BasicContext, data: Detail| async move {
+        ctx.push_data(&json!({ "id": data.id })).await?;
+        Ok(())
+    });
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 2);
+    assert_eq!(items(&crawler).await, [json!({ "id": 7 })]);
+
+    // The typed route added after the build checks the requests being added.
+    let bad = Request::builder("https://a.dev/bad").label("DETAIL").build().unwrap();
+    assert!(crawler.add_requests([bad]).await.is_err());
 }
 
 #[tokio::test]
@@ -1115,7 +1143,7 @@ async fn router_dispatches_by_label_and_enqueues_deeper() {
         id: u32,
     }
 
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_default_handler(|ctx: BasicContext| async move {
         let requests = (1..=3).map(|id| {
             Request::builder(format!("https://a.dev/item/{id}"))
@@ -1133,7 +1161,7 @@ async fn router_dispatches_by_label_and_enqueues_deeper() {
         Ok(())
     });
 
-    let crawler = BasicCrawler::builder().services(services()).router(router).build().unwrap();
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
     assert_eq!(stats.requests_succeeded, 4);
 
@@ -2307,7 +2335,7 @@ async fn a_failing_on_skipped_request_fails_the_skip_and_the_add() {
 
 #[tokio::test]
 async fn a_route_can_have_a_handler_timeout_of_its_own() {
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler_with_timeout(
         "SLOW",
         |_ctx: BasicContext| async move {
@@ -2320,7 +2348,7 @@ async fn a_route_can_have_a_handler_timeout_of_its_own() {
     let crawler = BasicCrawler::builder()
         .services(services())
         .max_request_retries(0)
-        .router(router)
+        .request_handler(router)
         .failed_request_handler(|ctx: BasicContext, _e: Arc<anyhow::Error>| async move {
             ctx.push_data(&json!({ "error": ctx.request().error_messages[0] })).await?;
             Ok(())
@@ -2406,7 +2434,7 @@ async fn requests_are_locked_for_the_longest_handler_timeout_and_a_margin() {
         let services = services();
         let queue = services.open_request_queue(&crawlee_core::StorageIdentifier::Default).await.unwrap();
         let manager = Arc::new(ExpectedTime(queue, Mutex::new(Vec::new())));
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         let handler = |_ctx: BasicContext| async move { Ok(()) };
         match route_timeout {
             Some(secs) => router.add_handler_with_timeout("LABEL", handler, Duration::from_secs(secs)),
@@ -2416,7 +2444,7 @@ async fn requests_are_locked_for_the_longest_handler_timeout_and_a_margin() {
             .services(services)
             .request_manager(manager.clone())
             .request_handler_timeout(Duration::from_secs(handler_timeout))
-            .router(router)
+            .request_handler(router)
             .build()
             .unwrap();
         crawler.add_requests(Vec::<Request>::new()).await.unwrap();
