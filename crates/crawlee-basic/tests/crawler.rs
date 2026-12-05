@@ -3531,7 +3531,7 @@ async fn a_session_pool_saves_itself_without_a_crawler() {
     let pool = Arc::new(SessionPool::with_id("standalone", SessionPoolOptions::default(), None));
     pool.initialize(&services).await.unwrap();
     pool.add_session(Session::new("mine".into(), None, SessionOptions::default())).unwrap();
-    pool.persist_state().await.unwrap();
+    pool.persist_state().await;
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     let saved: Value = store.get_value("CRAWLEE_SESSION_POOL_STATE_standalone").await.unwrap().unwrap();
     assert_eq!(saved["sessions"][0]["id"], "mine");
