@@ -197,11 +197,11 @@ impl Services {
         Services::with_configuration(configuration, storage)
     }
 
-    /// Services backed by a fresh in-memory storage, with the built-in defaults of
-    /// [`Configuration`]: the environment and `crawlee.json` are not read, so tests do not depend
-    /// on them.
+    /// Services backed by a fresh in-memory storage, with
+    /// [`Configuration::builtin_defaults`]: the environment and `crawlee.json` are not read, so
+    /// tests do not depend on them.
     pub fn in_memory() -> Self {
-        Services::with_configuration(Configuration::default(), Arc::new(MemoryStorageBackend::new()))
+        Services::with_configuration(Configuration::builtin_defaults(), Arc::new(MemoryStorageBackend::new()))
     }
 
     /// The process-wide services (the global `serviceLocator` of JS). Each part not set before
