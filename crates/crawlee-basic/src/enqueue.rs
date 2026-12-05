@@ -484,7 +484,7 @@ impl CrawlerShared {
             .collect();
         let keys: Vec<String> = accepted.iter().map(|request| request.unique_key.clone()).collect();
         let (shared, options) = (self.clone(), options.clone());
-        transaction.defer_request_adds(keys, move || async move {
+        let deferred = transaction.defer_request_adds(keys, move || async move {
             // Every batch is awaited: the commit is what adds them.
             let options = CrawlerAddRequestsOptions { wait_for_all_requests_to_be_added: true, ..options };
             let result = shared.add_accepted(accepted, &options, request_limit).await?;
@@ -492,6 +492,9 @@ impl CrawlerShared {
                 result.requests_over_limit.into_iter().map(|request| (request, SkipReason::Limit)).collect();
             shared.report_skipped_requests(&over_limit, &options, request_limit).await
         });
+        if let Err(error) = deferred {
+            return Err(EnqueueError::Storage(error.into()));
+        }
         let result = AddRequestsBatchedResult { added_requests, ..AddRequestsBatchedResult::default() };
         Ok((result, skipped))
     }
@@ -578,7 +581,7 @@ impl CrawlerShared {
                 continue;
             }
             // After the filters, as in JS: the check may fetch the robots.txt of the request's origin.
-            if !self.is_allowed_by_robots(&request.url).await {
+            if !self.is_allowed_by_robots(&request.url).await? {
                 skipped.push((request, SkipReason::RobotsTxt));
                 continue;
             }

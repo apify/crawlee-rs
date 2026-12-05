@@ -391,6 +391,10 @@ pub enum BuildError {
     /// Options of the context pipeline that are not valid (see [`Middleware::validate`]).
     #[error("{0:#}")]
     InvalidOptions(anyhow::Error),
+    /// The supplied request manager cannot honour `same_domain_delay` (see
+    /// [`RequestManager::record_pacing_signal`]).
+    #[error("{0}")]
+    PacingSignal(#[source] crawlee_core::errors::StorageError),
 }
 
 struct Inner<P: Middleware<BasicContext>> {
@@ -406,6 +410,8 @@ struct Inner<P: Middleware<BasicContext>> {
     identity: CrawlerIdentity,
     services: Services,
     request_manager: Option<Arc<dyn RequestManager>>,
+    /// The supplied request manager took `same_domain_delay`, so the crawler adds no pacer.
+    delay_floor_taken: bool,
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Arc<dyn HttpClient>,
     /// Where the sessions come from: the crawler's own pool, or the source supplied.
@@ -786,6 +792,19 @@ where
         if self.session_pool.is_some() && self.proxies.is_some() {
             return Err(BuildError::SessionPoolWithProxyConfiguration);
         }
+        // Offered before the crawler builds a pacer of its own: a manager that paces, through any
+        // number of wrappers, takes the delay, so that no domain ends up with two clocks. One that
+        // cannot honour it fails the build, as in JS.
+        let delay = self.options.same_domain_delay;
+        let delay_floor_taken = match &self.request_manager {
+            Some(manager) if !delay.is_zero() => manager
+                .record_pacing_signal(&PacingSignal::MinIntervalEverywhere {
+                    interval: delay,
+                    scope: Some(PacingScope::RegistrableDomain),
+                })
+                .map_err(BuildError::PacingSignal)?,
+            _ => false,
+        };
         let identity = CrawlerIdentity::claim(self.options.id.clone())?;
 
         let services = self
@@ -828,6 +847,7 @@ where
                 identity,
                 services,
                 request_manager: self.request_manager,
+                delay_floor_taken,
                 request_list: self.request_list,
                 http_client: self.http_client.unwrap_or_else(crawlee_http_client::default_client),
                 sessions,
@@ -878,12 +898,9 @@ where
                 };
                 let delay = inner.options.same_domain_delay;
                 if !delay.is_zero() {
-                    // A manager that already paces every domain takes the delay; otherwise one is added.
-                    let signal = PacingSignal::MinIntervalEverywhere {
-                        interval: delay,
-                        scope: Some(PacingScope::RegistrableDomain),
-                    };
-                    if !request_manager.record_pacing_signal(&signal) {
+                    // A supplied manager was offered the delay at build; the crawler's own queue
+                    // does not pace, so a pacer is added around it.
+                    if !inner.delay_floor_taken {
                         let options = ThrottlingOptions {
                             domains: ThrottledDomains::All,
                             throttle_by: ThrottleBy::RegistrableDomain,
@@ -1797,7 +1814,11 @@ where
         shared.statistics.record_request_start(statistics_id(&request));
         let internal_timeout = self.internal_timeout();
 
-        if !shared.is_allowed_by_robots(&request.url).await {
+        let allowed = match shared.is_allowed_by_robots(&request.url).await {
+            Ok(allowed) => allowed,
+            Err(err) => return self.handle_request_failure(&shared, None, request, err).await,
+        };
+        if !allowed {
             tracing::warn!(
                 "Skipping request {} ({}) because it is disallowed based on robots.txt",
                 request.url,

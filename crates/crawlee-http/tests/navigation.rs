@@ -312,6 +312,37 @@ async fn the_session_fingerprint_and_its_proxy_tls_mode_reach_the_client() {
     assert!(sent[0].fingerprint.is_some());
 }
 
+/// A pre-navigation hook can send the request through another proxy, as assigning
+/// `crawlingContext.proxyInfo` does in JS. Whether TLS errors are ignored still follows the session's
+/// proxy.
+#[tokio::test]
+async fn a_pre_navigation_hook_can_change_the_proxy() {
+    let client = Arc::new(Recording::default());
+    let crawler = HttpCrawler::builder_with_options(HttpCrawlerOptions {
+        ignore_tls_errors: false,
+        ..options().pre_navigation_hook(|mut ctx: BasicContext| async move {
+            assert_eq!(ctx.proxy_info().unwrap().hostname, "mitm.example");
+            let url = url::Url::parse("http://other.example:9000").unwrap();
+            ctx.set_proxy_info(Some(ProxyInfo::from_url(url)));
+            Ok(ctx)
+        })
+    })
+    .services(Services::in_memory())
+    .http_client(client.clone())
+    .proxy_configuration(Arc::new(MitmProxy))
+    .request_handler(|ctx: HttpContext| async move {
+        assert_eq!(ctx.proxy_info().unwrap().hostname, "other.example");
+        Ok(())
+    })
+    .build()
+    .unwrap();
+    let stats = crawler.run(["https://a.example/"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 1);
+    let sent = client.0.lock();
+    assert_eq!(sent[0].proxy_url.as_ref().unwrap().host_str(), Some("other.example"));
+    assert!(sent[0].ignore_tls_errors);
+}
+
 /// Without a proxy that asks otherwise, the client verifies TLS certificates (crawlee#4317).
 #[tokio::test]
 async fn tls_certificates_are_verified_by_default() {

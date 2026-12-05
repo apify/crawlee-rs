@@ -25,7 +25,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::backend::{QueueOperationInfo, StorageIdentifier};
+use super::backend::{RequestQueueOperationInfo, StorageIdentifier};
 use super::list_and_queue::RequestListAndQueue;
 use super::request_loader::{RequestLoader, RequestManagerTandem, RequestSourceStatus};
 use super::request_queue::{RequestManager, RequestsFromUrl, UrlListFetcher};
@@ -690,7 +690,7 @@ impl RequestLoader for RequestList {
         Ok(Some(request.clone()))
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         ensure_unique_key_valid(&request.unique_key)?;
         let mut position = self.state.state().position.lock();
         if !position.in_progress.shift_remove(&request.unique_key) {

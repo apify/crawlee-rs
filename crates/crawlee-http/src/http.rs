@@ -859,8 +859,9 @@ impl Middleware<BasicContext> for HttpPipeline {
             cookie_jar,
             timeout: Some(self.remaining(&window)?),
             // A man-in-the-middle proxy can only turn verification off.
+            // Following the session's proxy, as JS's client reads `session.proxyInfo`.
             ignore_tls_errors: self.options.ignore_tls_errors
-                || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
+                || ctx.session().and_then(|session| session.proxy_info()).is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
@@ -898,7 +899,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         if status == 429 {
             let retry_after = response.headers.get(http::header::RETRY_AFTER).and_then(|v| v.to_str().ok());
             let wait = crawlee_utils::http::parse_retry_after(retry_after, chrono::Utc::now());
-            if ctx.record_domain_rate_limit(&request_url, wait) {
+            if ctx.record_domain_rate_limit(&request_url, wait)? {
                 return Err(RequestThrottledError::new(format!("{request_url} responded with 429.")).into());
             }
         }

@@ -87,16 +87,16 @@ impl CrawlerShared {
 
     /// Whether robots.txt lets the crawler visit `url` (always, when robots.txt is not
     /// respected). A `Crawl-delay` is handed to the request manager.
-    pub(crate) async fn is_allowed_by_robots(&self, url: &str) -> bool {
-        let Some(cache) = &self.robots else { return true };
-        let Some(robots) = cache.get(url, self.http_client.as_ref()).await else { return true };
+    pub(crate) async fn is_allowed_by_robots(&self, url: &str) -> anyhow::Result<bool> {
+        let Some(cache) = &self.robots else { return Ok(true) };
+        let Some(robots) = cache.get(url, self.http_client.as_ref()).await else { return Ok(true) };
         if let Some(delay) = robots.crawl_delay(cache.user_agent()).filter(|d| d.is_finite() && *d > 0.0) {
             let signal = PacingSignal::MinInterval {
                 url: url.to_owned(),
                 interval: Duration::from_secs_f64(delay),
                 scope: Some(PacingScope::Hostname),
             };
-            if !self.request_manager.record_pacing_signal(&signal) {
+            if !self.request_manager.record_pacing_signal(&signal)? {
                 let domain = hostname_of(url);
                 self.warn_once(format!("crawl-delay:{domain}"), || {
                     format!(
@@ -107,18 +107,19 @@ impl CrawlerShared {
                 });
             }
         }
-        robots.is_allowed(url, cache.user_agent())
+        Ok(robots.is_allowed(url, cache.user_agent()))
     }
 
     /// Offers a 429 to the request manager. `true` when it paces the domain; the request is then
-    /// deferred with a `RequestThrottledError` instead of blaming the session.
-    pub fn record_domain_rate_limit(&self, url: &str, wait: Option<Duration>) -> bool {
+    /// deferred with a `RequestThrottledError` instead of blaming the session. An error when the
+    /// manager cannot honour the signal.
+    pub fn record_domain_rate_limit(&self, url: &str, wait: Option<Duration>) -> anyhow::Result<bool> {
         if self.request_manager.record_pacing_signal(&PacingSignal::RateLimited {
             url: url.to_owned(),
             wait,
             scope: None,
-        }) {
-            return true;
+        })? {
+            return Ok(true);
         }
         let domain = hostname_of(url);
         self.warn_once(format!("429:{domain}"), || {
@@ -129,7 +130,7 @@ impl CrawlerShared {
                  Retry-After and apply exponential backoff instead."
             )
         });
-        false
+        Ok(false)
     }
 
     /// Waits until no request is being processed.
@@ -260,6 +261,8 @@ impl RequestScope {
 pub struct BasicContext {
     request: Option<Request>,
     scope: Arc<RequestScope>,
+    /// The proxy the navigation goes through: the session's, unless a hook set another.
+    proxy_info: Option<ProxyInfo>,
 }
 
 impl std::fmt::Debug for BasicContext {
@@ -280,7 +283,8 @@ const PRESENT: &str = "the request is present until the context is dropped";
 
 impl BasicContext {
     pub(crate) fn new(request: Request, scope: Arc<RequestScope>) -> Self {
-        BasicContext { request: Some(request), scope }
+        let proxy_info = scope.session.as_ref().and_then(|session| session.proxy_info()).cloned();
+        BasicContext { request: Some(request), scope, proxy_info }
     }
 
     pub fn request(&self) -> &Request {
@@ -377,7 +381,22 @@ impl BasicContext {
         data.get(&TypeId::of::<T>()).and_then(|value| value.downcast_ref::<T>()).cloned()
     }
 
+    /// The proxy the request is fetched through (`proxyInfo`): the session's, unless a
+    /// pre-navigation hook set another with [`set_proxy_info`](Self::set_proxy_info).
     pub fn proxy_info(&self) -> Option<&ProxyInfo> {
+        self.proxy_info.as_ref()
+    }
+
+    /// Sets the proxy the navigation goes through, as assigning `crawlingContext.proxyInfo` in a
+    /// pre-navigation hook does in JS. Only the navigation uses it: `send_request` and file
+    /// downloads go through the session's proxy, and whether TLS errors are ignored follows the
+    /// session's proxy too, as in JS.
+    pub fn set_proxy_info(&mut self, proxy_info: Option<ProxyInfo>) {
+        self.proxy_info = proxy_info;
+    }
+
+    /// The proxy of the session (`session.proxyInfo`).
+    fn session_proxy(&self) -> Option<&ProxyInfo> {
         self.session().and_then(|session| session.proxy_info())
     }
 
@@ -466,7 +485,7 @@ impl BasicContext {
                  the call site instead of at commit time."
             );
         }
-        self.scope.transaction.after_commit(callback);
+        self.scope.transaction.after_commit(callback)?;
         Ok(())
     }
 
@@ -509,7 +528,8 @@ impl BasicContext {
                 request
             })
             .collect();
-        if self.scope.shared.transactional_storage.defers_requests() {
+        // A closed transaction (a handler still adding after its attempt ended) adds right away.
+        if self.scope.shared.transactional_storage.defers_requests() && self.scope.transaction.is_active() {
             return self.scope.shared.defer_requests_filtered(requests, options, &self.scope.transaction).await;
         }
         self.scope.shared.add_requests_filtered(requests, options, Some(&self.scope.transaction)).await
@@ -538,17 +558,17 @@ impl BasicContext {
     }
 
     /// See [`CrawlerShared::record_domain_rate_limit`].
-    pub fn record_domain_rate_limit(&self, url: &str, wait: Option<Duration>) -> bool {
+    pub fn record_domain_rate_limit(&self, url: &str, wait: Option<Duration>) -> anyhow::Result<bool> {
         self.scope.shared.record_domain_rate_limit(url, wait)
     }
 
     /// Sends an HTTP request with this request's session (cookies, proxy and fingerprint).
     pub async fn send_request(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
         let options = SendOptions {
-            proxy_url: self.proxy_info().map(|proxy| proxy.url.clone()),
+            proxy_url: self.session_proxy().map(|proxy| proxy.url.clone()),
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
             timeout: Some(SEND_REQUEST_TIMEOUT),
-            ignore_tls_errors: self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
+            ignore_tls_errors: self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };
@@ -561,14 +581,14 @@ impl BasicContext {
     pub async fn send_request_with(&self, options: SendRequestOptions) -> anyhow::Result<HttpResponse> {
         let request = options.build_request(self.request())?;
         let send_options = SendOptions {
-            proxy_url: options.proxy_url.clone().or_else(|| self.proxy_info().map(|proxy| proxy.url.clone())),
+            proxy_url: options.proxy_url.clone().or_else(|| self.session_proxy().map(|proxy| proxy.url.clone())),
             cookie_jar: options
                 .cookie_jar
                 .clone()
                 .or_else(|| self.session().map(|session| session.cookie_jar().clone())),
             timeout: Some(options.timeout.unwrap_or(SEND_REQUEST_TIMEOUT)),
             ignore_tls_errors: options.ignore_tls_errors
-                || self.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
+                || self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: self.session().and_then(|session| session.fingerprint_handle()),
             redirect: match options.follow_redirect {
                 Some(false) => RedirectMode::Manual,

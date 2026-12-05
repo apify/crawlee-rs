@@ -279,6 +279,43 @@ pub struct QueueOperationInfo {
     pub was_already_handled: bool,
 }
 
+/// What a request manager reports about an add, a reclaim or a request marked handled
+/// (`RequestQueueOperationInfo`): the backend's [`QueueOperationInfo`] with the request's unique
+/// key and whether it went to the forefront.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RequestQueueOperationInfo {
+    pub request_id: String,
+    pub was_already_present: bool,
+    pub was_already_handled: bool,
+    pub unique_key: String,
+    pub forefront: bool,
+}
+
+impl RequestQueueOperationInfo {
+    /// The backend's report, with the unique key and the forefront flag.
+    pub fn new(info: QueueOperationInfo, unique_key: impl Into<String>, forefront: bool) -> Self {
+        RequestQueueOperationInfo {
+            request_id: info.request_id,
+            was_already_present: info.was_already_present,
+            was_already_handled: info.was_already_handled,
+            unique_key: unique_key.into(),
+            forefront,
+        }
+    }
+
+    /// An add's report, with the forefront flag.
+    pub fn from_processed(processed: ProcessedRequest, forefront: bool) -> Self {
+        RequestQueueOperationInfo {
+            request_id: processed.request_id,
+            was_already_present: processed.was_already_present,
+            was_already_handled: processed.was_already_handled,
+            unique_key: processed.unique_key,
+            forefront,
+        }
+    }
+}
+
 /// Operations on one request queue. The backend owns all bookkeeping (pending, in progress,
 /// handled) and any locking needed when several clients share a queue.
 #[async_trait]

@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use crawlee_core::storage::backend::{BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo};
+use crawlee_core::storage::backend::{ProcessedRequest, RequestQueueOperationInfo};
 use crawlee_core::storage::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
 };
@@ -382,7 +382,10 @@ impl Shared {
         Ok(Some(queue))
     }
 
-    fn domain_limit_error(&self, domain: &str) -> StorageError {
+    /// The error for a request of `url`, whose domain would be one more than
+    /// `max_throttled_domains`.
+    fn domain_limit_error(&self, url: &str) -> StorageError {
+        let domain = self.domain_of(url).unwrap_or_default();
         StorageError::InvalidArgument(format!(
             "Refusing to throttle \"{domain}\": {} domains are already being throttled (max_throttled_domains). \
              Each of them holds a request queue of its own. Narrow the crawl down, pace it with \
@@ -487,26 +490,51 @@ impl Shared {
         Some((domain, epoch))
     }
 
-    fn check_scope(&self, scope: Option<&PacingScope>) -> bool {
-        match (scope, self.options.throttle_by) {
-            (None, _)
-            | (Some(PacingScope::Hostname), _)
-            | (Some(PacingScope::RegistrableDomain), ThrottleBy::RegistrableDomain) => true,
-            (Some(PacingScope::RegistrableDomain), ThrottleBy::Hostname) => {
-                tracing::warn!(
-                    "Cannot honour a pacing signal scoped to the registrable domain: this manager groups requests by \
-                     hostname. Use ThrottleBy::RegistrableDomain."
-                );
-                false
-            }
-            (Some(PacingScope::Other(scope)), _) => {
-                tracing::warn!(
-                    "Cannot honour a pacing signal scoped to '{scope}': this manager groups requests by hostname or \
-                     registrable domain."
-                );
-                false
-            }
+    /// Whether any domain may end up throttled: listed up front, or discovered as the crawl runs.
+    fn throttling_enabled(&self) -> bool {
+        match &self.options.domains {
+            ThrottledDomains::All => true,
+            ThrottledDomains::List(domains) => !domains.is_empty(),
         }
+    }
+
+    /// Fails unless a signal scoped to `scope` can be honoured as declared or wider
+    /// (`#assertScopeHonourable`): [`ThrottleBy`] is the widest group this manager can hold back,
+    /// so a wider or unknown scope would leave part of what it covers unpaced.
+    fn check_scope(&self, scope: Option<&PacingScope>) -> StorageResult<()> {
+        let throttle_by = match self.options.throttle_by {
+            ThrottleBy::Hostname => "hostname",
+            ThrottleBy::RegistrableDomain => "registrableDomain",
+        };
+        let scope = match scope {
+            None => return Ok(()),
+            Some(PacingScope::Hostname) if self.options.throttle_by == ThrottleBy::RegistrableDomain => {
+                tracing::debug!(
+                    "Applying a pacing signal scoped to \"hostname\" across the whole registrable domain, because that \
+                     is how this manager groups requests (`throttleBy`). Sibling subdomains are paced with it."
+                );
+                return Ok(());
+            }
+            Some(PacingScope::Hostname) => "hostname",
+            Some(PacingScope::RegistrableDomain) => "registrableDomain",
+            Some(PacingScope::Other(scope)) => scope.as_str(),
+        };
+        if scope == throttle_by {
+            return Ok(());
+        }
+        let hint = if scope == "registrableDomain" {
+            "Set `throttleBy: \"registrableDomain\"` to group requests that way.".to_owned()
+        } else {
+            format!(
+                "This manager only understands the scopes \"hostname\" and \"registrableDomain\"; pace by \"{scope}\" \
+                 with a request manager that groups requests by it."
+            )
+        };
+        Err(StorageError::InvalidArgument(format!(
+            "Cannot honour a pacing signal scoped to \"{scope}\": this manager groups requests by \"{throttle_by}\" and \
+             holds one request queue per group, so that is the widest scope it can hold back at once. Applying the \
+             signal anyway would leave part of what it covers unpaced. {hint}"
+        )))
     }
 
     async fn fetch_from_inner(&self) -> StorageResult<Option<Request>> {
@@ -534,7 +562,7 @@ impl Shared {
             };
             let mut moved = request.clone();
             moved.id = None;
-            if let Err(err) = target.add_requests(vec![moved], false).await {
+            if let Err(err) = target.add_request(moved, false).await {
                 self.inner().await?.reclaim_request(&request, true).await?;
                 return Err(err);
             }
@@ -551,7 +579,7 @@ impl Shared {
         let mut overflowing = None;
         for request in chunk {
             let Some(manager) = self.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| self.domain_of(&request.url).unwrap_or_default());
+                overflowing.get_or_insert_with(|| request.url.clone());
                 continue;
             };
             match groups
@@ -573,8 +601,8 @@ impl Shared {
             manager.add_requests_batched(slice, options).await
         }))
         .await?;
-        if let Some(domain) = overflowing {
-            return Err(self.domain_limit_error(&domain));
+        if let Some(url) = overflowing {
+            return Err(self.domain_limit_error(&url));
         }
         Ok(results.into_iter().flat_map(|result| result.added_requests).collect())
     }
@@ -672,7 +700,7 @@ impl RequestLoader for ThrottlingRequestManager {
         Ok(request)
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
         let released = self.0.release_in_flight(request);
         // Succeeded or out of retries, the domain answered either way.
@@ -830,33 +858,11 @@ impl RequestManager for ThrottlingRequestManager {
         self.0.inner().await?.purge().await
     }
 
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+    /// Adds the request to the manager of its domain (`addRequest`).
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
         self.0.ensure_ready().await?;
-        let mut groups: Vec<(Arc<dyn RequestManager>, Vec<Request>)> = Vec::new();
-        let mut overflowing = None;
-        for request in requests {
-            let Some(manager) = self.0.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| self.0.domain_of(&request.url).unwrap_or_default());
-                continue;
-            };
-            match groups
-                .iter_mut()
-                .find(|(existing, _)| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&manager)))
-            {
-                Some((_, batch)) => batch.push(request),
-                None => groups.push((manager, vec![request])),
-            }
-        }
-        let mut result = BatchAddRequestsResult::default();
-        for (manager, batch) in groups {
-            let added = manager.add_requests(batch, forefront).await?;
-            result.processed_requests.extend(added.processed_requests);
-            result.unprocessed_requests.extend(added.unprocessed_requests);
-        }
-        match overflowing {
-            Some(domain) => Err(self.0.domain_limit_error(&domain)),
-            None => Ok(result),
-        }
+        let manager = self.0.select(&request.url).await?.ok_or_else(|| self.0.domain_limit_error(&request.url))?;
+        manager.add_request(request, forefront).await
     }
 
     /// Adds the requests in batches, each routed by domain (`addRequestsBatched`).
@@ -875,7 +881,11 @@ impl RequestManager for ThrottlingRequestManager {
         .await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
         self.0.release_in_flight(request);
         manager.reclaim_request(request, forefront).await
@@ -906,25 +916,40 @@ impl RequestManager for ThrottlingRequestManager {
         }
     }
 
-    fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &PacingSignal) -> StorageResult<bool> {
         match signal {
             PacingSignal::MinIntervalEverywhere { interval, scope } => {
-                if !self.0.throttles_every_domain() || !self.0.check_scope(scope.as_ref()) {
-                    return false;
+                // Before the scope check: a manager that paces nothing has no grouping worth
+                // objecting about, and `false` lets the caller pace it from outside.
+                if !self.0.throttling_enabled() {
+                    return Ok(false);
+                }
+                self.0.check_scope(scope.as_ref())?;
+                if let ThrottledDomains::List(domains) = &self.0.options.domains {
+                    return Err(StorageError::InvalidArgument(format!(
+                        "Cannot honour a crawl-delay floor covering every domain: this manager only paces the domains \
+                         it was given ({}), so everything else would run unpaced. Set `domains: 'all'` to pace \
+                         whatever the crawl encounters, or declare the floor on this manager yourself via \
+                         `minCrawlDelaySecs`.",
+                        domains.join(", ")
+                    )));
                 }
                 let mut state = self.0.state.lock();
                 state.min_crawl_delay = state.min_crawl_delay.max(interval.as_millis() as i64);
-                true
+                tracing::debug!(
+                    "Crawl-delay floor for every domain set to {:.1}s",
+                    state.min_crawl_delay as f64 / 1000.0
+                );
+                Ok(true)
             }
             PacingSignal::RateLimited { url, wait, scope } => {
-                self.0.check_scope(scope.as_ref()) && self.0.record_rate_limit(url, *wait)
+                self.0.check_scope(scope.as_ref())?;
+                Ok(self.0.record_rate_limit(url, *wait))
             }
             PacingSignal::MinInterval { url, interval, scope } => {
-                if !self.0.check_scope(scope.as_ref()) {
-                    return false;
-                }
+                self.0.check_scope(scope.as_ref())?;
                 let Some(domain) = self.0.domain_of(url).filter(|domain| self.0.is_throttled_domain(domain)) else {
-                    return false;
+                    return Ok(false);
                 };
                 let interval = interval.as_millis() as i64;
                 let mut state = self.0.state.lock();
@@ -942,7 +967,7 @@ impl RequestManager for ThrottlingRequestManager {
                         }
                     }
                 }
-                true
+                Ok(true)
             }
         }
     }
@@ -951,6 +976,22 @@ impl RequestManager for ThrottlingRequestManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Adds requests one by one, as the batch adds of the tests before `add_request`.
+    #[async_trait]
+    trait AddAll {
+        async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<()>;
+    }
+
+    #[async_trait]
+    impl AddAll for ThrottlingRequestManager {
+        async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<()> {
+            for request in requests {
+                self.add_request(request, forefront).await?;
+            }
+            Ok(())
+        }
+    }
     use crawlee_core::RequestSourceStatus;
 
     #[test]
@@ -1045,11 +1086,11 @@ mod tests {
             .unwrap();
 
         let mut first = manager.fetch_next_request().await.unwrap().unwrap();
-        assert!(manager.record_pacing_signal(&PacingSignal::RateLimited {
-            url: first.url.clone(),
-            wait: None,
-            scope: None
-        }));
+        assert!(
+            manager
+                .record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None })
+                .unwrap()
+        );
         manager.reclaim_request(&first, true).await.unwrap();
 
         // a.test is held back; b.test is not.
@@ -1062,15 +1103,17 @@ mod tests {
         let until = manager.0.state.lock().states["a.test"].backoff_until;
         assert!((until - now_millis() - 2000).abs() < 200, "base delay 2 s");
         // While backing off, further 429s do not extend it.
-        assert!(manager.record_pacing_signal(&PacingSignal::RateLimited {
-            url: first.url.clone(),
-            wait: None,
-            scope: None
-        }));
+        assert!(
+            manager
+                .record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None })
+                .unwrap()
+        );
         assert_eq!(manager.0.state.lock().states["a.test"].consecutive_429_count, 1);
         // The next one after the backoff doubles it.
         manager.0.state.lock().states.get_mut("a.test").unwrap().backoff_until = 0;
-        manager.record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None });
+        manager
+            .record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None })
+            .unwrap();
         let state = manager.0.state.lock().states["a.test"].clone();
         assert_eq!(state.consecutive_429_count, 2);
         assert!((state.backoff_until - now_millis() - 4000).abs() < 200);
@@ -1084,40 +1127,47 @@ mod tests {
     async fn retry_after_and_crawl_delay() {
         let manager = manager(ThrottlingOptions { max_delay: Duration::from_secs(10), ..Default::default() }).await;
         manager.add_requests(vec!["https://a.test/1".into(), "https://a.test/2".into()], false).await.unwrap();
-        assert!(manager.record_pacing_signal(&PacingSignal::MinInterval {
-            url: "https://a.test/".into(),
-            interval: Duration::from_secs(5),
-            scope: Some(PacingScope::Hostname),
-        }));
+        assert!(
+            manager
+                .record_pacing_signal(&PacingSignal::MinInterval {
+                    url: "https://a.test/".into(),
+                    interval: Duration::from_secs(5),
+                    scope: Some(PacingScope::Hostname),
+                })
+                .unwrap()
+        );
         assert!(manager.fetch_next_request().await.unwrap().is_some());
         assert!(manager.fetch_next_request().await.unwrap().is_none(), "crawl delay between the two");
 
         let state = manager.0.state.lock().states["a.test"].clone();
         assert!((state.crawl_delay_until - now_millis() - 5000).abs() < 200);
-        manager.record_pacing_signal(&PacingSignal::RateLimited {
-            url: "https://a.test/1".into(),
-            wait: Some(Duration::from_secs(30)),
-            scope: None,
-        });
+        manager
+            .record_pacing_signal(&PacingSignal::RateLimited {
+                url: "https://a.test/1".into(),
+                wait: Some(Duration::from_secs(30)),
+                scope: None,
+            })
+            .unwrap();
         let state = manager.0.state.lock().states["a.test"].clone();
         assert!((state.backoff_until - now_millis() - 10_000).abs() < 200, "capped at max_delay");
     }
 
-    /// A rate limit scoped wider than the manager groups requests is not taken, as in JS.
+    /// A rate limit scoped wider than the manager groups requests is an error, as in JS.
     #[tokio::test]
-    async fn a_rate_limit_scope_the_manager_cannot_honour_is_declined() {
+    async fn a_rate_limit_scope_the_manager_cannot_honour_is_an_error() {
         let manager = manager(ThrottlingOptions { throttle_by: ThrottleBy::Hostname, ..Default::default() }).await;
         manager.add_requests(vec!["https://a.test/1".into()], false).await.unwrap();
         for scope in [PacingScope::RegistrableDomain, PacingScope::Other("tenant".into())] {
             let signal = PacingSignal::RateLimited { url: "https://a.test/1".into(), wait: None, scope: Some(scope) };
-            assert!(!manager.record_pacing_signal(&signal));
+            let error = manager.record_pacing_signal(&signal).unwrap_err().to_string();
+            assert!(error.starts_with("Cannot honour a pacing signal scoped to"), "{error}");
         }
         let hostname = PacingSignal::RateLimited {
             url: "https://a.test/1".into(),
             wait: None,
             scope: Some(PacingScope::Hostname),
         };
-        assert!(manager.record_pacing_signal(&hostname));
+        assert!(manager.record_pacing_signal(&hostname).unwrap());
     }
 
     #[tokio::test]
@@ -1126,15 +1176,23 @@ mod tests {
             manager(ThrottlingOptions { domains: ThrottledDomains::List(vec!["a.test".into()]), ..Default::default() })
                 .await;
         manager.add_requests(vec!["https://a.test/1".into(), "https://c.test/1".into()], false).await.unwrap();
-        assert!(!manager.record_pacing_signal(&PacingSignal::RateLimited {
-            url: "https://c.test/1".into(),
-            wait: None,
-            scope: None
-        }));
-        assert!(!manager.record_pacing_signal(&PacingSignal::MinIntervalEverywhere {
-            interval: Duration::from_secs(1),
-            scope: None
-        }));
+        assert!(
+            !manager
+                .record_pacing_signal(&PacingSignal::RateLimited {
+                    url: "https://c.test/1".into(),
+                    wait: None,
+                    scope: None
+                })
+                .unwrap()
+        );
+        let error = manager
+            .record_pacing_signal(&PacingSignal::MinIntervalEverywhere {
+                interval: Duration::from_secs(1),
+                scope: None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("Cannot honour a crawl-delay floor covering every domain"), "{error}");
         assert_eq!(manager.inner().unwrap().handled_count().await.unwrap(), 0);
 
         let limited = manager_with_limit().await;
@@ -1184,7 +1242,9 @@ mod tests {
         let manager = manager(ThrottlingOptions::default()).await;
         manager.add_requests(vec!["https://a.test/1".into(), "https://a.test/2".into()], false).await.unwrap();
         let mut first = manager.fetch_next_request().await.unwrap().unwrap();
-        manager.record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None });
+        manager
+            .record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None })
+            .unwrap();
         assert_eq!(manager.0.state.lock().states["a.test"].consecutive_429_count, 1);
         manager.mark_request_as_handled(&mut first).await.unwrap();
         assert_eq!(manager.0.state.lock().states["a.test"].consecutive_429_count, 0, "progress resets the count");
@@ -1235,7 +1295,7 @@ mod tests {
             in_flight.push(manager.fetch_next_request().await.unwrap().unwrap());
         }
         let rate_limited = PacingSignal::RateLimited { url: "https://a.test/1".into(), wait: None, scope: None };
-        assert!(manager.record_pacing_signal(&rate_limited));
+        assert!(manager.record_pacing_signal(&rate_limited).unwrap());
         let state = manager.0.state.lock().states["a.test"].clone();
         assert_eq!((state.in_flight, state.concurrency_cap), (4, Some(2.0)), "half of what was in flight");
 
@@ -1274,16 +1334,16 @@ mod tests {
             interval: Duration::from_secs(secs),
             scope: None,
         };
-        assert!(manager.record_pacing_signal(&declare(1)));
+        assert!(manager.record_pacing_signal(&declare(1)).unwrap());
         assert!(manager.fetch_next_request().await.unwrap().is_some());
         let dispatched_at = manager.0.state.lock().states["a.test"].last_dispatched_at.unwrap();
 
-        assert!(manager.record_pacing_signal(&declare(5)));
+        assert!(manager.record_pacing_signal(&declare(5)).unwrap());
         let state = manager.0.state.lock().states["a.test"].clone();
         assert_eq!(state.declared_crawl_delay, Some(5000));
         assert_eq!(state.crawl_delay_until, dispatched_at + 5000, "from the last dispatch");
 
-        assert!(manager.record_pacing_signal(&declare(2)));
+        assert!(manager.record_pacing_signal(&declare(2)).unwrap());
         assert_eq!(
             manager.0.state.lock().states["a.test"].declared_crawl_delay,
             Some(5000),
@@ -1313,11 +1373,11 @@ mod tests {
         .await;
         manager.add_requests(vec!["https://a.test/1".into(), "https://a.test/2".into()], false).await.unwrap();
         let first = manager.fetch_next_request().await.unwrap().unwrap();
-        assert!(manager.record_pacing_signal(&PacingSignal::RateLimited {
-            url: first.url.clone(),
-            wait: None,
-            scope: None
-        }));
+        assert!(
+            manager
+                .record_pacing_signal(&PacingSignal::RateLimited { url: first.url.clone(), wait: None, scope: None })
+                .unwrap()
+        );
         manager.reclaim_request(&first, true).await.unwrap();
         assert!(matches!(manager.check_readiness().await.unwrap(), RequestSourceStatus::Waiting { ready_at: Some(_) }));
 

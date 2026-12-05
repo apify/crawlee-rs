@@ -111,15 +111,17 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
     async fn run(&self, mut ctx: BasicContext) -> anyhow::Result<FileDownloadContext> {
         // The request as it is (`intoFetchAPIRequest`): its URL, method, headers and payload.
         let request = SendRequestOptions::new().build_request(ctx.request())?;
+        let session_proxy = ctx.session().and_then(|session| session.proxy_info());
         let send_options = SendOptions {
-            proxy_url: ctx.proxy_info().map(|proxy| proxy.url.clone()),
+            // The session's proxy, as JS hands the client the session.
+            proxy_url: session_proxy.map(|proxy| proxy.url.clone()),
             cookie_jar: ctx.session().map(|session| session.cookie_jar().clone()),
             // No timeout: the download takes what it takes, within the handler's timeout, which
             // ends it.
             timeout: None,
             has_deadline: true,
             ignore_tls_errors: self.options.ignore_tls_errors
-                || ctx.proxy_info().is_some_and(|proxy| proxy.ignore_tls_errors),
+                || session_proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
             fingerprint: ctx.session().and_then(|session| session.fingerprint_handle()),
             ..SendOptions::default()
         };

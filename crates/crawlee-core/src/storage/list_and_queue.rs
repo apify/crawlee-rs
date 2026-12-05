@@ -29,7 +29,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 
-use super::backend::{BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo};
+use super::backend::{ProcessedRequest, RequestQueueOperationInfo};
 use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use super::request_list::{Reclaimed, RequestList};
 use super::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
@@ -94,15 +94,17 @@ impl RequestLoader for RequestListAndQueue {
         Ok(None)
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         if !self.list.owns(&request.unique_key) {
             return self.queue.mark_request_as_handled(request).await;
         }
         self.list.mark_request_as_handled(request).await?;
-        Ok(Some(QueueOperationInfo {
+        Ok(Some(RequestQueueOperationInfo {
             request_id: unique_key_to_request_id(&request.unique_key),
             was_already_present: true,
             was_already_handled: false,
+            unique_key: request.unique_key.clone(),
+            forefront: false,
         }))
     }
 
@@ -133,15 +135,13 @@ impl RequestManager for RequestListAndQueue {
         RequestManager::purge(&*self.queue).await
     }
 
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        let (requests, present) = self.without_list_requests(requests);
-        let mut result = if requests.is_empty() {
-            BatchAddRequestsResult::default()
-        } else {
-            self.queue.add_requests(requests, forefront).await?
-        };
-        result.processed_requests.extend(present);
-        Ok(result)
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
+        let (mut requests, mut present) = self.without_list_requests(vec![request]);
+        match (requests.pop(), present.pop()) {
+            (Some(request), _) => self.queue.add_request(request, forefront).await,
+            (None, Some(present)) => Ok(RequestQueueOperationInfo::from_processed(present, forefront)),
+            (None, None) => unreachable!("the request is either in the list or not"),
+        }
     }
 
     async fn add_requests_batched(
@@ -155,29 +155,30 @@ impl RequestManager for RequestListAndQueue {
         Ok(result)
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         match self.list.reclaim(request, forefront) {
             Reclaimed::NotOwned => self.queue.reclaim_request(request, forefront).await,
-            Reclaimed::Kept => Ok(Some(QueueOperationInfo {
+            Reclaimed::Kept => Ok(Some(RequestQueueOperationInfo {
                 request_id: unique_key_to_request_id(&request.unique_key),
                 was_already_present: true,
                 was_already_handled: false,
+                unique_key: request.unique_key.clone(),
+                forefront,
             })),
             Reclaimed::Changed => {
                 // To the front, so that it is retried next, as the list's retries are.
-                let added = self.queue.add_requests(vec![request.clone()], true).await;
-                let added_ok = matches!(&added, Ok(result) if result.unprocessed_requests.is_empty());
+                let added = self.queue.add_request(request.clone(), true).await;
+                let added_ok = added.is_ok();
                 if added_ok {
                     // Before the list lets go of it, so that it is always someone's to report.
                     self.moved.lock().insert(request.unique_key.clone());
                 }
                 self.list.finish_move(request, added_ok);
-                let result = added?;
-                Ok(result.processed_requests.into_iter().next().map(|processed| QueueOperationInfo {
-                    request_id: processed.request_id,
-                    was_already_present: processed.was_already_present,
-                    was_already_handled: processed.was_already_handled,
-                }))
+                added.map(Some)
             }
         }
     }
@@ -194,7 +195,7 @@ impl RequestManager for RequestListAndQueue {
         self.queue.extend_request_processing_time(request, by).await
     }
 
-    fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &PacingSignal) -> StorageResult<bool> {
         self.queue.record_pacing_signal(signal)
     }
 }
@@ -224,7 +225,7 @@ mod tests {
         let services = Services::in_memory();
         let (manager, queue) = open(&services, &["1", "2"]).await;
         let mut first = manager.fetch_next_request().await.unwrap().unwrap();
-        manager.add_requests(vec![url("queued").into()], false).await.unwrap();
+        manager.add_request(url("queued").into(), false).await.unwrap();
         manager.mark_request_as_handled(&mut first).await.unwrap();
 
         let mut urls = vec![first.url];
@@ -248,20 +249,12 @@ mod tests {
         let mut first = manager.fetch_next_request().await.unwrap().unwrap();
         manager.mark_request_as_handled(&mut first).await.unwrap();
 
-        let added =
-            manager.add_requests(vec![url("1").into(), url("2").into(), url("new").into()], false).await.unwrap();
-        let mut present: Vec<_> = added
-            .processed_requests
-            .iter()
-            .map(|processed| {
-                (processed.unique_key.as_str(), processed.was_already_present, processed.was_already_handled)
-            })
-            .collect();
-        present.sort();
-        assert_eq!(
-            present,
-            [(url("1").as_str(), true, true), (url("2").as_str(), true, false), (url("new").as_str(), false, false)]
-        );
+        let mut present = Vec::new();
+        for path in ["1", "2", "new"] {
+            let added = manager.add_request(url(path).into(), false).await.unwrap();
+            present.push((added.unique_key, added.was_already_present, added.was_already_handled));
+        }
+        assert_eq!(present, [(url("1"), true, true), (url("2"), true, false), (url("new"), false, false)]);
 
         let batched =
             manager.add_requests_batched(vec![url("2").into(), url("other").into()], Default::default()).await.unwrap();
@@ -305,7 +298,7 @@ mod tests {
         let services = Services::in_memory();
         let (manager, queue) = open(&services, &["1", "2"]).await;
         let mut request = manager.fetch_next_request().await.unwrap().unwrap();
-        manager.add_requests(vec![url("queued").into()], false).await.unwrap();
+        manager.add_request(url("queued").into(), false).await.unwrap();
         request.retry_count = 1;
         request.user_data.insert("attempts".into(), json!(1));
         manager.reclaim_request(&request, false).await.unwrap();
@@ -337,9 +330,8 @@ mod tests {
         request.user_data.insert("attempts".into(), json!(1));
         manager.reclaim_request(&request, false).await.unwrap();
 
-        let added = manager.add_requests(vec![url("1").into()], false).await.unwrap();
-        let processed = &added.processed_requests[0];
-        assert_eq!((processed.was_already_present, processed.was_already_handled), (true, false), "not handled yet");
+        let added = manager.add_request(url("1").into(), false).await.unwrap();
+        assert_eq!((added.was_already_present, added.was_already_handled), (true, false), "not handled yet");
         assert_eq!(queue.total_count().await.unwrap(), 1, "added to the queue once");
         let moved = manager.fetch_next_request().await.unwrap().unwrap();
         assert_eq!(moved.user_data.get("attempts"), Some(&json!(1)), "the changed request is kept");

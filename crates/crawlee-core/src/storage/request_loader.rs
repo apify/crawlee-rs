@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use super::backend::{BatchAddRequestsResult, QueueOperationInfo};
+use super::backend::RequestQueueOperationInfo;
 use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use super::request_queue::RequestManager;
 use crate::errors::StorageResult;
@@ -86,7 +86,7 @@ pub trait RequestLoader: Send + Sync {
     /// there is none right now.
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>>;
     /// Ends the processing of a fetched request (`markRequestAsHandled`).
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>>;
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>>;
     /// Whether a request can be fetched now, later, never, or all work is done
     /// (`checkReadiness`). A source that holds requests back says when they are ready in
     /// [`Waiting`](RequestSourceStatus::Waiting), and one that can stall says so here.
@@ -177,7 +177,7 @@ impl RequestManagerTandem {
         let Some(mut request) = self.loader.fetch_next_request().await? else {
             return Ok(true);
         };
-        let added = self.manager().await?.add_requests(vec![request.clone()], true).await;
+        let added = self.manager().await?.add_request(request.clone(), true).await;
         // Handled either way, so that it does not stay in progress in the loader.
         self.loader.mark_request_as_handled(&mut request).await?;
         if let Err(err) = added {
@@ -203,7 +203,7 @@ impl RequestLoader for RequestManagerTandem {
         self.manager().await?.fetch_next_request().await
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.manager().await?.mark_request_as_handled(request).await
     }
 
@@ -233,8 +233,8 @@ impl RequestManager for RequestManagerTandem {
         self.manager().await?.purge().await
     }
 
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.manager().await?.add_requests(requests, forefront).await
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
+        self.manager().await?.add_request(request, forefront).await
     }
 
     async fn add_requests_batched(
@@ -245,7 +245,11 @@ impl RequestManager for RequestManagerTandem {
         self.manager().await?.add_requests_batched(requests, options).await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.manager().await?.reclaim_request(request, forefront).await
     }
 
@@ -263,8 +267,11 @@ impl RequestManager for RequestManagerTandem {
     }
 
     /// Not taken until the manager is open, as in JS.
-    fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
-        self.manager.get().is_some_and(|manager| manager.record_pacing_signal(signal))
+    fn record_pacing_signal(&self, signal: &PacingSignal) -> StorageResult<bool> {
+        match self.manager.get() {
+            Some(manager) => manager.record_pacing_signal(signal),
+            None => Ok(false),
+        }
     }
 }
 
@@ -286,7 +293,7 @@ mod tests {
         async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
             Ok(self.pending.lock().pop())
         }
-        async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
             *self.handled.lock() += 1;
             Ok(None)
         }
@@ -337,7 +344,7 @@ mod tests {
             Ok(None)
         }
 
-        async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+        async fn mark_request_as_handled(&self, _: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
             Ok(None)
         }
 
@@ -356,15 +363,23 @@ mod tests {
 
     #[async_trait]
     impl RequestManager for RefusingManager {
-        fn record_pacing_signal(&self, _: &PacingSignal) -> bool {
-            false
+        fn record_pacing_signal(&self, _: &PacingSignal) -> StorageResult<bool> {
+            Ok(false)
         }
 
-        async fn add_requests(&self, _: Vec<Request>, _: bool) -> StorageResult<BatchAddRequestsResult> {
+        async fn add_request(&self, _: Request, _: bool) -> StorageResult<RequestQueueOperationInfo> {
             Err(crate::StorageError::Backend("Add failed".into()))
         }
 
-        async fn reclaim_request(&self, _: &Request, _: bool) -> StorageResult<Option<QueueOperationInfo>> {
+        async fn add_requests_batched(
+            &self,
+            _: Vec<Request>,
+            _: crate::storage::batched_adds::AddRequestsBatchedOptions,
+        ) -> StorageResult<crate::storage::batched_adds::AddRequestsBatchedResult> {
+            Err(crate::StorageError::Backend("Add failed".into()))
+        }
+
+        async fn reclaim_request(&self, _: &Request, _: bool) -> StorageResult<Option<RequestQueueOperationInfo>> {
             Ok(None)
         }
     }
@@ -392,7 +407,7 @@ mod tests {
 
         tandem.set_expected_request_processing_time(Duration::from_secs(5)).await.unwrap();
         let signal = PacingSignal::MinIntervalEverywhere { interval: Duration::from_secs(1), scope: None };
-        assert!(!tandem.record_pacing_signal(&signal));
+        assert!(!tandem.record_pacing_signal(&signal).unwrap());
         assert_eq!(*opened.lock(), 0);
 
         let mut request = tandem.fetch_next_request().await.unwrap().unwrap();

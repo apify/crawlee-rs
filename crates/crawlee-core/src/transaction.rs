@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::errors::{AfterCommitError, NonRetryableError, StorageResult};
+use crate::errors::{AfterCommitError, NonRetryableError, StorageError, StorageResult};
 use crate::storage::backend::{DatasetItem, DatasetListOptions, KeyValueStoreRecord};
 use crate::storage::dataset::{Dataset, DatasetPage, serialize_items};
 use crate::storage::key_value_store::{KeyValueStore, read_typed, serialize_value, validate_key};
@@ -90,6 +90,26 @@ pub enum TransactionState {
     RolledBack,
 }
 
+impl TransactionState {
+    /// The state's name in Crawlee for JS (`open`, `committing`, `committed`, `failed`,
+    /// `rolledBack`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TransactionState::Open => "open",
+            TransactionState::Committing => "committing",
+            TransactionState::Committed => "committed",
+            TransactionState::Failed => "failed",
+            TransactionState::RolledBack => "rolledBack",
+        }
+    }
+}
+
+impl std::fmt::Display for TransactionState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// The journal of one request handler attempt.
 pub struct StorageTransaction {
     journal: Mutex<Journal>,
@@ -153,10 +173,24 @@ impl StorageTransaction {
         Self::default()
     }
 
-    /// Journals items for `dataset`. The data is serialized (and validated) now.
+    /// Whether the transaction records writes (`isActive`): only while it is
+    /// [`Open`](TransactionState::Open). Writes made through it once it is closed (committed,
+    /// failed or rolled back) go to the storage right away, as in JS.
+    pub fn is_active(&self) -> bool {
+        self.state() == TransactionState::Open
+    }
+
+    /// Journals items for `dataset`. The data is serialized (and validated) now. Once the
+    /// transaction is closed, the items are pushed right away instead (in the background, as the
+    /// call does not wait; a failure is logged).
     pub fn push_data<T: Serialize + ?Sized>(&self, dataset: &Dataset, data: &T) -> StorageResult<()> {
         let items = serialize_items(data)?;
         let mut journal = self.journal.lock();
+        if !self.is_active() {
+            drop(journal);
+            let dataset = dataset.clone();
+            return write_through(async move { dataset.push_items(items).await });
+        }
         match journal.datasets.last_mut() {
             Some((last, pending)) if last.same_storage(dataset) => pending.extend(items),
             _ => journal.datasets.push((dataset.clone(), items)),
@@ -167,24 +201,44 @@ impl StorageTransaction {
     pub fn set_value<T: Serialize + ?Sized>(&self, store: &KeyValueStore, key: &str, value: &T) -> StorageResult<()> {
         validate_key(key)?;
         let value = serialize_value(value)?.map(|(bytes, content_type)| (bytes, content_type.to_owned()));
-        self.record_write(store, key, value);
-        Ok(())
+        self.record_write(store, key, value)
     }
 
     pub fn set_bytes(&self, store: &KeyValueStore, key: &str, value: Bytes, content_type: &str) -> StorageResult<()> {
         validate_key(key)?;
-        self.record_write(store, key, Some((value, content_type.to_owned())));
-        Ok(())
+        self.record_write(store, key, Some((value, content_type.to_owned())))
     }
 
     pub fn delete_value(&self, store: &KeyValueStore, key: &str) -> StorageResult<()> {
         validate_key(key)?;
-        self.record_write(store, key, None);
+        self.record_write(store, key, None)
+    }
+
+    /// Journals a key-value write, or once the transaction is closed, makes it right away (in the
+    /// background, a failure logged).
+    fn record_write(&self, store: &KeyValueStore, key: &str, value: Option<(Bytes, String)>) -> StorageResult<()> {
+        let mut journal = self.journal.lock();
+        if !self.is_active() {
+            drop(journal);
+            let (store, key) = (store.clone(), key.to_owned());
+            return write_through(async move {
+                match value {
+                    Some((value, content_type)) => store.set_bytes(&key, value, Some(&content_type)).await,
+                    None => store.delete_value(&key).await,
+                }
+            });
+        }
+        journal.key_value.push(KeyValueWrite { store: store.clone(), key: key.to_owned(), value });
         Ok(())
     }
 
-    fn record_write(&self, store: &KeyValueStore, key: &str, value: Option<(Bytes, String)>) {
-        self.journal.lock().key_value.push(KeyValueWrite { store: store.clone(), key: key.to_owned(), value });
+    /// Fails unless the transaction is open, with JS's message for `what`.
+    fn ensure_active(&self, what: &str) -> StorageResult<()> {
+        let state = self.state();
+        if state == TransactionState::Open {
+            return Ok(());
+        }
+        Err(StorageError::InvalidArgument(format!("Cannot {what} on a transaction in the '{state}' state")))
     }
 
     /// Reads a JSON value, seeing this transaction's own uncommitted writes first.
@@ -212,25 +266,33 @@ impl StorageTransaction {
     /// the commit's. After a successful one, the commit fails with an [`AfterCommitError`], which
     /// is not retried (the writes are durable), unless the callback failed with a
     /// [`NonRetryableError`] of its own.
-    pub fn after_commit<F, Fut>(&self, callback: F)
+    ///
+    /// Fails once the transaction is closed, as there is no commit to come.
+    pub fn after_commit<F, Fut>(&self, callback: F) -> StorageResult<()>
     where
         F: FnOnce(Option<Arc<anyhow::Error>>) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
+        self.ensure_active("register a commit callback")?;
         self.journal.lock().after_commit.push(Box::new(move |error| Box::pin(callback(error))));
+        Ok(())
     }
 
     /// Adds requests when the transaction commits (the `deferred` policy): `add` runs after the
     /// key-value store writes and before the dataset pushes, as in JS. `unique_keys` are the
     /// requests it adds, which [`is_request_deferred`](Self::is_request_deferred) then reports.
-    pub fn defer_request_adds<F, Fut>(&self, unique_keys: impl IntoIterator<Item = String>, add: F)
+    ///
+    /// Fails once the transaction is closed: add the requests right away then.
+    pub fn defer_request_adds<F, Fut>(&self, unique_keys: impl IntoIterator<Item = String>, add: F) -> StorageResult<()>
     where
         F: FnOnce() -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
+        self.ensure_active("record a journal entry")?;
         let mut journal = self.journal.lock();
         journal.deferred_requests.extend(unique_keys);
         journal.request_adds.push(Box::new(move || Box::pin(add())));
+        Ok(())
     }
 
     /// Whether a request with `unique_key` is waiting for the commit to be added.
@@ -282,9 +344,12 @@ impl StorageTransaction {
     }
 
     /// Records requests added to the request queue during the transaction, for
-    /// [`view`](Self::view). The crawler records the requests its context adds.
+    /// [`view`](Self::view). The crawler records the requests its context adds. Nothing is
+    /// recorded once the transaction is closed.
     pub fn record_enqueued(&self, urls: impl IntoIterator<Item = EnqueuedUrl>) {
-        self.journal.lock().enqueued.extend(urls);
+        if self.is_active() {
+            self.journal.lock().enqueued.extend(urls);
+        }
     }
 
     /// A page of `dataset` as [`Dataset::get_data`] reads it, followed by the items this
@@ -352,8 +417,16 @@ impl StorageTransaction {
     ///
     /// Then runs the [`after_commit`](Self::after_commit) callbacks. A commit that takes longer
     /// than the commit timeout fails.
+    ///
+    /// A no-op unless the transaction is open: a closed transaction is not committed again.
     pub async fn commit(&self) -> anyhow::Result<()> {
-        *self.state.lock() = TransactionState::Committing;
+        {
+            let mut state = self.state.lock();
+            if *state != TransactionState::Open {
+                return Ok(());
+            }
+            *state = TransactionState::Committing;
+        }
         let mut journal = std::mem::take(&mut *self.journal.lock());
         let callbacks = std::mem::take(&mut journal.after_commit);
         let timeout = *self.commit_timeout.lock();
@@ -433,11 +506,33 @@ impl StorageTransaction {
         Ok(())
     }
 
-    /// Discards the journal and the commit callbacks.
+    /// Discards the journal and the commit callbacks. A no-op unless the transaction is open, so a
+    /// rollback after a commit leaves it committed.
     pub fn rollback(&self) {
+        let mut state = self.state.lock();
+        if *state != TransactionState::Open {
+            return;
+        }
+        *state = TransactionState::RolledBack;
+        drop(state);
         *self.journal.lock() = Journal::default();
-        *self.state.lock() = TransactionState::RolledBack;
     }
+}
+
+/// Makes a write of a closed transaction right away: in the background, as the write methods are
+/// synchronous, with a failure logged.
+fn write_through(write: impl Future<Output = StorageResult<()>> + Send + 'static) -> StorageResult<()> {
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return Err(StorageError::InvalidArgument(
+            "Writing through a closed storage transaction needs a Tokio runtime.".to_owned(),
+        ));
+    };
+    runtime.spawn(async move {
+        if let Err(error) = write.await {
+            tracing::warn!("A storage write made after the request's transaction was closed failed: {error}");
+        }
+    });
+    Ok(())
 }
 
 #[cfg(test)]
@@ -448,6 +543,43 @@ mod tests {
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[tokio::test]
+    async fn a_closed_transaction_keeps_its_state_and_writes_through() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+
+        let tx = StorageTransaction::new();
+        tx.push_data(&dataset, &json!({ "n": 1 })).unwrap();
+        tx.commit().await.unwrap();
+        tx.rollback();
+        assert_eq!(tx.state(), TransactionState::Committed, "a rollback after a commit is a no-op");
+        assert!(!tx.is_active());
+        tx.commit().await.unwrap();
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 1, "a second commit writes nothing");
+
+        let error = tx.after_commit(|_| async { Ok(()) }).unwrap_err();
+        assert_eq!(error.to_string(), "Cannot register a commit callback on a transaction in the 'committed' state");
+
+        // Writes after the close are not journaled but made right away.
+        tx.push_data(&dataset, &json!({ "n": 2 })).unwrap();
+        tx.set_value(&store, "LATE", &json!(true)).unwrap();
+        assert!(tx.is_empty());
+        for _ in 0..100 {
+            if dataset.get_info().await.unwrap().item_count == 2 && store.get_record("LATE").await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 2);
+        assert_eq!(store.get_value::<bool>("LATE").await.unwrap(), Some(true));
+
+        let rolled_back = StorageTransaction::new();
+        rolled_back.rollback();
+        rolled_back.commit().await.unwrap();
+        assert_eq!(rolled_back.state(), TransactionState::RolledBack);
+    }
 
     #[tokio::test]
     async fn commit_applies_and_rollback_discards() {
@@ -480,7 +612,8 @@ mod tests {
             assert!(error.is_none());
             flag.store(true, Ordering::SeqCst);
             Ok(())
-        });
+        })
+        .unwrap();
         tx.record_enqueued([EnqueuedUrl { url: "https://a.dev/".into(), label: Some("DETAIL".into()) }]);
         let view = tx.view();
         assert_eq!(view.state, TransactionState::Open);
@@ -569,7 +702,8 @@ mod tests {
             tx.after_commit(move |error| async move {
                 seen.lock().push(format!("{n}: {}", error.map_or("ok".to_owned(), |e| e.to_string())));
                 Ok(())
-            });
+            })
+            .unwrap();
         }
         let err = tx.commit().await.unwrap_err();
         assert_eq!(err.to_string(), "the backend is down");
@@ -577,32 +711,33 @@ mod tests {
 
         let tx = StorageTransaction::new();
         tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
-        tx.after_commit(|_| async { anyhow::bail!("my own error") });
+        tx.after_commit(|_| async { anyhow::bail!("my own error") }).unwrap();
         assert_eq!(tx.commit().await.unwrap_err().to_string(), "my own error");
     }
 
     #[tokio::test]
     async fn a_callback_failing_after_a_commit_is_not_retryable() {
         let tx = StorageTransaction::new();
-        tx.after_commit(|_| async { anyhow::bail!("notify failed") });
+        tx.after_commit(|_| async { anyhow::bail!("notify failed") }).unwrap();
         let ran_after = Arc::new(AtomicBool::new(false));
         let flag = ran_after.clone();
         tx.after_commit(move |_| async move {
             flag.store(true, Ordering::SeqCst);
             Ok(())
-        });
+        })
+        .unwrap();
         let err = tx.commit().await.unwrap_err();
         assert!(err.is::<AfterCommitError>(), "{err:?}");
         assert_eq!(err.to_string(), "notify failed");
         assert!(!ran_after.load(Ordering::SeqCst), "the first failure stops the others");
 
         let tx = StorageTransaction::new();
-        tx.after_commit(|_| async { Err(NonRetryableError::new("mine").into()) });
+        tx.after_commit(|_| async { Err(NonRetryableError::new("mine").into()) }).unwrap();
         assert!(tx.commit().await.unwrap_err().is::<NonRetryableError>());
 
         // Rolled back: the callbacks never run.
         let tx = StorageTransaction::new();
-        tx.after_commit(|_| async { panic!("not run") });
+        tx.after_commit(|_| async { panic!("not run") }).unwrap();
         tx.rollback();
         tx.commit().await.unwrap();
     }

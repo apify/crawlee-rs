@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crawlee_basic::{BasicContext, BasicCrawler, Router};
 use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, SessionError};
-use crawlee_core::storage::backend::{BatchAddRequestsResult, QueueOperationInfo};
+use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use crawlee_core::{
     Configuration, Request, RequestLoader, RequestManager, RequestQueue, Services, StorageError, StorageIdentifier,
@@ -107,7 +107,7 @@ impl RequestLoader for LaterBatchesFail {
         self.0.fetch_next_request().await
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -126,8 +126,12 @@ impl RequestLoader for LaterBatchesFail {
 
 #[async_trait::async_trait]
 impl RequestManager for LaterBatchesFail {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
     }
 
     async fn add_requests_batched(
@@ -145,11 +149,15 @@ impl RequestManager for LaterBatchesFail {
         })
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -735,6 +743,42 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
     let stats = crawler.run([good().unwrap()]).await.unwrap();
     assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+/// A typed default route checks unlabelled requests and labels without a route of their own, on
+/// add and when handled (the `[defaultRoute]` schema of JS); a label with an untyped route is not
+/// checked.
+#[tokio::test]
+async fn a_typed_default_route_checks_requests_without_a_route() {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        page: u32,
+    }
+
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let seen = pages.clone();
+    let mut router = Router::<BasicContext>::new();
+    router.add_handler("PLAIN", |_ctx: BasicContext| async move { Ok(()) });
+    router.add_typed_default_handler(move |_ctx: BasicContext, listing: Listing| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().push(listing.page);
+            Ok(())
+        }
+    });
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
+
+    let err = crawler.add_requests(["https://a.dev/no-data"]).await.unwrap_err();
+    assert!(err.to_string().starts_with("Request userData for label 'undefined' failed schema validation:"), "{err}");
+    let unknown = Request::builder("https://a.dev/unknown").label("UNKNOWN").build().unwrap();
+    let err = crawler.add_requests([unknown]).await.unwrap_err();
+    assert!(err.to_string().starts_with("Request userData for label 'UNKNOWN' failed"), "{err}");
+    crawler.add_requests([Request::builder("https://a.dev/plain").label("PLAIN").build().unwrap()]).await.unwrap();
+
+    let listing = Request::builder("https://a.dev/1").user_data(&json!({ "page": 1 })).unwrap().build().unwrap();
+    let stats = crawler.run([listing]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (2, 0));
+    assert_eq!(*pages.lock(), [1]);
 }
 
 #[tokio::test]
@@ -1645,7 +1689,7 @@ impl crawlee_core::RequestLoader for SlowFetches {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -1664,23 +1708,31 @@ impl crawlee_core::RequestLoader for SlowFetches {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for SlowFetches {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -1728,6 +1780,43 @@ async fn a_paced_crawl_wakes_up_when_its_domain_is_ready() {
     let gap = starts[1] - starts[0];
     // Polling every 500 ms would start the second one about 1 s after the first.
     assert!(gap >= Duration::from_millis(690) && gap < Duration::from_millis(900), "{gap:?}");
+}
+
+/// As in JS, `same_domain_delay` is offered to a supplied manager when the crawler is built: one
+/// that paces every domain takes it, and one that paces only listed domains fails the build rather
+/// than leaving the other domains unpaced or pacing the listed ones twice.
+#[tokio::test]
+async fn same_domain_delay_is_offered_to_a_supplied_throttling_manager() {
+    use crawlee_basic::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+    let services = services();
+    let queue = Arc::new(services.open_request_queue(&StorageIdentifier::alias("listed")).await.unwrap());
+    let build = |options: ThrottlingOptions| {
+        BasicCrawler::builder()
+            .services(services.clone())
+            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone())))
+            .same_domain_delay(Duration::from_secs(1))
+            .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+            .build()
+            .err()
+            .map(|error| error.to_string())
+    };
+    let by_site = ThrottleBy::RegistrableDomain;
+    let listed = build(ThrottlingOptions {
+        domains: ThrottledDomains::List(vec!["a.dev".into()]),
+        throttle_by: by_site,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        listed.starts_with(
+            "Cannot honour a crawl-delay floor covering every domain: this manager only paces the domains it was \
+             given (a.dev)"
+        ),
+        "{listed}"
+    );
+    let by_hostname = build(ThrottlingOptions::default()).unwrap();
+    assert!(by_hostname.starts_with("Cannot honour a pacing signal scoped to \"registrableDomain\""), "{by_hostname}");
+    assert_eq!(build(ThrottlingOptions { throttle_by: by_site, ..Default::default() }), None);
 }
 
 #[tokio::test]
@@ -1805,7 +1894,7 @@ impl crawlee_core::RequestLoader for FlakyMarks {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         if self.1.fetch_add(1, Ordering::SeqCst) < 2 {
             return Err(crawlee_core::StorageError::InvalidArgument("flaky".into()));
         }
@@ -1827,23 +1916,31 @@ impl crawlee_core::RequestLoader for FlakyMarks {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for FlakyMarks {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -2027,7 +2124,7 @@ impl crawlee_core::RequestLoader for ExpectedTime {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -2046,19 +2143,27 @@ impl crawlee_core::RequestLoader for ExpectedTime {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for ExpectedTime {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
@@ -2067,7 +2172,7 @@ impl crawlee_core::RequestManager for ExpectedTime {
         Ok(())
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -2551,7 +2656,11 @@ async fn always_rate_limited(services: &Services, keep_alive: bool, hits: Arc<At
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
                 let url = ctx.request().url.clone();
-                assert!(throttler.record_pacing_signal(&PacingSignal::RateLimited { url, wait: None, scope: None }));
+                assert!(
+                    throttler
+                        .record_pacing_signal(&PacingSignal::RateLimited { url, wait: None, scope: None })
+                        .unwrap()
+                );
                 Err(RequestThrottledError::new("429").into())
             }
         })
