@@ -373,7 +373,10 @@ impl BasicContext {
     /// the page, which HTTP crawlers register once they read an HTML or XML response. `html` is
     /// called only when a snapshot is taken.
     pub fn set_error_snapshot_html(&self, html: impl Fn() -> String + Send + Sync + 'static) {
-        if self.scope.shared.statistics.save_error_snapshots() {
+        let statistics = &self.scope.shared.statistics;
+        if statistics.error_tracker().options().save_error_snapshots
+            || statistics.error_tracker_retry().options().save_error_snapshots
+        {
             *self.scope.error_snapshot_html.lock() = Some(Arc::new(html));
         }
     }

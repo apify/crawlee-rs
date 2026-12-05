@@ -5,6 +5,7 @@ pub mod autoscaling;
 pub mod context;
 pub mod crawler;
 pub mod enqueue;
+pub mod error_tracker;
 pub mod errors;
 pub mod handler;
 pub mod proxy;
@@ -32,6 +33,7 @@ pub use crate::enqueue::{
     CrawlerAddRequestsOptions, EnqueueLinksOptions, RequestTransform, SkipReason, SkippedRequest,
     SkippedRequestCallback, SkippedRequestOutput, TransformedRequest, skipped_request_callback,
 };
+pub use crate::error_tracker::{ErrorTracker, ErrorTrackerOptions};
 pub use crate::errors::{
     ContextPipelineCleanupError, ErrorKind, MissingRouteError, MissingSessionError, NavigationSkippedError,
     PersistentRateLimitError, RequestSkipped, SkipRequestError,
@@ -47,6 +49,6 @@ pub use crate::session::{
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};
-pub use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
+pub use crate::statistics::{CalculatedStatistics, FinalStatistics, StatisticState, Statistics, StatisticsRecorder};
 pub use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
