@@ -24,7 +24,8 @@ async fn fingerprint(name: &str, client: Arc<dyn HttpClient>) -> anyhow::Result<
                 "akamai_h2": info["http2"]["akamai_fingerprint_hash"],
                 "http_version": info["http_version"],
                 "user_agent": info["user_agent"],
-            }))?;
+            }))
+            .await?;
             Ok(())
         })
         .build()?;

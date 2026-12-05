@@ -13,7 +13,7 @@ use crawlee_core::errors::StorageError;
 use crawlee_core::request::unique_key_to_request_id;
 use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
-use crawlee_core::{EnqueuedUrl, Request, StorageTransaction};
+use crawlee_core::{EnqueuedUrl, Request, StorageTransaction, StorageWriteMode, active_storage_transaction};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};
@@ -440,13 +440,21 @@ impl CrawlerShared {
     /// budget, each request filtered by depth, patterns, strategy, robots.txt and transform as its
     /// batch is read, as JS's generator is. The skipped requests are reported once the call has
     /// added its first batch, and again when the background batches are added.
-    /// `transaction` records the requests that passed the filters before the call returned.
+    ///
+    /// In an open storage transaction, the requests that passed the filters before the call
+    /// returned are recorded in it, and under the `deferred` policy they are added when it
+    /// commits ([`defer_requests_filtered`](Self::defer_requests_filtered)).
     pub(crate) async fn add_requests_filtered(
         self: &Arc<Self>,
         requests: Vec<Request>,
         options: &CrawlerAddRequestsOptions,
-        transaction: Option<&StorageTransaction>,
     ) -> Result<AddRequestsBatchedResult, EnqueueError> {
+        let transaction = active_storage_transaction();
+        if let Some(transaction) = &transaction
+            && transaction.policy().request_queue == StorageWriteMode::Deferred
+        {
+            return self.defer_requests_filtered(requests, options, transaction).await;
+        }
         let filter = Arc::new(RequestFilter::new(self.clone(), options)?);
         let request_limit = self.enqueued_request_limit(options.limit).await?;
         let stream_filter = filter.clone();
@@ -463,7 +471,7 @@ impl CrawlerShared {
                 })
             });
         let result = self.add_accepted(RequestStream::new(accepted), options, request_limit).await;
-        if let Some(transaction) = transaction {
+        if let Some(transaction) = &transaction {
             transaction.record_enqueued(std::mem::take(&mut *filter.accepted.lock()));
         }
         let mut result = result.map_err(enqueue_error)?;

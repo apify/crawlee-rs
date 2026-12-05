@@ -30,7 +30,8 @@ async fn main() -> anyhow::Result<()> {
                 "url": ctx.request().url,
                 "status": response.status.as_u16(),
                 "bytes": response.body.len(),
-            }))?;
+            }))
+            .await?;
             Ok(())
         })
         .build()?;

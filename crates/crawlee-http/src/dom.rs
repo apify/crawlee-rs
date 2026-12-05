@@ -296,7 +296,7 @@ pub type DomPipeline<P> = Then<HttpPipeline, DomLayer<P>>;
 /// let crawler = DomCrawler::builder(ScraperParser)
 ///     .request_handler(|ctx: DomContext<ScraperParser>| async move {
 ///         let title = ctx.query_selector_one("title", None, |title| title.text()).await?;
-///         ctx.push_data(&serde_json::json!({ "title": title }))?;
+///         ctx.push_data(&serde_json::json!({ "title": title })).await?;
 ///         Ok(())
 ///     })
 ///     .build()?;

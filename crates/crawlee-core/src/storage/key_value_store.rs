@@ -21,6 +21,7 @@ use crate::errors::{StorageError, StorageResult};
 use crate::events::{EventKind, EventManager};
 use crate::recoverable_state::{PersistedState, SerdeState};
 use crate::services::{CacheLink, Services};
+use crate::transaction::{active_storage_transaction, reject_operation_in_transaction, with_direct_storage_access};
 
 pub const CONTENT_TYPE_JSON: &str = "application/json; charset=utf-8";
 pub const CONTENT_TYPE_TEXT: &str = "text/plain; charset=utf-8";
@@ -339,7 +340,9 @@ impl KeyValueStore {
         if let Some(saved) = self.auto_saved_value(key) {
             return Self::downcast(key, saved);
         }
-        let loaded: Option<T> = self.get_value(key).await?;
+        // Auto-saved values are not transactional: a value a transaction wrote, kept here, would
+        // outlive its rollback.
+        let loaded: Option<T> = with_direct_storage_access(self.get_value(key)).await?;
         let state = Arc::new(SerdeState::new(default));
         if let Some(loaded) = loaded {
             *state.lock() = loaded;
@@ -446,8 +449,18 @@ impl KeyValueStore {
         self.read_record(key).await
     }
 
+    /// Reads a record, seeing the writes of the current task's storage transaction first.
     async fn read_record(&self, key: &str) -> StorageResult<Option<KeyValueStoreRecord>> {
         validate_read_key(key)?;
+        if let Some(buffered) =
+            active_storage_transaction().and_then(|transaction| transaction.buffered_write(self, key))
+        {
+            return Ok(buffered.map(|(value, content_type)| KeyValueStoreRecord {
+                key: key.to_owned(),
+                value,
+                content_type: Some(content_type),
+            }));
+        }
         self.counters.read.fetch_add(1, Ordering::Relaxed);
         self.backend.get_value(key).await
     }
@@ -478,9 +491,18 @@ impl KeyValueStore {
     ///
     /// Bytes (`Vec<u8>`, `&[u8]`) serialize as a JSON array, since serde can't tell them from
     /// other sequences; store them with [`set_bytes`](Self::set_bytes).
+    ///
+    /// Within a storage transaction, the write is journaled and made when it commits, and reads in
+    /// the transaction see it.
     pub async fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> StorageResult<()> {
+        let transaction = active_storage_transaction();
         validate_key(key)?;
-        let Some((bytes, content_type)) = serialize_value(value)? else {
+        let serialized = serialize_value(value)?;
+        if let Some(transaction) = transaction {
+            let value = serialized.map(|(bytes, content_type)| (bytes, content_type.to_owned()));
+            return transaction.record_key_value_write(self, key, value);
+        }
+        let Some((bytes, content_type)) = serialized else {
             return self.delete_record(key).await;
         };
         self.update_auto_saved(key, || serde_json::to_value(value).ok());
@@ -496,24 +518,36 @@ impl KeyValueStore {
         self.set_bytes(key, Bytes::from(text.into()), Some(CONTENT_TYPE_TEXT)).await
     }
 
-    /// Stores raw bytes; the content type defaults to `application/octet-stream`.
+    /// Stores raw bytes; the content type defaults to `application/octet-stream`. Within a storage
+    /// transaction, as [`set_value`](Self::set_value).
     pub async fn set_bytes(&self, key: &str, value: Bytes, content_type: Option<&str>) -> StorageResult<()> {
+        let transaction = active_storage_transaction();
         validate_key(key)?;
-        self.write_record(KeyValueStoreRecord {
-            key: key.to_owned(),
-            value,
-            content_type: Some(content_type.unwrap_or(CONTENT_TYPE_BINARY).to_owned()),
-        })
-        .await
+        let content_type = content_type.unwrap_or(CONTENT_TYPE_BINARY).to_owned();
+        if let Some(transaction) = transaction {
+            return transaction.record_key_value_write(self, key, Some((value, content_type)));
+        }
+        self.write_record(KeyValueStoreRecord { key: key.to_owned(), value, content_type: Some(content_type) }).await
     }
 
+    /// Deletes a record. Within a storage transaction, as [`set_value`](Self::set_value).
     pub async fn delete_value(&self, key: &str) -> StorageResult<()> {
+        let transaction = active_storage_transaction();
         validate_key(key)?;
+        if let Some(transaction) = transaction {
+            return transaction.record_key_value_write(self, key, None);
+        }
         self.delete_record(key).await
     }
 
+    /// Whether the record exists, seeing the writes of the current task's storage transaction.
     pub async fn record_exists(&self, key: &str) -> StorageResult<bool> {
         validate_read_key(key)?;
+        if let Some(buffered) =
+            active_storage_transaction().and_then(|transaction| transaction.buffered_write(self, key))
+        {
+            return Ok(buffered.is_some());
+        }
         self.backend.record_exists(key).await
     }
 
@@ -527,9 +561,25 @@ impl KeyValueStore {
     }
 
     /// Every key starting with `prefix`, with the size of its record, following the backend's
-    /// pagination cursor.
+    /// pagination cursor. Within a storage transaction, the keys it wrote come first, in key
+    /// order, and the keys it wrote or deleted are left out of the stored ones.
     async fn list_all_keys(&self, prefix: Option<&str>) -> StorageResult<Vec<KeyValueStoreItemData>> {
         let mut out = Vec::new();
+        let buffered = active_storage_transaction().map(|transaction| transaction.buffered_writes(self));
+        let shadowed: std::collections::HashSet<String> =
+            buffered.iter().flat_map(|writes| writes.keys().cloned()).collect();
+        if let Some(writes) = buffered {
+            let mut written: Vec<KeyValueStoreItemData> = writes
+                .into_iter()
+                .filter(|(key, _)| prefix.is_none_or(|prefix| key.starts_with(prefix)))
+                .filter_map(|(key, value)| {
+                    let (value, content_type) = value?;
+                    Some(KeyValueStoreItemData { key, size: value.len(), content_type })
+                })
+                .collect();
+            written.sort_by(|a, b| a.key.cmp(&b.key));
+            out.extend(written);
+        }
         let mut cursor = None;
         loop {
             self.counters.list.fetch_add(1, Ordering::Relaxed);
@@ -541,7 +591,7 @@ impl KeyValueStore {
                     limit: Some(1000),
                 })
                 .await?;
-            out.extend(page.items);
+            out.extend(page.items.into_iter().filter(|item| !shadowed.contains(&item.key)));
             if !page.is_truncated {
                 return Ok(out);
             }
@@ -589,19 +639,26 @@ impl KeyValueStore {
         self.backend.get_metadata().await
     }
 
-    /// Removes every record, and forgets the auto-saved values.
+    /// Removes every record, and forgets the auto-saved values. Fails within a storage
+    /// transaction.
     pub async fn purge(&self) -> StorageResult<()> {
+        reject_operation_in_transaction("KeyValueStore::purge()", None)?;
         self.backend.purge().await?;
         self.auto_saved.values.lock().clear();
         Ok(())
     }
 
-    /// Forgets the auto-saved values of this store without saving them (`clearCache`).
-    pub fn clear_cache(&self) {
+    /// Forgets the auto-saved values of this store without saving them (`clearCache`). Fails
+    /// within a storage transaction.
+    pub fn clear_cache(&self) -> StorageResult<()> {
+        reject_operation_in_transaction("KeyValueStore::clear_cache()", None)?;
         self.auto_saved.values.lock().clear();
+        Ok(())
     }
 
+    /// Removes the store. Fails within a storage transaction.
     pub async fn drop_storage(self) -> StorageResult<()> {
+        reject_operation_in_transaction("KeyValueStore::drop_storage()", None)?;
         self.backend.drop_storage().await?;
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
         Ok(())

@@ -72,7 +72,8 @@ async fn main() -> anyhow::Result<()> {
                     Ok((doc.title(), products))
                 })
                 .await??;
-            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title, "products": products }))?;
+            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title, "products": products }))
+                .await?;
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
         })

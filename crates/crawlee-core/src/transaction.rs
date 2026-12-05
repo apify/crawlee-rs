@@ -1,8 +1,10 @@
 //! Request-scoped storage transactions.
 //!
-//! Writes a request handler makes through its context are journaled and applied only after the
-//! handler succeeds, so a failed attempt leaves nothing behind and its retry does not duplicate
-//! data (at-least-once processing, exactly-once effects per successful attempt).
+//! The crawler runs each request in a transaction of its own, installed for the task
+//! ([`StorageTransaction::run`]): the dataset and key-value store writes made in it are journaled
+//! and applied only after the handler succeeds, so a failed attempt leaves nothing behind and its
+//! retry does not duplicate data (at-least-once processing, exactly-once effects per successful
+//! attempt). Reads in the transaction see its own writes.
 //!
 //! Items are journaled already serialized, so committing is a move, not a copy: there is no
 //! `structuredClone` equivalent on this path.
@@ -16,13 +18,11 @@ use std::time::Duration;
 use bytes::Bytes;
 use indexmap::IndexMap;
 use parking_lot::Mutex;
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 
 use crate::errors::{AfterCommitError, NonRetryableError, StorageError, StorageResult};
-use crate::storage::backend::{DatasetItem, DatasetListOptions, KeyValueStoreRecord};
-use crate::storage::dataset::{Dataset, DatasetPage, serialize_items};
-use crate::storage::key_value_store::{KeyValueStore, read_typed, serialize_value, validate_key};
+use crate::storage::backend::{DatasetItem, KeyValueStoreRecord};
+use crate::storage::dataset::Dataset;
+use crate::storage::key_value_store::KeyValueStore;
 
 /// A key-value write recorded in a transaction. `value: None` is a deletion.
 #[derive(Clone, Debug)]
@@ -110,20 +110,27 @@ impl std::fmt::Display for TransactionState {
     }
 }
 
-/// The journal of one request handler attempt.
+/// The journal of one request handler attempt (`StorageTransaction`).
 pub struct StorageTransaction {
     journal: Mutex<Journal>,
-    commit_timeout: Mutex<Duration>,
+    policy: StorageWritePolicy,
+    commit_timeout: Duration,
     state: Mutex<TransactionState>,
+}
+
+/// How a transaction is opened (`StorageTransactionOptions`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StorageTransactionOptions {
+    /// How each kind of storage is written to.
+    pub policy: StorageWritePolicy,
+    /// How long a commit may take (`commitTimeoutMillis`); 300 s if unset. The crawler sets its
+    /// internal timeout.
+    pub commit_timeout: Option<Duration>,
 }
 
 impl Default for StorageTransaction {
     fn default() -> Self {
-        StorageTransaction {
-            journal: Mutex::default(),
-            commit_timeout: Mutex::new(DEFAULT_COMMIT_TIMEOUT),
-            state: Mutex::default(),
-        }
+        Self::with_options(StorageTransactionOptions::default())
     }
 }
 
@@ -173,6 +180,18 @@ impl StorageTransaction {
         Self::default()
     }
 
+    /// A transaction opened with `options` (`createStorageTransaction`). The caller runs it
+    /// ([`run`](Self::run)) and then commits or rolls it back; [`with_storage_transaction`] does
+    /// all three.
+    pub fn with_options(options: StorageTransactionOptions) -> Self {
+        StorageTransaction {
+            journal: Mutex::default(),
+            policy: options.policy,
+            commit_timeout: options.commit_timeout.unwrap_or(DEFAULT_COMMIT_TIMEOUT),
+            state: Mutex::default(),
+        }
+    }
+
     /// Whether the transaction records writes (`isActive`): only while it is
     /// [`Open`](TransactionState::Open). Writes made through it once it is closed (committed,
     /// failed or rolled back) go to the storage right away, as in JS.
@@ -180,17 +199,11 @@ impl StorageTransaction {
         self.state() == TransactionState::Open
     }
 
-    /// Journals items for `dataset`. The data is serialized (and validated) now. Once the
-    /// transaction is closed, the items are pushed right away instead (in the background, as the
-    /// call does not wait; a failure is logged).
-    pub fn push_data<T: Serialize + ?Sized>(&self, dataset: &Dataset, data: &T) -> StorageResult<()> {
-        let items = serialize_items(data)?;
+    /// Journals items pushed to `dataset` (`recordJournalEntry`), already validated and
+    /// serialized. Fails unless the transaction is open.
+    pub(crate) fn record_dataset_items(&self, dataset: &Dataset, items: Vec<DatasetItem>) -> StorageResult<()> {
         let mut journal = self.journal.lock();
-        if !self.is_active() {
-            drop(journal);
-            let dataset = dataset.clone();
-            return write_through(async move { dataset.push_items(items).await });
-        }
+        self.ensure_active("record a journal entry")?;
         match journal.datasets.last_mut() {
             Some((last, pending)) if last.same_storage(dataset) => pending.extend(items),
             _ => journal.datasets.push((dataset.clone(), items)),
@@ -198,38 +211,44 @@ impl StorageTransaction {
         Ok(())
     }
 
-    pub fn set_value<T: Serialize + ?Sized>(&self, store: &KeyValueStore, key: &str, value: &T) -> StorageResult<()> {
-        validate_key(key)?;
-        let value = serialize_value(value)?.map(|(bytes, content_type)| (bytes, content_type.to_owned()));
-        self.record_write(store, key, value)
-    }
-
-    pub fn set_bytes(&self, store: &KeyValueStore, key: &str, value: Bytes, content_type: &str) -> StorageResult<()> {
-        validate_key(key)?;
-        self.record_write(store, key, Some((value, content_type.to_owned())))
-    }
-
-    pub fn delete_value(&self, store: &KeyValueStore, key: &str) -> StorageResult<()> {
-        validate_key(key)?;
-        self.record_write(store, key, None)
-    }
-
-    /// Journals a key-value write, or once the transaction is closed, makes it right away (in the
-    /// background, a failure logged).
-    fn record_write(&self, store: &KeyValueStore, key: &str, value: Option<(Bytes, String)>) -> StorageResult<()> {
+    /// Journals a key-value write, already validated and serialized: `None` is a deletion. Fails
+    /// unless the transaction is open.
+    pub(crate) fn record_key_value_write(
+        &self,
+        store: &KeyValueStore,
+        key: &str,
+        value: Option<(Bytes, String)>,
+    ) -> StorageResult<()> {
         let mut journal = self.journal.lock();
-        if !self.is_active() {
-            drop(journal);
-            let (store, key) = (store.clone(), key.to_owned());
-            return write_through(async move {
-                match value {
-                    Some((value, content_type)) => store.set_bytes(&key, value, Some(&content_type)).await,
-                    None => store.delete_value(&key).await,
-                }
-            });
-        }
+        self.ensure_active("record a journal entry")?;
         journal.key_value.push(KeyValueWrite { store: store.clone(), key: key.to_owned(), value });
         Ok(())
+    }
+
+    /// The items this transaction pushed to `dataset`, in push order.
+    pub(crate) fn buffered_items(&self, dataset: &Dataset) -> Vec<DatasetItem> {
+        let journal = self.journal.lock();
+        let pushed = journal.datasets.iter().filter(|(pushed_to, _)| pushed_to.same_storage(dataset));
+        pushed.flat_map(|(_, items)| items.iter().cloned()).collect()
+    }
+
+    /// The last write of each key of `store` this transaction made, in the order the keys were
+    /// first written; `None` is a deletion.
+    pub(crate) fn buffered_writes(&self, store: &KeyValueStore) -> IndexMap<String, PendingValue> {
+        let journal = self.journal.lock();
+        let mut writes = IndexMap::new();
+        for write in journal.key_value.iter().filter(|write| write.store.same_storage(store)) {
+            writes.insert(write.key.clone(), write.value.clone());
+        }
+        writes
+    }
+
+    /// The last write of `key` of `store` this transaction made, if any; `Some(None)` is a
+    /// deletion.
+    pub(crate) fn buffered_write(&self, store: &KeyValueStore, key: &str) -> Option<PendingValue> {
+        let journal = self.journal.lock();
+        let mut writes = journal.key_value.iter().rev();
+        writes.find(|write| write.key == key && write.store.same_storage(store)).map(|write| write.value.clone())
     }
 
     /// Fails unless the transaction is open, with JS's message for `what`.
@@ -241,21 +260,19 @@ impl StorageTransaction {
         Err(StorageError::InvalidArgument(format!("Cannot {what} on a transaction in the '{state}' state")))
     }
 
-    /// Reads a JSON value, seeing this transaction's own uncommitted writes first.
-    pub async fn get_value<T: DeserializeOwned>(&self, store: &KeyValueStore, key: &str) -> StorageResult<Option<T>> {
-        let pending = self
-            .journal
-            .lock()
-            .key_value
-            .iter()
-            .rev()
-            .find(|write| write.key == key && write.store.same_storage(store))
-            .map(|write| write.value.clone());
-        match pending {
-            Some(Some((bytes, content_type))) => Ok(Some(read_typed(key, &bytes, Some(&content_type))?)),
-            Some(None) => Ok(None),
-            None => store.get_value(key).await,
-        }
+    /// Runs `future` with this transaction installed as the task's transaction (`run`): the
+    /// dataset and key-value store operations it makes, and the requests it adds through a
+    /// crawler, go through the transaction while it is open.
+    ///
+    /// Unlike JS's async context, a task-local does not carry over into tasks spawned by
+    /// `future`: their operations go to the storages directly.
+    pub async fn run<F: Future>(self: &Arc<Self>, future: F) -> F::Output {
+        TRANSACTION.scope(Some(self.clone()), future).await
+    }
+
+    /// The write policy the transaction was opened with.
+    pub fn policy(&self) -> StorageWritePolicy {
+        self.policy
     }
 
     /// Runs `callback` once a commit has been attempted (`afterCommit`): with `None` when it
@@ -298,12 +315,6 @@ impl StorageTransaction {
     /// Whether a request with `unique_key` is waiting for the commit to be added.
     pub fn is_request_deferred(&self, unique_key: &str) -> bool {
         self.journal.lock().deferred_requests.contains(unique_key)
-    }
-
-    /// How long a commit may take (`commitTimeoutMillis`, 300 s); the crawler sets its internal
-    /// timeout.
-    pub fn set_commit_timeout(&self, timeout: Duration) {
-        *self.commit_timeout.lock() = timeout;
     }
 
     pub fn is_empty(&self) -> bool {
@@ -352,64 +363,6 @@ impl StorageTransaction {
         }
     }
 
-    /// A page of `dataset` as [`Dataset::get_data`] reads it, followed by the items this
-    /// transaction pushed to it (newest first with `desc`), `offset` and `limit` applying across
-    /// both, as `getData()` reads within a transaction in JS. The pushed items are not shaped by
-    /// `fields`, `unwind` or `clean`.
-    pub async fn get_data<T: DeserializeOwned>(
-        &self,
-        dataset: &Dataset,
-        options: DatasetListOptions,
-    ) -> StorageResult<DatasetPage<T>> {
-        let buffered: Vec<T> = {
-            let journal = self.journal.lock();
-            let items = journal
-                .datasets
-                .iter()
-                .filter(|(pushed_to, _)| pushed_to.same_storage(dataset))
-                .flat_map(|(_, items)| items.iter());
-            items.map(|item| crawlee_utils::js::from_json(item.get())).collect::<Result<_, _>>()?
-        };
-        if buffered.is_empty() {
-            return dataset.get_data(options).await;
-        }
-        let (offset, limit, desc) = (options.offset, options.limit, options.desc);
-        if !desc {
-            let mut page: DatasetPage<T> = dataset.get_data(options).await?;
-            // The pushed items come after the stored ones.
-            let start = offset.saturating_sub(page.total).min(buffered.len());
-            let end = limit.map_or(buffered.len(), |limit| (offset + limit).saturating_sub(page.total));
-            let end = end.clamp(start, buffered.len());
-            let total = page.total + buffered.len();
-            page.items.extend(buffered.into_iter().skip(start).take(end - start));
-            return Ok(DatasetPage {
-                total,
-                offset,
-                count: page.items.len(),
-                limit: limit.or(page.limit),
-                desc,
-                items: page.items,
-            });
-        }
-        // Newest first: the pushed items, reversed, then the stored ones.
-        let pushed = buffered.len();
-        let mut items: Vec<T> = buffered.into_iter().rev().skip(offset).collect();
-        if let Some(limit) = limit {
-            items.truncate(limit);
-        }
-        let needed = limit.map(|limit| limit - items.len());
-        if needed == Some(0) {
-            let stored = usize::try_from(dataset.get_info().await?.item_count).unwrap_or(usize::MAX);
-            return Ok(DatasetPage { total: stored + pushed, offset, count: items.len(), limit, desc, items });
-        }
-        let page: DatasetPage<T> = dataset
-            .get_data(DatasetListOptions { offset: offset.saturating_sub(pushed), limit: needed, ..options })
-            .await?;
-        let total = page.total + pushed;
-        items.extend(page.items);
-        Ok(DatasetPage { total, offset, count: items.len(), limit: limit.or(page.limit), desc, items })
-    }
-
     /// Applies the journal to the storages: key-value stores first, one write per key (the last
     /// one), then datasets, each with one push of all its items in order. Key-value writes are
     /// idempotent under retry and dataset pushes are not, so a commit that fails half-way is
@@ -429,7 +382,7 @@ impl StorageTransaction {
         }
         let mut journal = std::mem::take(&mut *self.journal.lock());
         let callbacks = std::mem::take(&mut journal.after_commit);
-        let timeout = *self.commit_timeout.lock();
+        let timeout = self.commit_timeout;
         let flushed = match tokio::time::timeout(timeout, Self::flush(journal)).await {
             Ok(flushed) => flushed,
             Err(_) => Err(anyhow::anyhow!(
@@ -521,39 +474,90 @@ impl StorageTransaction {
     }
 }
 
-/// Makes a write of a closed transaction right away: in the background, as the write methods are
-/// synchronous, with a failure logged.
-fn write_through(write: impl Future<Output = StorageResult<()>> + Send + 'static) -> StorageResult<()> {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return Err(StorageError::InvalidArgument(
-            "Writing through a closed storage transaction needs a Tokio runtime.".to_owned(),
-        ));
+tokio::task_local! {
+    /// The transaction of the current task (`transactionStorage`), set by
+    /// [`StorageTransaction::run`]; `None` within [`with_direct_storage_access`].
+    static TRANSACTION: Option<Arc<StorageTransaction>>;
+}
+
+/// Runs `callback` in a new transaction (`withStorageTransaction`): the storage writes it makes
+/// are committed when it returns `Ok` and rolled back when it fails. Within an open transaction,
+/// `callback` runs in that one, whose owner decides its outcome, and `options` are ignored: there
+/// are no nested transactions.
+pub async fn with_storage_transaction<T, F, Fut>(callback: F, options: StorageTransactionOptions) -> anyhow::Result<T>
+where
+    F: FnOnce(Arc<StorageTransaction>) -> Fut,
+    Fut: Future<Output = anyhow::Result<T>>,
+{
+    if let Some(existing) = active_storage_transaction() {
+        return callback(existing).await;
+    }
+    let transaction = Arc::new(StorageTransaction::with_options(options));
+    let handed = transaction.clone();
+    let result = match transaction.run(async move { callback(handed).await }).await {
+        Ok(value) => transaction.commit().await.map(|()| value),
+        Err(error) => Err(error),
     };
-    runtime.spawn(async move {
-        if let Err(error) = write.await {
-            tracing::warn!("A storage write made after the request's transaction was closed failed: {error}");
-        }
-    });
-    Ok(())
+    // A no-op after a commit, failed or not.
+    transaction.rollback();
+    result
+}
+
+/// Runs `future` outside of any storage transaction (`withDirectStorageAccess`): its storage
+/// operations are applied right away and not rolled back, and the operations a transaction
+/// rejects (dropping or purging a storage, the request queue's bookkeeping) are allowed.
+pub async fn with_direct_storage_access<F: Future>(future: F) -> F::Output {
+    TRANSACTION.scope(None, future).await
+}
+
+/// The transaction of the current task while it is open (`activeStorageTransaction`): the one the
+/// storage operations go through. Once it is closed, they go to the storages directly.
+pub fn active_storage_transaction() -> Option<Arc<StorageTransaction>> {
+    current_storage_transaction().filter(|transaction| transaction.is_active())
+}
+
+/// The transaction of the current task, whatever its state (`currentStorageTransaction`).
+pub fn current_storage_transaction() -> Option<Arc<StorageTransaction>> {
+    TRANSACTION.try_with(Clone::clone).ok().flatten()
+}
+
+/// Fails when the current task has an open transaction (`rejectOperationInTransaction`): for
+/// `operation`s that cannot be rolled back.
+pub(crate) fn reject_operation_in_transaction(operation: &str, reason: Option<&str>) -> StorageResult<()> {
+    match active_storage_transaction() {
+        None => Ok(()),
+        Some(_) => Err(operation_rejected_in_transaction(operation, reason)),
+    }
+}
+
+/// The error of an operation that cannot run in a transaction (`operationRejectedInTransaction`).
+pub(crate) fn operation_rejected_in_transaction(operation: &str, reason: Option<&str>) -> StorageError {
+    StorageError::InvalidArgument(format!(
+        "{operation} cannot be used inside a storage transaction: {} If you really need it, wrap the call in \
+         with_direct_storage_access(...) - operations performed there are applied immediately and are not rolled \
+         back.",
+        reason.unwrap_or("it cannot be rolled back.")
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::backend::StorageIdentifier;
+    use crate::storage::backend::{DatasetListOptions, StorageIdentifier};
+    use crate::storage::dataset::DatasetPage;
     use crate::storage::memory::MemoryStorageBackend;
     use serde_json::json;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
     #[tokio::test]
-    async fn a_closed_transaction_keeps_its_state_and_writes_through() {
+    async fn a_closed_transaction_keeps_its_state_and_passes_writes_through() {
         let storage = MemoryStorageBackend::new();
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
         let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
 
-        let tx = StorageTransaction::new();
-        tx.push_data(&dataset, &json!({ "n": 1 })).unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(dataset.push_data(&json!({ "n": 1 }))).await.unwrap();
         tx.commit().await.unwrap();
         tx.rollback();
         assert_eq!(tx.state(), TransactionState::Committed, "a rollback after a commit is a no-op");
@@ -564,16 +568,15 @@ mod tests {
         let error = tx.after_commit(|_| async { Ok(()) }).unwrap_err();
         assert_eq!(error.to_string(), "Cannot register a commit callback on a transaction in the 'committed' state");
 
-        // Writes after the close are not journaled but made right away.
-        tx.push_data(&dataset, &json!({ "n": 2 })).unwrap();
-        tx.set_value(&store, "LATE", &json!(true)).unwrap();
+        // Writes in a closed transaction are not journaled but made right away.
+        tx.run(async {
+            assert!(current_storage_transaction().is_some());
+            assert!(active_storage_transaction().is_none());
+            dataset.push_data(&json!({ "n": 2 })).await.unwrap();
+            store.set_value("LATE", &json!(true)).await.unwrap();
+        })
+        .await;
         assert!(tx.is_empty());
-        for _ in 0..100 {
-            if dataset.get_info().await.unwrap().item_count == 2 && store.get_record("LATE").await.unwrap().is_some() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         assert_eq!(dataset.get_info().await.unwrap().item_count, 2);
         assert_eq!(store.get_value::<bool>("LATE").await.unwrap(), Some(true));
 
@@ -589,24 +592,32 @@ mod tests {
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
         let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
 
-        let failed = StorageTransaction::new();
-        failed.push_data(&dataset, &json!({ "attempt": 1 })).unwrap();
+        let failed = Arc::new(StorageTransaction::new());
+        failed.run(dataset.push_data(&json!({ "attempt": 1 }))).await.unwrap();
         failed.rollback();
         failed.commit().await.unwrap();
         assert_eq!(dataset.get_info().await.unwrap().item_count, 0);
 
-        let tx = StorageTransaction::new();
-        tx.push_data(&dataset, &json!({ "attempt": 2 })).unwrap();
-        tx.set_value(&store, "STATE", &json!({ "n": 1 })).unwrap();
-        assert_eq!(tx.get_value::<serde_json::Value>(&store, "STATE").await.unwrap(), Some(json!({ "n": 1 })));
-        tx.set_bytes(&store, "NOTE", Bytes::from_static(b"hi"), "text/plain").unwrap();
-        assert_eq!(tx.get_value::<String>(&store, "NOTE").await.unwrap().as_deref(), Some("hi"));
-        tx.set_value(&store, "TEXT", "plain").unwrap();
-        assert_eq!(tx.get_value::<String>(&store, "TEXT").await.unwrap().as_deref(), Some("plain"));
-        tx.set_value(&store, "GONE", &1).unwrap();
-        tx.set_value(&store, "GONE", &None::<u32>).unwrap();
-        assert_eq!(tx.get_value::<u32>(&store, "GONE").await.unwrap(), None, "null is a deletion");
-        assert!(store.get_record("STATE").await.unwrap().is_none());
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(async {
+            dataset.push_data(&json!({ "attempt": 2 })).await.unwrap();
+            store.set_value("STATE", &json!({ "n": 1 })).await.unwrap();
+            assert_eq!(store.get_value::<serde_json::Value>("STATE").await.unwrap(), Some(json!({ "n": 1 })));
+            store.set_bytes("NOTE", Bytes::from_static(b"hi"), Some("text/plain")).await.unwrap();
+            assert_eq!(store.get_value::<String>("NOTE").await.unwrap().as_deref(), Some("hi"));
+            store.set_value("TEXT", "plain").await.unwrap();
+            assert_eq!(store.get_text("TEXT").await.unwrap().as_deref(), Some("plain"));
+            store.set_value("GONE", &1).await.unwrap();
+            assert!(store.record_exists("GONE").await.unwrap());
+            store.set_value("GONE", &None::<u32>).await.unwrap();
+            assert_eq!(store.get_value::<u32>("GONE").await.unwrap(), None, "null is a deletion");
+            assert!(!store.record_exists("GONE").await.unwrap());
+            assert_eq!(store.keys(None).await.unwrap(), ["NOTE", "STATE", "TEXT"]);
+            assert_eq!(store.keys(Some("S")).await.unwrap(), ["STATE"]);
+            // Outside of the transaction, nothing is written yet.
+            assert!(with_direct_storage_access(store.get_record("STATE")).await.unwrap().is_none());
+        })
+        .await;
 
         let committed = Arc::new(AtomicBool::new(false));
         let flag = committed.clone();
@@ -643,16 +654,16 @@ mod tests {
         let storage = MemoryStorageBackend::new();
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
         dataset.push_data(&json!([{ "n": 1 }, { "n": 2 }])).await.unwrap();
-        let tx = StorageTransaction::new();
-        tx.push_data(&dataset, &json!([{ "n": 3 }, { "n": 4 }])).unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(dataset.push_data(&json!([{ "n": 3 }, { "n": 4 }]))).await.unwrap();
         let read = |offset, limit, desc| {
             let tx = &tx;
             let dataset = &dataset;
-            async move {
+            tx.run(async move {
                 let options = DatasetListOptions { offset, limit, desc, ..Default::default() };
-                let page: DatasetPage<serde_json::Value> = tx.get_data(dataset, options).await.unwrap();
+                let page: DatasetPage<serde_json::Value> = dataset.get_data(options).await.unwrap();
                 (page.total, page.items.iter().map(|item| item["n"].as_u64().unwrap()).collect::<Vec<_>>())
-            }
+            })
         };
         assert_eq!(read(0, None, false).await, (4, vec![1, 2, 3, 4]));
         assert_eq!(read(1, Some(2), false).await, (4, vec![2, 3]));
@@ -660,9 +671,115 @@ mod tests {
         assert_eq!(read(0, Some(1), true).await, (4, vec![4]));
         assert_eq!(read(1, Some(2), true).await, (4, vec![3, 2]));
         assert_eq!(read(3, None, true).await, (4, vec![1]));
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 2, "nothing is written before the commit");
         tx.rollback();
         assert_eq!(tx.state(), TransactionState::RolledBack);
         assert_eq!(read(0, None, false).await, (2, vec![1, 2]));
+    }
+
+    #[tokio::test]
+    async fn with_storage_transaction_commits_on_ok_and_reuses_an_open_one() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+
+        let error = with_storage_transaction::<(), _, _>(
+            |_| async {
+                dataset.push_data(&json!({ "n": 1 })).await?;
+                anyhow::bail!("failed")
+            },
+            StorageTransactionOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "failed");
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 0, "rolled back");
+
+        let in_transaction = dataset.clone();
+        with_storage_transaction(
+            |outer| async move {
+                let dataset = in_transaction;
+                dataset.push_data(&json!({ "n": 2 })).await?;
+                with_storage_transaction(
+                    |inner| async move {
+                        assert!(Arc::ptr_eq(&inner, &outer), "the open transaction is reused");
+                        Ok(())
+                    },
+                    StorageTransactionOptions::default(),
+                )
+                .await?;
+                // The direct write survives a rollback.
+                with_direct_storage_access(dataset.push_data(&json!({ "n": 0 }))).await?;
+                assert_eq!(with_direct_storage_access(dataset.get_info()).await?.item_count, 1);
+                Ok(())
+            },
+            StorageTransactionOptions::default(),
+        )
+        .await
+        .unwrap();
+        let items: Vec<serde_json::Value> = dataset.values(Default::default()).await.unwrap();
+        assert_eq!(items, [json!({ "n": 0 }), json!({ "n": 2 })]);
+    }
+
+    #[tokio::test]
+    async fn operations_that_cannot_be_rolled_back_fail_in_a_transaction() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(async {
+            let error = dataset.purge().await.unwrap_err().to_string();
+            assert!(error.starts_with("Dataset::purge() cannot be used inside a storage transaction"), "{error}");
+            assert!(dataset.clone().drop_storage().await.is_err());
+            assert!(store.purge().await.is_err());
+            assert!(store.clear_cache().is_err());
+            with_direct_storage_access(dataset.purge()).await.unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_request_queue_bookkeeping_fails_in_a_transaction() {
+        use crate::storage::request_loader::RequestLoader;
+        use crate::storage::request_queue::{RequestManager, RequestQueue};
+
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        queue.add_request(crate::Request::new("https://a.dev/"), false).await.unwrap();
+        let mut fetched = queue.fetch_next_request().await.unwrap().unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(async {
+            let error = queue.fetch_next_request().await.unwrap_err().to_string();
+            assert!(error.starts_with("RequestQueue::fetch_next_request() cannot be used inside a storage transaction: it is part of the crawler request-processing bookkeeping"), "{error}");
+            assert!(queue.mark_request_as_handled(&mut fetched).await.is_err());
+            assert!(RequestManager::reclaim_request(&queue, &fetched, false).await.is_err());
+            assert!(queue.purge().await.is_err());
+            assert!(queue.drop_storage().await.is_err());
+            with_direct_storage_access(RequestManager::reclaim_request(&queue, &fetched, false)).await.unwrap();
+        })
+        .await;
+    }
+
+    /// Auto-saved values are not transactional: a write in a transaction reaches them only when it
+    /// is committed.
+    #[tokio::test]
+    async fn auto_saved_values_bypass_the_transaction() {
+        let storage = MemoryStorageBackend::new();
+        let store = KeyValueStore::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(async {
+            store.set_value("STATE", &json!({ "poisoned": true })).await.unwrap();
+            let state = store.get_auto_saved_value("STATE", || json!({})).await.unwrap();
+            assert_eq!(*state.lock(), json!({}));
+        })
+        .await;
+        tx.rollback();
+
+        let warm = store.get_auto_saved_value("WARM", || json!({ "a": 1 })).await.unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(store.set_value("WARM", &json!({ "a": 2 }))).await.unwrap();
+        assert_eq!(*warm.lock(), json!({ "a": 1 }), "not before the commit");
+        tx.commit().await.unwrap();
+        assert_eq!(*warm.lock(), json!({ "a": 2 }));
     }
 
     /// A dataset whose pushes fail, or never finish.
@@ -700,8 +817,8 @@ mod tests {
         let dataset = Dataset::from_backend("test", None, Arc::new(BrokenDataset { hangs: false }));
         let seen = Arc::new(Mutex::new(Vec::new()));
 
-        let tx = StorageTransaction::new();
-        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(dataset.push_data(&json!({ "a": 1 }))).await.unwrap();
         for n in [1, 2] {
             let seen = seen.clone();
             tx.after_commit(move |error| async move {
@@ -714,8 +831,8 @@ mod tests {
         assert_eq!(err.to_string(), "the backend is down");
         assert_eq!(*seen.lock(), ["1: the backend is down", "2: the backend is down"]);
 
-        let tx = StorageTransaction::new();
-        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(dataset.push_data(&json!({ "a": 1 }))).await.unwrap();
         tx.after_commit(|_| async { anyhow::bail!("my own error") }).unwrap();
         assert_eq!(tx.commit().await.unwrap_err().to_string(), "my own error");
     }
@@ -750,9 +867,10 @@ mod tests {
     #[tokio::test]
     async fn a_commit_has_a_time_limit() {
         let dataset = Dataset::from_backend("test", None, Arc::new(BrokenDataset { hangs: true }));
-        let tx = StorageTransaction::new();
-        tx.set_commit_timeout(Duration::from_millis(20));
-        tx.push_data(&dataset, &json!({ "a": 1 })).unwrap();
+        let options =
+            StorageTransactionOptions { commit_timeout: Some(Duration::from_millis(20)), ..Default::default() };
+        let tx = Arc::new(StorageTransaction::with_options(options));
+        tx.run(dataset.push_data(&json!({ "a": 1 }))).await.unwrap();
         let err = tx.commit().await.unwrap_err();
         assert_eq!(err.to_string(), "Committing the storage transaction timed out after 0.02 seconds.");
     }
@@ -837,15 +955,18 @@ mod tests {
         let s = KeyValueStore::from_backend("test", None, Arc::new(LoggingStore { name: "s", log: log.clone() }));
         let t = KeyValueStore::from_backend("test", None, Arc::new(LoggingStore { name: "t", log: log.clone() }));
 
-        let tx = StorageTransaction::new();
-        tx.push_data(&a, &json!({ "n": 1 })).unwrap();
-        tx.set_value(&s, "X", &1).unwrap();
-        tx.push_data(&b, &json!({ "n": 2 })).unwrap();
-        tx.set_value(&t, "Y", &1).unwrap();
-        tx.push_data(&a, &json!([{ "n": 3 }, { "n": 4 }])).unwrap();
-        tx.set_value(&s, "Z", &1).unwrap();
-        tx.set_value(&s, "X", &2).unwrap();
-        tx.delete_value(&t, "Y").unwrap();
+        let tx = Arc::new(StorageTransaction::new());
+        tx.run(async {
+            a.push_data(&json!({ "n": 1 })).await.unwrap();
+            s.set_value("X", &1).await.unwrap();
+            b.push_data(&json!({ "n": 2 })).await.unwrap();
+            t.set_value("Y", &1).await.unwrap();
+            a.push_data(&json!([{ "n": 3 }, { "n": 4 }])).await.unwrap();
+            s.set_value("Z", &1).await.unwrap();
+            s.set_value("X", &2).await.unwrap();
+            t.delete_value("Y").await.unwrap();
+        })
+        .await;
         tx.commit().await.unwrap();
 
         assert_eq!(

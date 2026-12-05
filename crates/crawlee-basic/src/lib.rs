@@ -22,9 +22,7 @@ pub mod timeout;
 pub use crate::autoscaling::{
     ConcurrencyGovernor, ConcurrencyOptions, ConcurrencySystem, LoadSignal, LoadSignalStartContext, LoadSignalsOptions,
 };
-pub use crate::context::{
-    BasicContext, CleanupFailure, ContextDataset, ContextKeyValueStore, CrawlingContext, ErrorSnapshotSource,
-};
+pub use crate::context::{BasicContext, CleanupFailure, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
     BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, HttpUrlListFetcher,
     SetStatusMessageOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode, StorageWritePolicy,

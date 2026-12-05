@@ -186,7 +186,7 @@ async fn html_crawl_follows_same_hostname_links() {
         .max_request_retries(1)
         .request_handler(|ctx: HtmlContext| async move {
             let title = ctx.with_html(|doc| doc.title()).await?;
-            ctx.push_data(&json!({ "path": ctx.url().path(), "query": ctx.url().query(), "title": title, "depth": ctx.request().crawl_depth() }))?;
+            ctx.push_data(&json!({ "path": ctx.url().path(), "query": ctx.url().query(), "title": title, "depth": ctx.request().crawl_depth() })).await?;
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
         })
@@ -415,11 +415,11 @@ async fn blocked_unsupported_and_error_statuses() {
         .services(Services::in_memory())
         .max_request_retries(2)
         .request_handler(|ctx: HttpContext| async move {
-            ctx.push_data(&json!({ "path": ctx.url().path(), "status": ctx.status().as_u16() }))?;
+            ctx.push_data(&json!({ "path": ctx.url().path(), "status": ctx.status().as_u16() })).await?;
             Ok(())
         })
         .failed_request_handler(|ctx: crawlee_basic::BasicContext, _e: Arc<anyhow::Error>| async move {
-            ctx.push_data(&json!({ "failed": ctx.request().url, "errors": ctx.request().error_messages }))?;
+            ctx.push_data(&json!({ "failed": ctx.request().url, "errors": ctx.request().error_messages })).await?;
             Ok(())
         })
         .build()
@@ -480,11 +480,11 @@ async fn typed_json_legacy_charsets_and_cookies() {
             if ctx.content_type().is_json() {
                 let listing: Listing = ctx.json()?.expect("a JSON response");
                 for item in listing.items {
-                    ctx.push_data(&json!({ "id": item.id, "name": item.name }))?;
+                    ctx.push_data(&json!({ "id": item.id, "name": item.name })).await?;
                 }
             } else {
                 let title = ctx.with_html(|doc| doc.title()).await?;
-                ctx.push_data(&json!({ "title": title }))?;
+                ctx.push_data(&json!({ "title": title })).await?;
             }
             Ok(())
         })
@@ -516,7 +516,8 @@ async fn bodies_of_other_types_are_transcoded_to_utf8_unless_node_reads_their_en
                 "body": ctx.body().to_vec(),
                 "charset": ctx.content_type().charset,
                 "text": ctx.text(),
-            }))?;
+            }))
+            .await?;
             Ok(())
         })
         .build()
@@ -671,7 +672,8 @@ async fn file_download_streams_files() {
                 "size": size,
                 "streamed": chunks > 0,
                 "digest": digest,
-            }))?;
+            }))
+            .await?;
             Ok(())
         })
         .build()
@@ -709,7 +711,7 @@ async fn dom_crawler_with_the_scraper_parser() {
             let title = ctx.query_selector_one("title", None, |title| title.text()).await?;
             let links = ctx.query_selector_all("a[href]", None, |links| links.len()).await.unwrap_or(0);
             let missing = ctx.query_selector_all("article", None, |found| found.len()).await.unwrap_err();
-            ctx.push_data(&json!({ "title": title, "links": links, "missing": missing.to_string() }))?;
+            ctx.push_data(&json!({ "title": title, "links": links, "missing": missing.to_string() })).await?;
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
         })
@@ -778,7 +780,7 @@ async fn dom_crawler_with_a_parser_of_its_own() {
             let missing = ctx.query_selector_one("<article", Some(Duration::from_millis(200)), |_| ()).await;
             assert!(missing.is_err());
             assert!(started.elapsed() >= Duration::from_millis(200), "a mutable parser waits for its selectors");
-            ctx.push_data(&json!({ "anchors": anchors, "links": links.len() }))?;
+            ctx.push_data(&json!({ "anchors": anchors, "links": links.len() })).await?;
             Ok(())
         })
         .build()
@@ -797,7 +799,7 @@ async fn json_is_none_for_other_types() {
         .services(Services::in_memory())
         .request_handler(|ctx: HttpContext| async move {
             let parsed = ctx.json::<Value>()?;
-            ctx.push_data(&json!({ "type": ctx.content_type().mime, "parsed": parsed.is_some() }))?;
+            ctx.push_data(&json!({ "type": ctx.content_type().mime, "parsed": parsed.is_some() })).await?;
             Ok(())
         })
         .build()

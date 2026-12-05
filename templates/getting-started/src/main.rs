@@ -30,7 +30,7 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("Title of {} is '{title}'", ctx.url());
 
             // Save results as JSON to ./storage/datasets/default
-            ctx.push_data(&serde_json::json!({ "title": title, "url": ctx.url().as_str() }))?;
+            ctx.push_data(&serde_json::json!({ "title": title, "url": ctx.url().as_str() })).await?;
 
             // Follow the links on the page that stay on the same hostname.
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;

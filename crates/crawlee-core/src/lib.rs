@@ -40,8 +40,9 @@ pub use crate::storage::request_queue::{
 pub use crate::storage::spilling::{SpillingOptions, SpillingRequestQueueBackend};
 pub use crate::system_info::SystemInfo;
 pub use crate::transaction::{
-    EnqueuedUrl, KeyValueChange, StorageTransaction, StorageWriteMode, StorageWritePolicy, TransactionDatasetItem,
-    TransactionState, TransactionView,
+    EnqueuedUrl, KeyValueChange, StorageTransaction, StorageTransactionOptions, StorageWriteMode, StorageWritePolicy,
+    TransactionDatasetItem, TransactionState, TransactionView, active_storage_transaction, current_storage_transaction,
+    with_direct_storage_access, with_storage_transaction,
 };
 
 pub use crawlee_utils::EnqueueStrategy;

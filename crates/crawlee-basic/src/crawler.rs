@@ -17,7 +17,7 @@ use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
     Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, PacingScope, PacingSignal,
     PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
-    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier,
+    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier, StorageTransaction, StorageTransactionOptions,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -244,9 +244,8 @@ pub enum TransactionalStorage {
     /// retry does not write twice (`true`, the default). The policy says when the requests it
     /// adds are added: right away, or with the other writes.
     Enabled(StorageWritePolicy),
-    /// Applied whatever the outcome (`false`): a failing handler keeps what it wrote. The writes
-    /// are made when the attempt ends rather than when they are called for, as the context's
-    /// write methods are synchronous; requests are added right away.
+    /// Applied as they are made, whatever the outcome (`false`): a failing handler keeps what it
+    /// wrote, and a write that fails fails at the call.
     Disabled,
 }
 
@@ -273,9 +272,12 @@ impl TransactionalStorage {
         matches!(self, TransactionalStorage::Enabled(_))
     }
 
-    /// Whether the requests handlers add wait for the commit.
-    pub fn defers_requests(&self) -> bool {
-        matches!(self, TransactionalStorage::Enabled(StorageWritePolicy { request_queue: StorageWriteMode::Deferred }))
+    /// The write policy of the requests' transactions; `None` when disabled.
+    pub fn policy(&self) -> Option<StorageWritePolicy> {
+        match self {
+            TransactionalStorage::Enabled(policy) => Some(*policy),
+            TransactionalStorage::Disabled => None,
+        }
     }
 }
 
@@ -476,7 +478,7 @@ struct Inner<P: Middleware<BasicContext>> {
 /// # async fn run() -> anyhow::Result<()> {
 /// let crawler = BasicCrawler::builder()
 ///     .request_handler(|ctx: BasicContext| async move {
-///         ctx.push_data(&serde_json::json!({ "url": ctx.request().url }))?;
+///         ctx.push_data(&serde_json::json!({ "url": ctx.request().url })).await?;
 ///         Ok(())
 ///     })
 ///     .build()?;
@@ -965,7 +967,6 @@ where
                     max_requests_per_crawl: inner.options.max_requests_per_crawl,
                     on_skipped_request: inner.on_skipped_request.clone(),
                     user_data_validator: inner.handler.user_data_validator(),
-                    transactional_storage: inner.options.transactional_storage,
                     requests_added: Notify::new(),
                     state_key: format!("{CRAWLEE_STATE_KEY}_{}", inner.identity.id),
                     in_flight: AtomicUsize::new(0),
@@ -1008,7 +1009,7 @@ where
     {
         let shared = self.shared().await?;
         let requests: Vec<Request> = requests.into_iter().map(Into::into).collect();
-        Ok(shared.add_requests_filtered(requests, &options.into(), None).await?)
+        Ok(shared.add_requests_filtered(requests, &options.into()).await?)
     }
 
     /// What the crawler records its requests in (`statistics`).
@@ -1242,8 +1243,8 @@ where
         Ok(self.shared().await?.request_manager.clone())
     }
 
-    /// Pushes `data` to the default dataset, right away (`crawler.pushData()`); inside a handler,
-    /// [`BasicContext::push_data`] is part of the request's transaction instead.
+    /// Pushes `data` to the default dataset (`crawler.pushData()`). Called while a request is
+    /// handled, it is part of the request's transaction, as every dataset write there is.
     pub async fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
         Ok(self.default_dataset().await?.push_data(data).await?)
     }
@@ -1879,8 +1880,14 @@ where
             Ok(session) => session,
             Err(err) => return self.handle_request_failure(&shared, None, request, err).await,
         };
-        let scope = RequestScope::new(shared.clone(), Some(session.clone()));
-        scope.transaction.set_commit_timeout(internal_timeout);
+        // The attempt runs in a storage transaction of its own (`runInStorageTransaction`).
+        let transaction = self.inner.options.transactional_storage.policy().map(|policy| {
+            Arc::new(StorageTransaction::with_options(StorageTransactionOptions {
+                policy,
+                commit_timeout: Some(internal_timeout),
+            }))
+        });
+        let scope = RequestScope::new(shared.clone(), Some(session.clone()), transaction.clone());
         // Fallback in case the handler leaks its context into a task that outlives it.
         let snapshot = request.clone();
 
@@ -1893,7 +1900,8 @@ where
         // `crawlee.crawler.handleRequest`, from the end of the navigation to marking the request
         // handled, as `handleRequest` is the consumer of the context pipeline in JS.
         let mut handle_span = OnceLock::new();
-        let attempt = self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()), &handle_span);
+        let attempt = scope
+            .in_transaction(self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()), &handle_span));
         let mut result = match scope.timeouts.window(request_timeout).run(attempt).await {
             Some(result) => result,
             None => Err(anyhow::anyhow!(
@@ -1905,10 +1913,13 @@ where
         // The request timeout does not cut the commit of a handler that succeeded short: it has
         // the commit timeout of its own, as in JS.
         let in_handle_span = handle_span.get().cloned().unwrap_or_else(tracing::Span::none);
-        if result.is_ok() {
-            result = scope.transaction.commit().instrument(in_handle_span.clone()).await;
-        } else {
-            self.end_failed_transaction(&scope).await;
+        if let Some(transaction) = &transaction {
+            if result.is_ok() {
+                result = transaction.commit().instrument(in_handle_span.clone()).await;
+            }
+            // Before the error handlers run, so that they write to the storages right away. A
+            // no-op after a commit.
+            transaction.rollback();
         }
         let mut request = scope.take_returned().unwrap_or(snapshot);
 
@@ -1952,16 +1963,6 @@ where
         // pipeline in Crawlee for JS. A failing one is critical, and takes over the outcome.
         scope.run_deferred_cleanups().await?;
         outcome
-    }
-
-    /// Ends the transaction of a failed attempt: rolled back, or with transactional storage
-    /// disabled, committed, as the writes would have been applied as they were made.
-    async fn end_failed_transaction(&self, scope: &RequestScope) {
-        if self.inner.options.transactional_storage.is_enabled() {
-            scope.transaction.rollback();
-        } else if let Err(error) = scope.transaction.commit().await {
-            tracing::warn!("Failed to apply the storage writes of a failed request: {error:#}");
-        }
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -2297,24 +2298,17 @@ where
         request: &mut Request,
         error: Arc<anyhow::Error>,
     ) -> anyhow::Result<()> {
+        // In the attempt's transaction, rolled back by now: the handler's writes are made right
+        // away, as the error handlers run after the rollback in JS.
         let scope = RequestScope::for_error_handler(shared.clone(), attempt);
-        scope.transaction.set_commit_timeout(self.internal_timeout());
-        let outcome = AssertUnwindSafe(handler.handle(BasicContext::new(request.clone(), scope.clone()), error))
-            .catch_unwind()
-            .await;
+        let handled = handler.handle(BasicContext::new(request.clone(), scope.clone()), error);
+        let outcome = scope.in_transaction(AssertUnwindSafe(handled).catch_unwind()).await;
         if let Some(returned) = scope.take_returned() {
             *request = returned;
         }
         let result = match outcome {
-            Ok(Ok(())) => scope.transaction.commit().await,
-            Ok(Err(err)) => {
-                self.end_failed_transaction(&scope).await;
-                Err(err)
-            }
-            Err(panic) => {
-                self.end_failed_transaction(&scope).await;
-                Err(panic_error(panic))
-            }
+            Ok(result) => result,
+            Err(panic) => Err(panic_error(panic)),
         };
         // Without an attempt, nothing else runs what the handler registered.
         if attempt.is_none() {
