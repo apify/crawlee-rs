@@ -2586,7 +2586,9 @@ async fn the_status_message_counts_the_total_and_can_go_to_a_callback() {
             ..Default::default()
         })
         .status_message_callback(move |status: crawlee_basic::StatusMessageInfo| {
-            log.lock().push(status.message);
+            log.lock().push(status.message.clone());
+            // As in JS, the callback can set the message on the crawler it gets.
+            status.crawler.set_status_message(status.message, Default::default());
             std::future::ready(())
         })
         .request_handler(|_ctx: BasicContext| async move {

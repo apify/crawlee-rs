@@ -325,13 +325,35 @@ impl std::fmt::Debug for TaskLoopOptions {
 }
 
 /// What a [`StatusMessageCallback`] gets (`statusMessageCallback` of Crawlee for JS).
-#[derive(Clone, Debug)]
-pub struct StatusMessageInfo {
+pub struct StatusMessageInfo<P: Middleware<BasicContext> = Identity> {
+    /// The crawler, to call [`set_status_message`](BasicCrawler::set_status_message) on.
+    pub crawler: BasicCrawler<P>,
     /// The message the crawler would set.
     pub message: String,
     pub state: FinalStatistics,
     /// The statistics at the previous status message.
     pub previous_state: FinalStatistics,
+}
+
+impl<P: Middleware<BasicContext>> Clone for StatusMessageInfo<P> {
+    fn clone(&self) -> Self {
+        StatusMessageInfo {
+            crawler: self.crawler.clone(),
+            message: self.message.clone(),
+            state: self.state.clone(),
+            previous_state: self.previous_state.clone(),
+        }
+    }
+}
+
+impl<P: Middleware<BasicContext>> std::fmt::Debug for StatusMessageInfo<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusMessageInfo")
+            .field("message", &self.message)
+            .field("state", &self.state)
+            .field("previous_state", &self.previous_state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The file format of [`BasicCrawler::export_data`] (`'json' | 'csv'`).
@@ -352,7 +374,7 @@ pub struct SetStatusMessageOptions {
 
 /// Called instead of [`BasicCrawler::set_status_message`] every
 /// [`status_message_interval`](CrawlerOptions::status_message_interval).
-pub type StatusMessageCallback = Arc<dyn Fn(StatusMessageInfo) -> BoxFuture<()> + Send + Sync>;
+pub type StatusMessageCallback<P = Identity> = Arc<dyn Fn(StatusMessageInfo<P>) -> BoxFuture<()> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -405,7 +427,7 @@ struct Inner<P: Middleware<BasicContext>> {
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
-    status_message_callback: Option<StatusMessageCallback>,
+    status_message_callback: Option<StatusMessageCallback<P>>,
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
     /// The explicit id, or the instantiation index; held until the crawler is dropped.
@@ -489,7 +511,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
-    status_message_callback: Option<StatusMessageCallback>,
+    status_message_callback: Option<StatusMessageCallback<P>>,
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
     services: Option<Services>,
@@ -572,7 +594,7 @@ where
     /// status message (`statusMessageCallback`).
     pub fn status_message_callback<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(StatusMessageInfo) -> Fut + Send + Sync + 'static,
+        F: Fn(StatusMessageInfo<P>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         self.status_message_callback = Some(Arc::new(move |info| Box::pin(callback(info))));
@@ -1202,7 +1224,9 @@ where
                 };
                 let previous_state = std::mem::replace(&mut previous, state.clone());
                 match &crawler.inner.status_message_callback {
-                    Some(callback) => callback(StatusMessageInfo { message, state, previous_state }).await,
+                    Some(callback) => {
+                        callback(StatusMessageInfo { crawler: crawler.clone(), message, state, previous_state }).await
+                    }
                     None => crawler.set_status_message(message, SetStatusMessageOptions::default()),
                 }
             }
