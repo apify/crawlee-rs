@@ -12,6 +12,7 @@ pub mod extract;
 pub mod file_download;
 pub mod html;
 pub mod http;
+mod inspect;
 mod mime_types;
 pub mod selector;
 

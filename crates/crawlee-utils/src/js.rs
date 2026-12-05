@@ -21,6 +21,29 @@ pub(crate) fn number(text: &str) -> Option<f64> {
     if digits.starts_with(|c: char| c.is_ascii_digit() || c == '.') { text.parse().ok() } else { None }
 }
 
+/// `String(n)` of JavaScript: the shortest digits that read back as `n`, in exponent form from
+/// 1e21 up and below 1e-6.
+pub fn number_to_string(n: f64) -> String {
+    if n.is_nan() {
+        return "NaN".to_owned();
+    }
+    if n.is_infinite() {
+        return if n > 0.0 { "Infinity" } else { "-Infinity" }.to_owned();
+    }
+    if n == 0.0 {
+        return "0".to_owned();
+    }
+    let magnitude = n.abs();
+    if (1e-6..1e21).contains(&magnitude) {
+        return format!("{n}");
+    }
+    let formatted = format!("{n:e}");
+    match formatted.split_once('e') {
+        Some((mantissa, exponent)) if !exponent.starts_with('-') => format!("{mantissa}e+{exponent}"),
+        _ => formatted,
+    }
+}
+
 /// Whether `c` is whitespace for JavaScript's `\s` and `String.prototype.trim`: Unicode
 /// `White_Space` and the byte order mark, which Rust's `char::is_whitespace` leaves out.
 pub fn is_whitespace(c: char) -> bool {
@@ -184,6 +207,23 @@ pub fn regex(source: &str, case_insensitive: bool) -> fancy_regex::Regex {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn numbers_are_written_as_javascript_writes_them() {
+        for (n, text) in [
+            (5.0, "5"),
+            (-0.0, "0"),
+            (1.5, "1.5"),
+            (1e20, "100000000000000000000"),
+            (1e21, "1e+21"),
+            (1.5e-7, "1.5e-7"),
+            (0.000001, "0.000001"),
+            (12345678901234567890.0, "12345678901234567000"),
+            (-2.5e30, "-2.5e+30"),
+        ] {
+            assert_eq!(number_to_string(n), text);
+        }
+    }
+
     use super::*;
 
     #[test]

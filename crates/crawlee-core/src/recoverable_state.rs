@@ -334,7 +334,9 @@ impl<S: PersistedState> RecoverableState<S> {
     pub async fn reset_store(&self) -> StorageResult<()> {
         if self.inner.listener.lock().is_some() {
             return Err(StorageError::InvalidArgument(format!(
-                "Cannot clear the state persisted under key '{}' while it is still being persisted; call teardown() first",
+                "Cannot clear the state persisted under key '{}' while it is still being persisted periodically - the \
+                 next PERSIST_STATE event would write it straight back. Use reset() to reset the state itself, or \
+                 teardown() before clearing the record.",
                 self.inner.key
             )));
         }

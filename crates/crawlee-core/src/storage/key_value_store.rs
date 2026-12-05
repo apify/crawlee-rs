@@ -96,19 +96,45 @@ impl std::fmt::Debug for KeyValueStore {
     }
 }
 
-/// Checks a key against the rules shared with the Apify platform: 1 to 256 characters out of
-/// `a-zA-Z0-9!-_.'()`.
+/// Checks the key of a write against the rules shared with the Apify platform: 1 to 256
+/// characters out of `a-zA-Z0-9!-_.'()`. The message is that of JS.
 pub fn validate_key(key: &str) -> StorageResult<()> {
     let valid = !key.is_empty()
         && key.len() <= 256
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b"!-_.'()".contains(&b));
     if valid {
-        Ok(())
-    } else {
-        Err(StorageError::InvalidArgument(format!(
-            "The key '{key}' must be at most 256 characters long and only contain the following characters: a-zA-Z0-9!-_.'()"
-        )))
+        return Ok(());
     }
+    let invalid = format!(
+        "The \"key\" argument must be at most 256 characters long and only contain the following characters: \
+         a-zA-Z0-9!-_.'(), got `{}`",
+        received(key)
+    );
+    Err(StorageError::InvalidArgument(match key.is_empty() {
+        true => format!("{EMPTY_KEY}\n{invalid}"),
+        false => invalid,
+    }))
+}
+
+const EMPTY_KEY: &str = "Too small: expected string to have >=1 characters, got `''`";
+
+/// Checks the key of a read, which only has to be a non-empty string in JS.
+fn validate_read_key(key: &str) -> StorageResult<()> {
+    if key.is_empty() { Err(StorageError::InvalidArgument(EMPTY_KEY.to_owned())) } else { Ok(()) }
+}
+
+/// How `@apify/validations` writes a rejected string: `''` when empty, cut after 200 characters.
+fn received(value: &str) -> String {
+    const MAX: usize = 200;
+    if value.is_empty() {
+        return "''".to_owned();
+    }
+    let units: Vec<u16> = value.encode_utf16().collect();
+    if units.len() <= MAX {
+        return value.to_owned();
+    }
+    let kept = String::from_utf16_lossy(&units[..MAX]);
+    format!("{kept}… ({} more characters)", units.len() - MAX)
 }
 
 /// A record value serialized for storage.
@@ -416,6 +442,7 @@ impl KeyValueStore {
     }
 
     async fn read_record(&self, key: &str) -> StorageResult<Option<KeyValueStoreRecord>> {
+        validate_read_key(key)?;
         self.counters.read.fetch_add(1, Ordering::Relaxed);
         self.backend.get_value(key).await
     }
@@ -481,11 +508,11 @@ impl KeyValueStore {
     }
 
     pub async fn record_exists(&self, key: &str) -> StorageResult<bool> {
+        validate_read_key(key)?;
         self.backend.record_exists(key).await
     }
 
     pub async fn get_public_url(&self, key: &str) -> StorageResult<Option<String>> {
-        validate_key(key)?;
         self.backend.get_public_url(key).await
     }
 
@@ -574,6 +601,23 @@ impl KeyValueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_are_rejected_with_the_messages_of_js() {
+        let message = |key: &str| match validate_key(key).unwrap_err() {
+            StorageError::InvalidArgument(message) => message,
+            other => panic!("{other}"),
+        };
+        let rules = "The \"key\" argument must be at most 256 characters long and only contain the following \
+                     characters: a-zA-Z0-9!-_.'()";
+        assert_eq!(message("bad key"), format!("{rules}, got `bad key`"));
+        assert_eq!(message(&"x".repeat(300)), format!("{rules}, got `{}… (100 more characters)`", "x".repeat(200)));
+        assert_eq!(
+            message(""),
+            format!("Too small: expected string to have >=1 characters, got `''`\n{rules}, got `''`")
+        );
+        assert!(validate_read_key("").is_err() && validate_read_key("any key").is_ok());
+    }
     use crate::storage::backend::StorageIdentifier;
 
     #[tokio::test]
