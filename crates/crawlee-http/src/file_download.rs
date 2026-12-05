@@ -146,7 +146,7 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
 ///         while let Some(chunk) = ctx.chunk().await? {
 ///             size += chunk.len();
 ///         }
-///         ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "size": size }))?;
+///         ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "size": size })).await?;
 ///         Ok(())
 ///     })
 ///     .build()?;

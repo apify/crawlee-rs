@@ -19,6 +19,7 @@ use super::backend::{
 use crate::errors::{StorageError, StorageResult};
 use crate::services::CacheLink;
 use crate::storage::key_value_store::KeyValueStore;
+use crate::transaction::{active_storage_transaction, reject_operation_in_transaction};
 
 /// Page size of the dataset iterators and exports.
 pub const DATASET_ITERATORS_DEFAULT_LIMIT: usize = 10_000;
@@ -120,9 +121,15 @@ impl Dataset {
         }
     }
 
-    /// Appends one object, or every object of an array.
+    /// Appends one object, or every object of an array. Within a storage transaction, the items
+    /// are journaled (serialized now) and pushed when it commits.
     pub async fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> StorageResult<()> {
-        self.push_items(serialize_items(data)?).await
+        let transaction = active_storage_transaction();
+        let items = serialize_items(data)?;
+        match transaction {
+            Some(transaction) => transaction.record_dataset_items(self, items),
+            None => self.push_items(items).await,
+        }
     }
 
     /// Appends already-serialized items.
@@ -131,7 +138,56 @@ impl Dataset {
         self.backend.push_data(items).await
     }
 
+    /// A page of items. Within a storage transaction, the items it pushed follow the stored ones
+    /// (newest first with `desc`), `offset` and `limit` applying across both; they are not shaped
+    /// by `fields`, `unwind` or `clean`.
     pub async fn get_data<T: DeserializeOwned>(&self, options: DatasetListOptions) -> StorageResult<DatasetPage<T>> {
+        let buffered = active_storage_transaction().map(|transaction| transaction.buffered_items(self));
+        let buffered: Vec<T> = match buffered {
+            Some(items) if !items.is_empty() => {
+                items.iter().map(|item| js::from_json(item.get())).collect::<Result<_, _>>()?
+            }
+            _ => return self.read_page(options).await,
+        };
+        let (offset, limit, desc) = (options.offset, options.limit, options.desc);
+        if !desc {
+            let mut page: DatasetPage<T> = self.read_page(options).await?;
+            // The pushed items come after the stored ones.
+            let start = offset.saturating_sub(page.total).min(buffered.len());
+            let end = limit.map_or(buffered.len(), |limit| (offset + limit).saturating_sub(page.total));
+            let end = end.clamp(start, buffered.len());
+            let total = page.total + buffered.len();
+            page.items.extend(buffered.into_iter().skip(start).take(end - start));
+            return Ok(DatasetPage {
+                total,
+                offset,
+                count: page.items.len(),
+                limit: limit.or(page.limit),
+                desc,
+                items: page.items,
+            });
+        }
+        // Newest first: the pushed items, reversed, then the stored ones.
+        let pushed = buffered.len();
+        let mut items: Vec<T> = buffered.into_iter().rev().skip(offset).collect();
+        if let Some(limit) = limit {
+            items.truncate(limit);
+        }
+        let needed = limit.map(|limit| limit - items.len());
+        if needed == Some(0) {
+            let stored = usize::try_from(self.get_info().await?.item_count).unwrap_or(usize::MAX);
+            return Ok(DatasetPage { total: stored + pushed, offset, count: items.len(), limit, desc, items });
+        }
+        let page: DatasetPage<T> = self
+            .read_page(DatasetListOptions { offset: offset.saturating_sub(pushed), limit: needed, ..options })
+            .await?;
+        let total = page.total + pushed;
+        items.extend(page.items);
+        Ok(DatasetPage { total, offset, count: items.len(), limit: limit.or(page.limit), desc, items })
+    }
+
+    /// A page of the stored items.
+    async fn read_page<T: DeserializeOwned>(&self, options: DatasetListOptions) -> StorageResult<DatasetPage<T>> {
         self.counters.read.fetch_add(1, Ordering::Relaxed);
         let page = self.backend.get_data(options).await?;
         let items = page.items.iter().map(|item| js::from_json(item.get())).collect::<Result<Vec<T>, _>>()?;
@@ -304,8 +360,9 @@ impl Dataset {
         self.export_to(key, store, options, "text/csv").await
     }
 
-    /// Removes every item, keeping the dataset.
+    /// Removes every item, keeping the dataset. Fails within a storage transaction.
     pub async fn purge(&self) -> StorageResult<()> {
+        reject_operation_in_transaction("Dataset::purge()", None)?;
         self.backend.purge().await
     }
 
@@ -313,7 +370,9 @@ impl Dataset {
         self.backend.get_metadata().await
     }
 
+    /// Removes the dataset. Fails within a storage transaction.
     pub async fn drop_storage(self) -> StorageResult<()> {
+        reject_operation_in_transaction("Dataset::drop_storage()", None)?;
         self.backend.drop_storage().await?;
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
         Ok(())

@@ -21,6 +21,7 @@ use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
 use crate::storage::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
+use crate::transaction::reject_operation_in_transaction;
 use serde_json::Value;
 
 /// Source and sink of requests for a crawler (`IRequestManager`): a [`RequestLoader`] that also
@@ -603,8 +604,9 @@ impl RequestQueue {
     }
 
     /// Removes every request, and forgets what this client cached about them, so the queue behaves
-    /// as if freshly opened.
+    /// as if freshly opened. Fails within a storage transaction.
     pub async fn purge(&self) -> StorageResult<()> {
+        reject_operation_in_transaction("RequestQueue::purge()", None)?;
         self.backend.purge().await?;
         self.added.lock().clear();
         self.in_progress_batches.reset();
@@ -674,8 +676,9 @@ impl RequestQueue {
         self.added.lock().insert(unique_key, CachedRequest { handled, forefront });
     }
 
-    /// Removes the queue from its storage (`drop`).
+    /// Removes the queue from its storage (`drop`). Fails within a storage transaction.
     pub async fn drop_storage(&self) -> StorageResult<()> {
+        reject_operation_in_transaction("RequestQueue::drop_storage()", None)?;
         self.added.lock().clear();
         self.backend.drop_storage().await?;
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
@@ -683,9 +686,16 @@ impl RequestQueue {
     }
 }
 
+/// Why the queue operations the crawler processes requests with fail within a storage
+/// transaction.
+const BOOKKEEPING: &str =
+    "it is part of the crawler request-processing bookkeeping, which a transaction must not affect.";
+
 #[async_trait]
 impl RequestLoader for RequestQueue {
+    /// Fails within a storage transaction.
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        reject_operation_in_transaction("RequestQueue::fetch_next_request()", Some(BOOKKEEPING))?;
         if self.paused_for_migration.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -693,7 +703,9 @@ impl RequestLoader for RequestQueue {
         self.backend.fetch_next_request().await
     }
 
+    /// Fails within a storage transaction.
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
+        reject_operation_in_transaction("RequestQueue::mark_request_as_handled()", Some(BOOKKEEPING))?;
         let previous = request.handled_at.clone();
         if request.handled_at.is_none() {
             request.handled_at = Some(crate::now_iso());
@@ -785,6 +797,7 @@ impl RequestManager for RequestQueue {
         request: &Request,
         forefront: bool,
     ) -> StorageResult<Option<RequestQueueOperationInfo>> {
+        reject_operation_in_transaction("RequestQueue::reclaim_request()", Some(BOOKKEEPING))?;
         self.count_write();
         let Some(info) = self.backend.reclaim_request(request, forefront).await? else { return Ok(None) };
         self.cache_request(&request.unique_key, info.was_already_handled, forefront);

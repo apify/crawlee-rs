@@ -15,9 +15,8 @@ use serde::de::DeserializeOwned;
 use tokio::sync::Notify;
 
 use crawlee_core::request::crypto_random_object_id;
-use crawlee_core::storage::backend::{DatasetListOptions, StorageIdentifier};
+use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
-use crawlee_core::storage::dataset::DatasetPage;
 use crawlee_core::{
     Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services, StorageRef,
     StorageTransaction,
@@ -48,8 +47,6 @@ pub struct CrawlerShared {
     pub(crate) on_skipped_request: Option<SkippedRequestCallback>,
     /// Checks the `user_data` of the requests being added (typed routes).
     pub(crate) user_data_validator: Option<crate::handler::UserDataValidator>,
-    /// `transactionalStorage`.
-    pub(crate) transactional_storage: crate::crawler::TransactionalStorage,
     /// Woken when requests are added, so an idle crawler picks them up immediately.
     pub requests_added: Notify,
     /// Key of [`BasicContext::use_state`]: `CRAWLEE_STATE_{id}`.
@@ -165,7 +162,9 @@ impl Drop for InFlight {
 pub struct RequestScope {
     pub(crate) shared: Arc<CrawlerShared>,
     pub(crate) session: Option<Arc<Session>>,
-    pub(crate) transaction: StorageTransaction,
+    /// The attempt's storage transaction; `None` with transactional storage disabled. The error
+    /// handlers of the attempt get it rolled back, so their writes are made right away.
+    pub(crate) transaction: Option<Arc<StorageTransaction>>,
     /// The context hands its request back here when it is dropped.
     returned: Mutex<Option<Request>>,
     /// Extensions of the request's timeouts (`extend_timeout`).
@@ -219,11 +218,15 @@ impl DeferredCleanups {
 struct UnpersistedState(Mutex<HashMap<TypeId, Box<dyn Any + Send + Sync>>>);
 
 impl RequestScope {
-    pub(crate) fn new(shared: Arc<CrawlerShared>, session: Option<Arc<Session>>) -> Arc<Self> {
+    pub(crate) fn new(
+        shared: Arc<CrawlerShared>,
+        session: Option<Arc<Session>>,
+        transaction: Option<Arc<StorageTransaction>>,
+    ) -> Arc<Self> {
         Arc::new(RequestScope {
             shared,
             session,
-            transaction: StorageTransaction::new(),
+            transaction,
             returned: Mutex::new(None),
             timeouts: Arc::default(),
             unpersisted_state: Arc::default(),
@@ -234,12 +237,13 @@ impl RequestScope {
     }
 
     /// The scope of an error handler of the attempt of `attempt` (or of an attempt that failed
-    /// before it had a scope): the attempt's session and data, with a transaction of its own.
+    /// before it had a scope): the attempt's session, data and transaction, which is closed by
+    /// then.
     pub(crate) fn for_error_handler(shared: Arc<CrawlerShared>, attempt: Option<&RequestScope>) -> Arc<Self> {
         Arc::new(RequestScope {
             shared,
             session: attempt.and_then(|attempt| attempt.session.clone()),
-            transaction: StorageTransaction::new(),
+            transaction: attempt.and_then(|attempt| attempt.transaction.clone()),
             returned: Mutex::new(None),
             timeouts: Arc::default(),
             unpersisted_state: attempt.map(|attempt| attempt.unpersisted_state.clone()).unwrap_or_default(),
@@ -262,6 +266,15 @@ impl RequestScope {
     pub(crate) fn take_returned(&self) -> Option<Request> {
         self.returned.lock().take()
     }
+
+    /// Runs `future` in the attempt's storage transaction, if any, as everything a handler calls
+    /// runs in it in JS: also when the context is used from a task the handler spawned.
+    pub(crate) async fn in_transaction<F: Future>(&self, future: F) -> F::Output {
+        match &self.transaction {
+            Some(transaction) => transaction.run(future).await,
+            None => future.await,
+        }
+    }
 }
 
 /// The context of `BasicCrawler` and the base of every other crawler's context.
@@ -270,8 +283,10 @@ impl RequestScope {
 /// dropped (the handler finished, failed or timed out) it hands the request back to the crawler,
 /// so changes a handler makes to it (for example to `user_data`) are kept for retries.
 ///
-/// Storage writes made through the context are part of the request's transaction: they are
-/// applied only if the handler succeeds.
+/// The request is handled in a storage transaction (unless
+/// [`transactional_storage`](crate::CrawlerOptions::transactional_storage) is off): the dataset and
+/// key-value store writes made while it runs are applied only if the handler succeeds. See
+/// [`crawlee_core::transaction`].
 pub struct BasicContext {
     request: Option<Request>,
     scope: Arc<RequestScope>,
@@ -435,16 +450,6 @@ impl BasicContext {
         self.session().and_then(|session| session.proxy_info())
     }
 
-    /// The crawler's default dataset.
-    pub fn dataset(&self) -> &Dataset {
-        &self.scope.shared.dataset
-    }
-
-    /// The crawler's default key-value store.
-    pub fn key_value_store(&self) -> &KeyValueStore {
-        &self.scope.shared.key_value_store
-    }
-
     pub fn services(&self) -> &Services {
         &self.scope.shared.services
     }
@@ -461,46 +466,40 @@ impl BasicContext {
         &self.scope.shared.request_manager
     }
 
-    /// The journal of this attempt's storage writes.
-    pub fn transaction(&self) -> &StorageTransaction {
-        &self.scope.transaction
+    /// Pushes one object, or each object of an array, to the crawler's default dataset
+    /// (`context.pushData(data)`). In the request's transaction, the items are pushed once the
+    /// handler succeeds.
+    pub async fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
+        Ok(self.scope.in_transaction(self.scope.shared.dataset.push_data(data)).await?)
     }
 
-    /// Appends one object (or each object of an array) to the default dataset once the handler
-    /// succeeds. The data is serialized immediately.
-    pub fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
-        self.scope.transaction.push_data(&self.scope.shared.dataset, data)?;
-        Ok(())
-    }
-
-    /// Like [`push_data`](Self::push_data), into another dataset.
-    pub fn push_data_to<T: Serialize + ?Sized>(&self, dataset: &Dataset, data: &T) -> anyhow::Result<()> {
-        self.scope.transaction.push_data(dataset, data)?;
-        Ok(())
+    /// Like [`push_data`](Self::push_data), to the dataset `dataset`
+    /// (`context.pushData(data, datasetIdOrName)`).
+    pub async fn push_data_to<T: Serialize + ?Sized>(
+        &self,
+        data: &T,
+        dataset: impl Into<StorageRef>,
+    ) -> anyhow::Result<()> {
+        let dataset = self.get_dataset(dataset).await?;
+        Ok(self.scope.in_transaction(dataset.push_data(data)).await?)
     }
 
     /// The dataset `id` (the crawler's own with [`StorageIdentifier::Default`]), opened through
-    /// the crawler's services, for a handler: its [`push_data`](ContextDataset::push_data) is part
-    /// of this attempt's transaction, and its reads see the attempt's own pushes, as reads of a
-    /// dataset within a transaction do in JS.
-    pub async fn get_dataset(&self, id: impl Into<StorageRef>) -> anyhow::Result<ContextDataset> {
-        let dataset = match id.into() {
+    /// the crawler's services (`context.getDataset()`).
+    pub async fn get_dataset(&self, id: impl Into<StorageRef>) -> anyhow::Result<Dataset> {
+        Ok(match id.into() {
             StorageRef::Identifier(StorageIdentifier::Default) => self.scope.shared.dataset.clone(),
             id => self.scope.shared.services.open_dataset(id).await?,
-        };
-        Ok(ContextDataset { dataset, scope: self.scope.clone() })
+        })
     }
 
     /// The key-value store `id` (the crawler's own with [`StorageIdentifier::Default`]), opened
-    /// through the crawler's services, as `getKeyValueStore()` hands it to a handler: its
-    /// [`set_value`](ContextKeyValueStore::set_value) is part of this attempt's transaction, and
-    /// its [`get_value`](ContextKeyValueStore::get_value) sees the attempt's own writes.
-    pub async fn get_key_value_store(&self, id: impl Into<StorageRef>) -> anyhow::Result<ContextKeyValueStore> {
-        let store = match id.into() {
+    /// through the crawler's services (`context.getKeyValueStore()`).
+    pub async fn get_key_value_store(&self, id: impl Into<StorageRef>) -> anyhow::Result<KeyValueStore> {
+        Ok(match id.into() {
             StorageRef::Identifier(StorageIdentifier::Default) => self.scope.shared.key_value_store.clone(),
             id => self.scope.shared.services.open_key_value_store(id).await?,
-        };
-        Ok(ContextKeyValueStore { store, scope: self.scope.clone() })
+        })
     }
 
     /// Runs `callback` once the commit of this attempt's storage writes was attempted
@@ -513,14 +512,14 @@ impl BasicContext {
         F: FnOnce(Option<Arc<anyhow::Error>>) -> Fut + Send + 'static,
         Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
     {
-        if !self.scope.shared.transactional_storage.is_enabled() {
+        let Some(transaction) = &self.scope.transaction else {
             anyhow::bail!(
                 "afterStorageCommit() needs an active storage transaction, and there is none. With \
                  `transactionalStorage: false` the request's writes are applied as they are made, so they throw at \
                  the call site instead of at commit time."
             );
-        }
-        self.scope.transaction.after_commit(callback)?;
+        };
+        transaction.after_commit(callback)?;
         Ok(())
     }
 
@@ -562,11 +561,7 @@ impl BasicContext {
                 request
             })
             .collect();
-        // A closed transaction (a handler still adding after its attempt ended) adds right away.
-        if self.scope.shared.transactional_storage.defers_requests() && self.scope.transaction.is_active() {
-            return self.scope.shared.defer_requests_filtered(requests, options, &self.scope.transaction).await;
-        }
-        self.scope.shared.add_requests_filtered(requests, options, Some(&self.scope.transaction)).await
+        self.scope.in_transaction(self.scope.shared.add_requests_filtered(requests, options)).await
     }
 
     /// State shared by every request of the crawl and saved with it, like `useState()` in JS.
@@ -650,92 +645,5 @@ impl CrawlingContext for BasicContext {
 
     fn basic_mut(&mut self) -> &mut BasicContext {
         self
-    }
-}
-
-/// A dataset as [`BasicContext::get_dataset`] hands it to a handler: reads see the attempt's own
-/// pushes, after the stored items, and pushes are part of its transaction.
-#[derive(Clone)]
-pub struct ContextDataset {
-    dataset: Dataset,
-    scope: Arc<RequestScope>,
-}
-
-impl std::fmt::Debug for ContextDataset {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ContextDataset").finish_non_exhaustive()
-    }
-}
-
-impl ContextDataset {
-    /// The dataset itself. Its own methods read and write right away, outside the attempt's
-    /// transaction.
-    pub fn dataset(&self) -> &Dataset {
-        &self.dataset
-    }
-
-    /// Appends one object (or each object of an array) once the attempt's transaction is
-    /// committed, as [`BasicContext::push_data`] does.
-    pub fn push_data<T: Serialize + ?Sized>(&self, data: &T) -> anyhow::Result<()> {
-        self.scope.transaction.push_data(&self.dataset, data)?;
-        Ok(())
-    }
-
-    /// A page of items, as [`Dataset::get_data`] reads it, with this attempt's pushes after the
-    /// stored items (see [`StorageTransaction::get_data`]).
-    pub async fn get_data<T: DeserializeOwned>(&self, options: DatasetListOptions) -> anyhow::Result<DatasetPage<T>> {
-        Ok(self.scope.transaction.get_data(&self.dataset, options).await?)
-    }
-}
-
-/// A key-value store as [`BasicContext::get_key_value_store`] hands it to a handler (the
-/// `getKeyValueStore()` of JS): reads see the attempt's own writes, and writes are part of its
-/// transaction.
-#[derive(Clone)]
-pub struct ContextKeyValueStore {
-    store: KeyValueStore,
-    scope: Arc<RequestScope>,
-}
-
-impl std::fmt::Debug for ContextKeyValueStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ContextKeyValueStore").finish_non_exhaustive()
-    }
-}
-
-impl ContextKeyValueStore {
-    /// The store itself (for its `id` and `name`, through `get_info`). Its own methods write
-    /// right away, outside the attempt's transaction.
-    pub fn store(&self) -> &KeyValueStore {
-        &self.store
-    }
-
-    /// A value, as [`KeyValueStore::get_value`] reads it, seeing this attempt's own writes.
-    pub async fn get_value<T: DeserializeOwned>(&self, key: &str) -> anyhow::Result<Option<T>> {
-        Ok(self.scope.transaction.get_value(&self.store, key).await?)
-    }
-
-    /// Stores a value as [`KeyValueStore::set_value`] does, when the attempt's transaction is
-    /// committed.
-    pub fn set_value<T: Serialize + ?Sized>(&self, key: &str, value: &T) -> anyhow::Result<()> {
-        self.scope.transaction.set_value(&self.store, key, value)?;
-        Ok(())
-    }
-
-    /// See [`KeyValueStore::get_auto_saved_value`].
-    pub async fn get_auto_saved_value<T>(
-        &self,
-        key: &str,
-        default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> anyhow::Result<Arc<crawlee_core::SerdeState<T>>>
-    where
-        T: Serialize + DeserializeOwned + Send + Sync + 'static,
-    {
-        Ok(self.store.get_auto_saved_value(key, default).await?)
-    }
-
-    /// See [`KeyValueStore::get_public_url`].
-    pub async fn get_public_url(&self, key: &str) -> anyhow::Result<Option<String>> {
-        Ok(self.store.get_public_url(key).await?)
     }
 }

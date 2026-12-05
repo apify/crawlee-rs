@@ -18,7 +18,7 @@ async fn main() -> anyhow::Result<()> {
         .request_handler(|ctx: HtmlContext| async move {
             // Parsed lazily, once, on the blocking thread pool.
             let title = ctx.with_html(|doc| doc.title()).await?;
-            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title }))?;
+            ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title })).await?;
             // Links are extracted by streaming the body, without a DOM.
             ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
             Ok(())
@@ -225,14 +225,19 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
   - The context owns its `Request` and hands it back to the crawler when dropped. Changes the
     handler (or `error_handler`) makes to the request are therefore kept for the retry, as in JS.
   - This works even when the handler times out or panics.
-- **Transactions.** Storage writes made through the context are journaled and applied only when
-  the handler succeeds, as with v4's default policy.
-  - Dataset items and key-value records are journaled. Requests are added to the queue right
-    away, as with v4's `writeThrough` queue policy.
+- **Transactions.** Each request is handled in a storage transaction, as with v4's default
+  policy: the dataset and key-value store writes made while it runs are journaled and applied only
+  when the handler succeeds, and reads in it see its own writes.
+  - The transaction is a tokio task-local, so it covers what the handler awaits, not the tasks it
+    spawns. `with_direct_storage_access` writes outside of it, and `with_storage_transaction` opens
+    one outside of a crawler.
+  - Requests are added to the queue right away, as with v4's `writeThrough` queue policy.
+  - Error handlers run after the rollback, so their writes are applied right away.
   - `after_storage_commit` callbacks run once the commit was attempted, with its error if it
     failed. The commit has a timeout of its own (the crawler's internal timeout), outside the
     request timeout.
-  - `.transactional_storage(false)` turns transactions off: a failed attempt keeps its writes.
+  - `.transactional_storage(false)` turns transactions off: writes are applied as they are made,
+    so a failed attempt keeps them.
     `StorageWritePolicy { request_queue: StorageWriteMode::Deferred }` adds the requests a handler
     enqueues only when it succeeds (v4's `deferred` policy).
   - Items are serialized once, when pushed, into `RawValue` bytes. There is no `structuredClone`

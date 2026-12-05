@@ -17,7 +17,7 @@ pub fn router(site_pattern: String) -> Router<HtmlContext> {
         let title = ctx.with_html(|doc| doc.select("title").map(|title| title.text())).await??;
         tracing::info!(url = ctx.url().as_str(), "{title}");
 
-        ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title }))?;
+        ctx.push_data(&serde_json::json!({ "url": ctx.url().as_str(), "title": title })).await?;
         Ok(())
     });
 

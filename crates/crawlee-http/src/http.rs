@@ -983,7 +983,7 @@ impl Middleware<BasicContext> for HttpPipeline {
 /// let crawler = HttpCrawler::builder()
 ///     .request_handler(|ctx: HttpContext| async move {
 ///         let repo: Repo = ctx.json()?.context("not JSON")?;
-///         ctx.push_data(&serde_json::json!({ "stars": repo.stargazers_count }))?;
+///         ctx.push_data(&serde_json::json!({ "stars": repo.stargazers_count })).await?;
 ///         Ok(())
 ///     })
 ///     .build()?;

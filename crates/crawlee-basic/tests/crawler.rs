@@ -35,7 +35,7 @@ async fn handles_every_request_once() {
             let log = log.clone();
             async move {
                 log.lock().push(ctx.request().url.clone());
-                ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                 Ok(())
             }
         })
@@ -306,7 +306,7 @@ async fn skip_request_marks_the_request_handled_without_retries_or_failures() {
                 if ctx.request().url.ends_with("/skip") {
                     return Err(ctx.skip_request(Some("not interesting")));
                 }
-                ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                 Ok(())
             }
         })
@@ -338,14 +338,14 @@ async fn retries_then_fails_and_rolls_back_writes() {
             let counter = counter.clone();
             async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                ctx.push_data(&json!({ "never": "committed" }))?;
+                ctx.push_data(&json!({ "never": "committed" })).await?;
                 anyhow::bail!("boom {}", ctx.request().retry_count)
             }
         })
         .failed_request_handler(move |ctx: BasicContext, error: Arc<anyhow::Error>| {
             let failed_slot = failed_slot.clone();
             async move {
-                ctx.push_data(&json!({ "failed": ctx.request().url, "error": error.to_string() }))?;
+                ctx.push_data(&json!({ "failed": ctx.request().url, "error": error.to_string() })).await?;
                 *failed_slot.lock() = Some(ctx.request().clone());
                 Ok(())
             }
@@ -378,7 +378,7 @@ async fn error_handler_changes_are_kept_for_the_retry() {
             if ctx.request().user_data.get("fixed").is_none() {
                 anyhow::bail!("needs fixing");
             }
-            ctx.push_data(&json!({ "ok": true }))?;
+            ctx.push_data(&json!({ "ok": true })).await?;
             Ok(())
         })
         .error_handler(|mut ctx: BasicContext, _error: Arc<anyhow::Error>| async move {
@@ -602,7 +602,7 @@ async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally
         .request_handler(|ctx: BasicContext| async move {
             let store = ctx.get_key_value_store(&StorageIdentifier::name("other")).await?;
             let attempt = ctx.request().retry_count;
-            store.set_value(&format!("attempt-{attempt}"), &attempt)?;
+            store.set_value(&format!("attempt-{attempt}"), &attempt).await?;
             // The attempt sees its own write before the commit.
             assert_eq!(store.get_value::<u32>(&format!("attempt-{attempt}")).await?, Some(attempt));
             if attempt == 0 {
@@ -726,7 +726,7 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
         .request_handler(move |ctx: BasicContext| {
             let calls = in_handler.clone();
             async move {
-                ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                 let url = ctx.request().url.clone();
                 ctx.after_storage_commit(move |error| async move {
                     calls.lock().push(format!("{url} committed: {}", error.is_none()));
@@ -928,7 +928,11 @@ async fn without_transactional_storage_a_failed_attempt_keeps_its_writes() {
         .max_request_retries(1)
         .transactional_storage(false)
         .request_handler(|ctx: BasicContext| async move {
-            ctx.push_data(&json!({ "attempt": ctx.request().retry_count }))?;
+            ctx.push_data(&json!({ "attempt": ctx.request().retry_count })).await?;
+            assert!(crawlee_core::current_storage_transaction().is_none());
+            let dataset = ctx.get_dataset(&StorageIdentifier::Default).await?;
+            let written = dataset.get_info().await?.item_count;
+            assert_eq!(written, u64::from(ctx.request().retry_count) + 1, "applied on the spot");
             assert!(ctx.after_storage_commit(|_| async { Ok(()) }).is_err(), "no commit to wait for");
             anyhow::bail!("boom")
         })
@@ -938,6 +942,37 @@ async fn without_transactional_storage_a_failed_attempt_keeps_its_writes() {
     assert_eq!(stats.requests_failed, 1);
     // Both attempts wrote their item, as JS applies writes as they are made.
     assert_eq!(items(&crawler).await, [json!({ "attempt": 0 }), json!({ "attempt": 1 })]);
+}
+
+/// The error handlers run once the attempt's transaction is rolled back, so they write to the
+/// storages right away, as in JS.
+#[tokio::test]
+async fn error_handlers_write_to_the_storages_directly() {
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.push_data(&json!({ "handler": ctx.request().retry_count })).await?;
+            anyhow::bail!("boom")
+        })
+        .error_handler(|ctx: BasicContext, _error: Arc<anyhow::Error>| async move {
+            let state = crawlee_core::current_storage_transaction().map(|transaction| transaction.state());
+            assert_eq!(state, Some(crawlee_core::TransactionState::RolledBack));
+            ctx.push_data(&json!({ "error_handler": ctx.request().retry_count })).await?;
+            let dataset = ctx.get_dataset(&StorageIdentifier::Default).await?;
+            assert_eq!(dataset.get_info().await?.item_count, 1, "written right away");
+            let error = ctx.after_storage_commit(|_| async { Ok(()) }).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "Cannot register a commit callback on a transaction in the 'rolledBack' state"
+            );
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1);
+    assert_eq!(items(&crawler).await, [json!({ "error_handler": 0 })]);
 }
 
 #[tokio::test]
@@ -1093,7 +1128,7 @@ async fn router_dispatches_by_label_and_enqueues_deeper() {
         Ok(())
     });
     router.add_typed_handler("DETAIL", |ctx: BasicContext, data: Detail| async move {
-        ctx.push_data(&json!({ "id": data.id, "depth": ctx.request().crawl_depth() }))?;
+        ctx.push_data(&json!({ "id": data.id, "depth": ctx.request().crawl_depth() })).await?;
         Ok(())
     });
 
@@ -1193,7 +1228,7 @@ async fn handler_timeouts_and_panics_are_request_errors() {
             Ok(())
         })
         .failed_request_handler(|ctx: BasicContext, _e: Arc<anyhow::Error>| async move {
-            ctx.push_data(&json!({ "url": ctx.request().url, "error": ctx.request().error_messages[0] }))?;
+            ctx.push_data(&json!({ "url": ctx.request().url, "error": ctx.request().error_messages[0] })).await?;
             Ok(())
         })
         .build()
@@ -1216,7 +1251,7 @@ async fn requests_added_while_running_are_picked_up() {
         .services(services())
         .request_handler(|ctx: BasicContext| async move {
             let depth = ctx.request().crawl_depth();
-            ctx.push_data(&json!({ "depth": depth }))?;
+            ctx.push_data(&json!({ "depth": depth })).await?;
             // Each page links to the next level, three levels deep.
             if depth < 3 {
                 ctx.add_requests([format!("https://a.dev/level/{}", depth + 1)]).await?;
@@ -1238,7 +1273,7 @@ async fn export_data_writes_json_and_rejects_other_formats() {
         .services(services())
         .max_concurrency(1)
         .request_handler(|ctx: BasicContext| async move {
-            ctx.push_data(&json!({ "url": ctx.request().url }))?;
+            ctx.push_data(&json!({ "url": ctx.request().url })).await?;
             Ok(())
         })
         .build()
@@ -1270,7 +1305,7 @@ async fn file_system_storage_is_purged_once_per_process() {
         let crawler = BasicCrawler::builder()
             .services(services)
             .request_handler(|ctx: BasicContext| async move {
-                ctx.push_data(&json!({ "url": ctx.request().url }))?;
+                ctx.push_data(&json!({ "url": ctx.request().url })).await?;
                 Ok(())
             })
             .build()
@@ -2202,8 +2237,9 @@ async fn skipped_requests_are_reported_with_their_reason_and_message() {
     );
 }
 
-/// Within a handler, a dataset read sees the attempt's own pushes, and the transaction's view
-/// lists them with the requests the handler added.
+/// Within a handler, every dataset write is part of the attempt's transaction, reads see the
+/// attempt's own pushes, and the transaction's view lists them with the requests the handler
+/// added.
 #[tokio::test]
 async fn handler_reads_and_the_transaction_view_see_the_attempt() {
     let crawler = BasicCrawler::builder()
@@ -2212,17 +2248,19 @@ async fn handler_reads_and_the_transaction_view_see_the_attempt() {
             if ctx.request().url.ends_with("/second") {
                 return Ok(());
             }
-            ctx.dataset().push_data(&json!({ "n": 1 })).await?;
-            ctx.push_data(&json!({ "n": 2 }))?;
             let dataset = ctx.get_dataset(&crawlee_core::StorageIdentifier::Default).await?;
+            dataset.push_data(&json!({ "n": 1 })).await?;
+            ctx.push_data(&json!({ "n": 2 })).await?;
             let items: Vec<Value> = dataset.get_data(Default::default()).await?.items;
             assert_eq!(items, [json!({ "n": 1 }), json!({ "n": 2 })]);
+            let stored = crawlee_core::with_direct_storage_access(dataset.get_data::<Value>(Default::default()));
+            assert_eq!(stored.await?.total, 0, "nothing is written before the commit");
             let request = Request::builder("https://a.dev/second").label("SECOND").build()?;
             ctx.add_requests([request]).await?;
-            let view = ctx.transaction().view();
+            let view = crawlee_core::current_storage_transaction().expect("the attempt's transaction").view();
             assert_eq!(view.state, crawlee_core::TransactionState::Open);
-            assert_eq!(view.dataset_items.len(), 1);
-            assert_eq!(view.dataset_items[0].dataset_id, ctx.dataset().id());
+            assert_eq!(view.dataset_items.len(), 2);
+            assert_eq!(view.dataset_items[0].dataset_id, dataset.id());
             assert_eq!(
                 view.enqueued_urls,
                 [crawlee_core::EnqueuedUrl { url: "https://a.dev/second".into(), label: Some("SECOND".into()) }]
@@ -2283,7 +2321,7 @@ async fn a_route_can_have_a_handler_timeout_of_its_own() {
         .max_request_retries(0)
         .router(router)
         .failed_request_handler(|ctx: BasicContext, _e: Arc<anyhow::Error>| async move {
-            ctx.push_data(&json!({ "error": ctx.request().error_messages[0] }))?;
+            ctx.push_data(&json!({ "error": ctx.request().error_messages[0] })).await?;
             Ok(())
         })
         .build()
@@ -3795,7 +3833,7 @@ async fn a_crawler_can_have_its_own_storage_backend_and_configuration() {
         // Not purged on start: the earlier item stays.
         .configuration(Configuration { purge_on_start: false, ..Default::default() })
         .request_handler(|ctx: BasicContext| async move {
-            ctx.push_data(&json!({ "url": ctx.request().url }))?;
+            ctx.push_data(&json!({ "url": ctx.request().url })).await?;
             Ok(())
         })
         .build()

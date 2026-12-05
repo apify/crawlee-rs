@@ -109,7 +109,7 @@ async fn crawl(options: HttpCrawlerOptions, retries: u32, paths: &[&str]) -> (Ve
         .max_request_retries(retries)
         .request_handler(|_ctx: HttpContext| async move { Ok(()) })
         .failed_request_handler(|ctx: BasicContext, _err: Arc<anyhow::Error>| async move {
-            ctx.push_data(&json!({ "url": ctx.request().url, "errors": ctx.request().error_messages }))?;
+            ctx.push_data(&json!({ "url": ctx.request().url, "errors": ctx.request().error_messages })).await?;
             Ok(())
         })
         .build()
@@ -434,7 +434,8 @@ async fn query_selectors_fail_when_nothing_matches() {
             assert_eq!(parsed.as_deref(), Some("ok"));
             let parse_missing = ctx.parse_with_document(Some("h1"), None, |_| ()).await.unwrap_err().to_string();
             assert_eq!(parse_missing, "Selector 'h1' not found.");
-            ctx.push_data(&json!({ "count": count, "title": title, "missing": missing, "missing_one": missing_one }))?;
+            ctx.push_data(&json!({ "count": count, "title": title, "missing": missing, "missing_one": missing_one }))
+                .await?;
             Ok(())
         })
         .build()
@@ -474,7 +475,7 @@ async fn titles(options: HttpCrawlerOptions, paths: &[&str]) -> (Vec<(String, St
         .max_request_retries(0)
         .request_handler(|ctx: HttpContext| async move {
             let title = ctx.query_selector_one("title", |element| element.text()).await?;
-            ctx.push_data(&json!({ "path": ctx.url().path(), "title": title }))?;
+            ctx.push_data(&json!({ "path": ctx.url().path(), "title": title })).await?;
             Ok(())
         })
         .failed_request_handler(move |_ctx: BasicContext, err: Arc<anyhow::Error>| {
@@ -634,7 +635,8 @@ async fn skip_navigation_runs_the_handler_without_a_response() {
                 "with_html": error(ctx.with_html(|_| ()).await),
                 "query": error(ctx.wait_for_selector("title").await),
                 "enqueue": ctx.enqueue_links(Default::default()).await.unwrap_err().to_string(),
-            }))?;
+            }))
+            .await?;
             Ok(())
         })
         .failed_request_handler(move |ctx: BasicContext, err: Arc<anyhow::Error>| {

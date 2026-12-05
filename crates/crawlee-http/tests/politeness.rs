@@ -181,7 +181,7 @@ async fn serve(robots: Option<&'static str>) -> Site {
 fn titles_crawler(services: Services) -> crawlee_basic::BasicCrawlerBuilder<crawlee_http::HtmlPipeline> {
     HtmlCrawler::builder().services(services).max_request_retries(0).request_handler(|ctx: HtmlContext| async move {
         ctx.enqueue_links(EnqueueLinksOptions::new()).await?;
-        ctx.push_data(&serde_json::json!({ "url": ctx.request().url }))?;
+        ctx.push_data(&serde_json::json!({ "url": ctx.request().url })).await?;
         Ok(())
     })
 }
@@ -235,7 +235,7 @@ async fn crawls_the_pages_of_sitemaps() {
         .services(services)
         .request_manager(Arc::new(RequestManagerTandem::new(loader.clone(), queue)))
         .request_handler(|ctx: HtmlContext| async move {
-            ctx.push_data(&serde_json::json!({ "url": ctx.request().url }))?;
+            ctx.push_data(&serde_json::json!({ "url": ctx.request().url })).await?;
             Ok(())
         })
         .build()
