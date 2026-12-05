@@ -483,6 +483,9 @@ impl HttpContext {
         &self.navigated("content_type").content_type
     }
 
+    /// The body: as received, except that a body other than HTML or XML in an encoding that is
+    /// not one of Node's `Buffer` encodings (`windows-1250`, `shift_jis`, …) is transcoded to
+    /// UTF-8, and its [content type](Self::content_type) says `utf8` then, as in JS.
     #[track_caller]
     pub fn body(&self) -> &Bytes {
         self.navigated("body").body.bytes()
@@ -584,7 +587,7 @@ impl HttpContext {
         if response.content_type.mime != MIME_JSON {
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(response.body.text())?))
+        Ok(Some(crawlee_utils::js::from_json(response.body.text())?))
     }
 }
 
@@ -898,7 +901,7 @@ impl Middleware<BasicContext> for HttpPipeline {
         let PostNavigationContext { context: ctx, mut response } = navigated;
         response.body.set_deadline(window.deadline(), self.options.navigation_timeout);
         let status = response.status.as_u16();
-        let content_type = ContentType::from_response(&response.headers, &response.url);
+        let mut content_type = ContentType::from_response(&response.headers, &response.url);
 
         // Before the status checks, which count 429 as blocked: when the request manager paces the
         // domain, the request is deferred without spending a retry or blaming the session. The
@@ -921,8 +924,15 @@ impl Middleware<BasicContext> for HttpPipeline {
             let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
             return Err(self.error_status(status, &content_type, &encoding.decode(&body)));
         }
-        let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
-        let encoding = self.resolve_encoding(&request_url, &content_type, &body)?;
+        let mut body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
+        let mut encoding = self.resolve_encoding(&request_url, &content_type, &body)?;
+        // `encodeResponse`: a body of another type in an encoding Node's `Buffer` does not read is
+        // transcoded to UTF-8, and its encoding is `utf8` then.
+        if !content_type.is_html_or_xml() && !encoding.is_buffer_encoding() {
+            body = Bytes::from(encoding.decode(&body).into_owned());
+            encoding = Charset::utf_8();
+            content_type.charset = Some("utf8".to_owned());
+        }
 
         if !self.options.retry_on_blocked && self.options.blocked_status_codes.contains(&status) {
             return Err(SessionError::new(format!("Request blocked - received {status} status code.")).into());

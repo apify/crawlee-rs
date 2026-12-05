@@ -334,7 +334,7 @@ impl StorageTransaction {
                 .iter()
                 .flat_map(|(dataset, items)| items.iter().map(move |item| (dataset, item)))
                 .filter_map(|(dataset, item)| {
-                    let item = serde_json::from_str(item.get()).ok()?;
+                    let item = crawlee_utils::js::from_json(item.get()).ok()?;
                     Some(TransactionDatasetItem { item, dataset_id: dataset.id().to_owned() })
                 })
                 .collect(),
@@ -368,7 +368,7 @@ impl StorageTransaction {
                 .iter()
                 .filter(|(pushed_to, _)| pushed_to.same_storage(dataset))
                 .flat_map(|(_, items)| items.iter());
-            items.map(|item| serde_json::from_str(item.get())).collect::<Result<_, _>>()?
+            items.map(|item| crawlee_utils::js::from_json(item.get())).collect::<Result<_, _>>()?
         };
         if buffered.is_empty() {
             return dataset.get_data(options).await;
@@ -488,7 +488,9 @@ impl StorageTransaction {
                 match value {
                     Some((value, content_type)) => {
                         // As the replay through `setValue` in JS does.
-                        store.update_auto_saved(&key, || serde_json::from_slice(&value).ok());
+                        store.update_auto_saved(&key, || {
+                            std::str::from_utf8(&value).ok().and_then(|text| crawlee_utils::js::from_json(text).ok())
+                        });
                         store.write_record(KeyValueStoreRecord { key, value, content_type: Some(content_type) }).await?
                     }
                     None => store.delete_record(&key).await?,

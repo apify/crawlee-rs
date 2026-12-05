@@ -835,7 +835,7 @@ async fn send_request_with_defaults_to_the_current_request_and_session() {
     assert_eq!((first.method.as_str(), first.url.as_str()), ("POST", "https://a.dev/api"));
     assert_eq!(first.body.as_deref(), Some(&b"{}"[..]));
     assert!(first_options.cookie_jar.is_some(), "the session's cookies");
-    assert_eq!(first_options.timeout, Some(Duration::from_secs(30)));
+    assert_eq!(first_options.timeout, None, "the client's default, as JS passes no timeoutMillis");
     let (_, second_options) = &sent[1];
     assert_eq!(second_options.proxy_url.as_ref().unwrap().as_str(), "http://per-call.proxy:8000/");
     assert_eq!(second_options.timeout, Some(Duration::from_secs(3)));
@@ -1121,6 +1121,42 @@ async fn max_requests_per_crawl_is_respected() {
     let urls: Vec<String> = (0..20).map(|i| format!("https://a.dev/{i}")).collect();
     let stats = crawler.run(urls).await.unwrap();
     assert_eq!(stats.requests_succeeded, 5);
+}
+
+/// As in JS, only handled requests count against the limit, so the requests already running when it
+/// is reached still finish ("might be slightly higher than this value").
+#[tokio::test]
+async fn requests_in_flight_can_take_the_crawl_past_max_requests_per_crawl() {
+    let services = services();
+    let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+    queue.add_requests((0..6).map(|i| Request::new(format!("https://a.dev/{i}"))).collect(), false).await.unwrap();
+    let started = Arc::new(AtomicUsize::new(0));
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        // Only the first crawler of the process uses the default queue.
+        .request_manager(Arc::new(queue))
+        .min_concurrency(3)
+        .max_concurrency(3)
+        .max_requests_per_crawl(2)
+        .request_handler({
+            let started = started.clone();
+            move |_ctx: BasicContext| {
+                let started = started.clone();
+                async move {
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // All three slots are taken before any request finishes.
+                    while started.load(Ordering::SeqCst) < 3 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok(())
+                }
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(Vec::<String>::new()).await.unwrap();
+    // The three in flight finish; slots freed before the second was counted may start more.
+    assert!(stats.requests_succeeded >= 3, "{stats:#?}");
 }
 
 #[tokio::test]
@@ -2550,7 +2586,9 @@ async fn the_status_message_counts_the_total_and_can_go_to_a_callback() {
             ..Default::default()
         })
         .status_message_callback(move |status: crawlee_basic::StatusMessageInfo| {
-            log.lock().push(status.message);
+            log.lock().push(status.message.clone());
+            // As in JS, the callback can set the message on the crawler it gets.
+            status.crawler.set_status_message(status.message, Default::default());
             std::future::ready(())
         })
         .request_handler(|_ctx: BasicContext| async move {

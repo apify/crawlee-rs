@@ -93,6 +93,19 @@ async fn serve() -> (SocketAddr, Hits) {
             }),
         )
         .route(
+            "/czech.json",
+            get(|| async {
+                let (bytes, _, _) = encoding_rs::WINDOWS_1250.encode("\"Žluťoučký kůň\"");
+                ([(header::CONTENT_TYPE, "application/json; charset=windows-1250")], bytes.into_owned())
+            }),
+        )
+        .route(
+            "/latin1.json",
+            get(|| async {
+                ([(header::CONTENT_TYPE, "application/json; charset=latin1")], vec![b'"', b'c', 0xE9, b'"'])
+            }),
+        )
+        .route(
             "/api/items",
             get(|| async {
                 axum::Json(json!({ "items": [{ "id": 1, "name": "one" }, { "id": 2, "name": "two" }], "total": 2 }))
@@ -488,6 +501,38 @@ async fn typed_json_legacy_charsets_and_cookies() {
     assert!(items.contains(&json!({ "id": 2, "name": "two" })));
     assert!(items.contains(&json!({ "title": "Žluťoučký kůň" })), "decoded from windows-1250");
     assert!(items.contains(&json!({ "title": "Private" })));
+}
+
+/// As `encodeResponse` in JS: a body in an encoding Node's `Buffer` does not read is transcoded to
+/// UTF-8, and its encoding is `utf8` then; one it reads (`latin1`) is kept as it came.
+#[tokio::test]
+async fn bodies_of_other_types_are_transcoded_to_utf8_unless_node_reads_their_encoding() {
+    let (addr, _hits) = serve().await;
+    let crawler = HtmlCrawler::builder()
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler(|ctx: HtmlContext| async move {
+            ctx.push_data(&json!({
+                "body": ctx.body().to_vec(),
+                "charset": ctx.content_type().charset,
+                "text": ctx.text(),
+            }))?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run([format!("http://{addr}/czech.json"), format!("http://{addr}/latin1.json")]).await.unwrap();
+    assert_eq!(stats.requests_failed, 0, "{stats:#?}");
+    let items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
+    assert!(items.contains(&json!({
+        "body": "\"Žluťoučký kůň\"".as_bytes(),
+        "charset": "utf8",
+        "text": "\"Žluťoučký kůň\"",
+    })));
+    assert!(
+        items.contains(&json!({ "body": [b'"', b'c', 0xE9, b'"'], "charset": "latin1", "text": "\"cé\"" })),
+        "{items:?}"
+    );
 }
 
 #[tokio::test]

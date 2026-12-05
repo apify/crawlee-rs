@@ -15,6 +15,7 @@ pub mod http;
 mod inspect;
 mod mime_types;
 pub mod selector;
+mod xml;
 
 pub use crate::file_download::{FileDownload, FileDownloadContext, FileDownloadOptions, FileDownloadPipeline};
 pub use crate::html::{Document, Element, HtmlContext, HtmlCrawler, HtmlLayer, HtmlPipeline, Selection, SelectorError};
