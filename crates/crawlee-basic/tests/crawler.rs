@@ -149,7 +149,7 @@ impl RequestManager for LaterBatchesFail {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -1680,7 +1680,7 @@ impl crawlee_core::RequestManager for SlowFetches {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -1728,6 +1728,43 @@ async fn a_paced_crawl_wakes_up_when_its_domain_is_ready() {
     let gap = starts[1] - starts[0];
     // Polling every 500 ms would start the second one about 1 s after the first.
     assert!(gap >= Duration::from_millis(690) && gap < Duration::from_millis(900), "{gap:?}");
+}
+
+/// As in JS, `same_domain_delay` is offered to a supplied manager when the crawler is built: one
+/// that paces every domain takes it, and one that paces only listed domains fails the build rather
+/// than leaving the other domains unpaced or pacing the listed ones twice.
+#[tokio::test]
+async fn same_domain_delay_is_offered_to_a_supplied_throttling_manager() {
+    use crawlee_basic::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+    let services = services();
+    let queue = Arc::new(services.open_request_queue(&StorageIdentifier::alias("listed")).await.unwrap());
+    let build = |options: ThrottlingOptions| {
+        BasicCrawler::builder()
+            .services(services.clone())
+            .request_manager(Arc::new(ThrottlingRequestManager::new(options, &services, queue.clone())))
+            .same_domain_delay(Duration::from_secs(1))
+            .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+            .build()
+            .err()
+            .map(|error| error.to_string())
+    };
+    let by_site = ThrottleBy::RegistrableDomain;
+    let listed = build(ThrottlingOptions {
+        domains: ThrottledDomains::List(vec!["a.dev".into()]),
+        throttle_by: by_site,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        listed.starts_with(
+            "Cannot honour a crawl-delay floor covering every domain: this manager only paces the domains it was \
+             given (a.dev)"
+        ),
+        "{listed}"
+    );
+    let by_hostname = build(ThrottlingOptions::default()).unwrap();
+    assert!(by_hostname.starts_with("Cannot honour a pacing signal scoped to \"registrableDomain\""), "{by_hostname}");
+    assert_eq!(build(ThrottlingOptions { throttle_by: by_site, ..Default::default() }), None);
 }
 
 #[tokio::test]
@@ -1843,7 +1880,7 @@ impl crawlee_core::RequestManager for FlakyMarks {
         self.0.reclaim_request(request, forefront).await
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -2067,7 +2104,7 @@ impl crawlee_core::RequestManager for ExpectedTime {
         Ok(())
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }
@@ -2551,7 +2588,11 @@ async fn always_rate_limited(services: &Services, keep_alive: bool, hits: Arc<At
             async move {
                 hits.fetch_add(1, Ordering::SeqCst);
                 let url = ctx.request().url.clone();
-                assert!(throttler.record_pacing_signal(&PacingSignal::RateLimited { url, wait: None, scope: None }));
+                assert!(
+                    throttler
+                        .record_pacing_signal(&PacingSignal::RateLimited { url, wait: None, scope: None })
+                        .unwrap()
+                );
                 Err(RequestThrottledError::new("429").into())
             }
         })

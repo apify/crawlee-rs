@@ -194,7 +194,7 @@ impl RequestManager for RequestListAndQueue {
         self.queue.extend_request_processing_time(request, by).await
     }
 
-    fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &PacingSignal) -> StorageResult<bool> {
         self.queue.record_pacing_signal(signal)
     }
 }

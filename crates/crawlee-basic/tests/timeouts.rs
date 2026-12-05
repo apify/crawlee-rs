@@ -86,7 +86,7 @@ impl RequestManager for LockExtensions {
         Ok(true)
     }
 
-    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> bool {
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> crawlee_core::errors::StorageResult<bool> {
         self.0.record_pacing_signal(signal)
     }
 }

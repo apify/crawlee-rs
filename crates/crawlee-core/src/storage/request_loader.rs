@@ -263,8 +263,11 @@ impl RequestManager for RequestManagerTandem {
     }
 
     /// Not taken until the manager is open, as in JS.
-    fn record_pacing_signal(&self, signal: &PacingSignal) -> bool {
-        self.manager.get().is_some_and(|manager| manager.record_pacing_signal(signal))
+    fn record_pacing_signal(&self, signal: &PacingSignal) -> StorageResult<bool> {
+        match self.manager.get() {
+            Some(manager) => manager.record_pacing_signal(signal),
+            None => Ok(false),
+        }
     }
 }
 
@@ -356,8 +359,8 @@ mod tests {
 
     #[async_trait]
     impl RequestManager for RefusingManager {
-        fn record_pacing_signal(&self, _: &PacingSignal) -> bool {
-            false
+        fn record_pacing_signal(&self, _: &PacingSignal) -> StorageResult<bool> {
+            Ok(false)
         }
 
         async fn add_requests(&self, _: Vec<Request>, _: bool) -> StorageResult<BatchAddRequestsResult> {
@@ -392,7 +395,7 @@ mod tests {
 
         tandem.set_expected_request_processing_time(Duration::from_secs(5)).await.unwrap();
         let signal = PacingSignal::MinIntervalEverywhere { interval: Duration::from_secs(1), scope: None };
-        assert!(!tandem.record_pacing_signal(&signal));
+        assert!(!tandem.record_pacing_signal(&signal).unwrap());
         assert_eq!(*opened.lock(), 0);
 
         let mut request = tandem.fetch_next_request().await.unwrap().unwrap();

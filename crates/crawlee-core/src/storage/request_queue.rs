@@ -65,10 +65,12 @@ pub trait RequestManager: RequestLoader {
         Ok(false)
     }
     /// Offers a pacing signal (a 429, a crawl delay) (`recordPacingSignal`). Returns `true` when
-    /// the manager paces the requests it covers; a plain queue does not, and returns `false`.
+    /// the manager paces the requests it covers; a plain queue does not, and returns `false`. An
+    /// error when the manager cannot honour the signal's scope: pacing part of what it covers would
+    /// leave the rest unpaced.
     /// Required, as in JS, so that a manager wrapping another one cannot drop the signals by
     /// forgetting to pass them on.
-    fn record_pacing_signal(&self, signal: &super::request_loader::PacingSignal) -> bool;
+    fn record_pacing_signal(&self, signal: &super::request_loader::PacingSignal) -> StorageResult<bool>;
 }
 
 /// Downloads a URL list for [`RequestQueue::add_requests_from_url`] (the `httpClient` of
@@ -674,8 +676,8 @@ impl RequestLoader for RequestQueue {
 #[async_trait]
 impl RequestManager for RequestQueue {
     /// A plain queue paces nothing.
-    fn record_pacing_signal(&self, _signal: &PacingSignal) -> bool {
-        false
+    fn record_pacing_signal(&self, _signal: &PacingSignal) -> StorageResult<bool> {
+        Ok(false)
     }
 
     async fn purge(&self) -> StorageResult<()> {
