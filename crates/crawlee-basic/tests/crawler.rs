@@ -98,6 +98,34 @@ async fn add_requests_returns_after_the_first_batch() {
     assert_eq!(rest.await.unwrap().unwrap().len(), 500);
 }
 
+#[tokio::test]
+async fn add_requests_filters_each_batch_as_it_is_read() {
+    let (skipped, on_skipped) = skip_log();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .on_skipped_request(on_skipped)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .build()
+        .unwrap();
+
+    let options = crawlee_basic::CrawlerAddRequestsOptions {
+        batch_size: 1,
+        wait_between_batches: Duration::from_millis(10),
+        ..crawlee_basic::CrawlerAddRequestsOptions::new().exclude(["https://a.dev/skip*"])
+    };
+    let urls =
+        ["https://a.dev/1", "https://a.dev/skip-1", "https://a.dev/2", "https://a.dev/3", "https://a.dev/skip-2"];
+    let result = crawler.add_requests_with_options(urls, options).await.unwrap();
+    assert_eq!(result.added_requests.len(), 1);
+    let first: Vec<String> = skipped.lock().iter().map(|(url, _)| url.clone()).collect();
+    assert_eq!(first, ["https://a.dev/skip-1"], "read up to the second batch");
+
+    let rest = result.wait_for_all_requests_to_be_added.expect("background batches");
+    assert_eq!(rest.await.unwrap().unwrap().len(), 2);
+    let all: Vec<String> = skipped.lock().iter().map(|(url, _)| url.clone()).collect();
+    assert_eq!(all, ["https://a.dev/skip-1", "https://a.dev/skip-2"]);
+}
+
 /// A request queue whose batches after the first fail to be added.
 struct LaterBatchesFail(RequestQueue);
 
@@ -136,9 +164,10 @@ impl RequestManager for LaterBatchesFail {
 
     async fn add_requests_batched(
         &self,
-        mut requests: Vec<Request>,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
+        let mut requests = requests.collect_all().await?;
         requests.truncate(options.batch_size);
         let first = self.0.add_requests(requests, options.forefront).await?;
         let rest = tokio::spawn(async { Err(StorageError::Backend("the storage is gone".into())) });
@@ -1718,7 +1747,7 @@ impl crawlee_core::RequestManager for SlowFetches {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
         options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
     ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
         self.0.add_requests_batched(requests, options).await
@@ -1926,7 +1955,7 @@ impl crawlee_core::RequestManager for FlakyMarks {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
         options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
     ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
         self.0.add_requests_batched(requests, options).await
@@ -2153,7 +2182,7 @@ impl crawlee_core::RequestManager for ExpectedTime {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
         options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
     ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
         self.0.add_requests_batched(requests, options).await

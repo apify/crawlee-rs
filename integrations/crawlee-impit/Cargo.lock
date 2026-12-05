@@ -443,6 +443,7 @@ dependencies = [
  "crawlee-utils",
  "fancy-regex",
  "flate2",
+ "futures",
  "indexmap",
  "json5",
  "parking_lot",

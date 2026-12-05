@@ -30,7 +30,9 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::backend::{ProcessedRequest, RequestQueueOperationInfo};
-use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
+use futures::StreamExt;
+
+use super::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
 use super::request_list::{Reclaimed, RequestList};
 use super::request_loader::{PacingSignal, RequestLoader, RequestSourceStatus};
 use super::request_queue::RequestManager;
@@ -40,16 +42,16 @@ use crate::request::{Request, unique_key_to_request_id};
 /// A [`RequestList`] in front of a request queue, each keeping its own requests; see the
 /// [module documentation](self). Made with [`RequestList::with_queue`].
 pub struct RequestListAndQueue {
-    list: RequestList,
+    list: Arc<RequestList>,
     queue: Arc<dyn RequestManager>,
     /// The unique keys of the list's requests handed over to the queue, which has them now and
     /// counts them.
-    moved: Mutex<HashSet<String>>,
+    moved: Arc<Mutex<HashSet<String>>>,
 }
 
 impl RequestListAndQueue {
     pub(crate) fn new(list: RequestList, queue: Arc<dyn RequestManager>) -> Self {
-        RequestListAndQueue { list, queue, moved: Mutex::new(HashSet::new()) }
+        RequestListAndQueue { list: Arc::new(list), queue, moved: Arc::default() }
     }
 
     pub fn list(&self) -> &RequestList {
@@ -60,25 +62,19 @@ impl RequestListAndQueue {
         &self.queue
     }
 
-    /// Splits off the requests the list has: reported as already present. Those it handed over
-    /// to the queue are the queue's to report.
-    fn without_list_requests(&self, requests: Vec<Request>) -> (Vec<Request>, Vec<ProcessedRequest>) {
-        let (in_list, rest): (Vec<_>, Vec<_>) = {
-            let moved = self.moved.lock();
-            requests
-                .into_iter()
-                .partition(|request| self.list.contains(&request.unique_key) && !moved.contains(&request.unique_key))
-        };
-        let present = in_list
-            .into_iter()
-            .map(|request| ProcessedRequest {
-                request_id: unique_key_to_request_id(&request.unique_key),
-                was_already_present: true,
-                was_already_handled: self.list.is_handled(&request.unique_key),
-                unique_key: request.unique_key,
-            })
-            .collect();
-        (rest, present)
+    /// What an add of `request` reports when the list has it: already present. `None` for a
+    /// request that is not the list's, or that it handed over to the queue, which reports it.
+    fn present_in_list(
+        list: &RequestList,
+        moved: &Mutex<HashSet<String>>,
+        request: &Request,
+    ) -> Option<ProcessedRequest> {
+        (list.contains(&request.unique_key) && !moved.lock().contains(&request.unique_key)).then(|| ProcessedRequest {
+            request_id: unique_key_to_request_id(&request.unique_key),
+            was_already_present: true,
+            was_already_handled: list.is_handled(&request.unique_key),
+            unique_key: request.unique_key.clone(),
+        })
     }
 }
 
@@ -136,22 +132,36 @@ impl RequestManager for RequestListAndQueue {
     }
 
     async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
-        let (mut requests, mut present) = self.without_list_requests(vec![request]);
-        match (requests.pop(), present.pop()) {
-            (Some(request), _) => self.queue.add_request(request, forefront).await,
-            (None, Some(present)) => Ok(RequestQueueOperationInfo::from_processed(present, forefront)),
-            (None, None) => unreachable!("the request is either in the list or not"),
+        match Self::present_in_list(&self.list, &self.moved, &request) {
+            Some(present) => Ok(RequestQueueOperationInfo::from_processed(present, forefront)),
+            None => self.queue.add_request(request, forefront).await,
         }
     }
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
-        let (requests, present) = self.without_list_requests(requests);
+        // The list's requests are reported as present as they are read; those of the background
+        // batches are not reported.
+        let present = Arc::new(Mutex::new(Vec::new()));
+        let (list, moved, found) = (self.list.clone(), self.moved.clone(), present.clone());
+        let requests = RequestStream::new(requests.filter_map(move |request| {
+            let kept = match request {
+                Ok(request) => match Self::present_in_list(&list, &moved, &request) {
+                    Some(processed) => {
+                        found.lock().push(processed);
+                        None
+                    }
+                    None => Some(Ok(request)),
+                },
+                Err(error) => Some(Err(error)),
+            };
+            std::future::ready(kept)
+        }));
         let mut result = self.queue.add_requests_batched(requests, options).await?;
-        result.added_requests.extend(present);
+        result.added_requests.extend(present.lock().drain(..));
         Ok(result)
     }
 
@@ -256,8 +266,10 @@ mod tests {
         }
         assert_eq!(present, [(url("1"), true, true), (url("2"), true, false), (url("new"), false, false)]);
 
-        let batched =
-            manager.add_requests_batched(vec![url("2").into(), url("other").into()], Default::default()).await.unwrap();
+        let batched = manager
+            .add_requests_batched(vec![url("2").into(), url("other").into()].into(), Default::default())
+            .await
+            .unwrap();
         assert_eq!(batched.added_requests.len(), 2);
         if let Some(rest) = batched.wait_for_all_requests_to_be_added {
             rest.await.unwrap().unwrap();

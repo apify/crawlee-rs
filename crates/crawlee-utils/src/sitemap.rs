@@ -1,7 +1,9 @@
 //! Sitemap parsing (`urlset` and `sitemapindex` XML, plain-text lists, gzip), ported from the
 //! `SitemapXmlParser` and `SitemapTxtParser` of Crawlee for JS. Fetching lives in `crawlee-basic`.
 
-use std::io::Read as _;
+use std::cell::RefCell;
+use std::io::{BufRead, BufReader, Read};
+use std::rc::Rc;
 
 use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
 use quick_xml::escape::resolve_predefined_entity;
@@ -79,6 +81,22 @@ pub enum SitemapError {
     Gzip { message: String, items_read: Vec<SitemapItem> },
     #[error("unsupported sitemap content type (contentType = {content_type}, url = {url})")]
     UnsupportedContentType { content_type: String, url: String },
+    /// Reading the body failed (the connection broke, or the timeout passed). The entries read
+    /// before are kept.
+    #[error("failed to read the sitemap: {message}")]
+    Read { message: String, items_read: Vec<SitemapItem> },
+}
+
+impl SitemapError {
+    /// Fills in the entries read before the error, for the collecting functions.
+    fn with_items_read(self, items: Vec<SitemapItem>) -> Self {
+        match self {
+            SitemapError::Xml { message, .. } => SitemapError::Xml { message, items_read: items },
+            SitemapError::Gzip { message, .. } => SitemapError::Gzip { message, items_read: items },
+            SitemapError::Read { message, .. } => SitemapError::Read { message, items_read: items },
+            other => other,
+        }
+    }
 }
 
 /// Dates as `new Date()` in JS reads the W3C datetime forms sitemaps use.
@@ -229,7 +247,27 @@ impl XmlState {
 /// read when an `xmlns:` attribute binds its prefix to a sitemap namespace (`<ns0:loc>`), and
 /// ignored otherwise (`<image:loc>`), as in JS.
 pub fn parse_sitemap_xml(content: &str) -> Result<Vec<SitemapItem>, SitemapError> {
-    let mut reader = quick_xml::Reader::from_str(content);
+    collect(|emit| read_sitemap_xml(content.as_bytes(), emit))
+}
+
+/// Runs a streaming parse, collecting what it emits; an error holds the entries read before it.
+fn collect(
+    parse: impl FnOnce(&mut dyn FnMut(SitemapItem) -> bool) -> Result<(), SitemapError>,
+) -> Result<Vec<SitemapItem>, SitemapError> {
+    let mut items = Vec::new();
+    match parse(&mut |item| {
+        items.push(item);
+        true
+    }) {
+        Ok(()) => Ok(items),
+        Err(err) => Err(err.with_items_read(items)),
+    }
+}
+
+/// [`parse_sitemap_xml`] as the XML is read: each entry is passed to `emit` once it is complete,
+/// and reading stops when `emit` returns `false`. The errors hold no entries: they were emitted.
+fn read_sitemap_xml(reader: impl BufRead, emit: &mut dyn FnMut(SitemapItem) -> bool) -> Result<(), SitemapError> {
+    let mut reader = quick_xml::Reader::from_reader(reader);
     let mut state = XmlState {
         sitemap_prefixes: Vec::new(),
         root: None,
@@ -238,11 +276,14 @@ pub fn parse_sitemap_xml(content: &str) -> Result<Vec<SitemapItem>, SitemapError
         url: SitemapUrl::default(),
         items: Vec::new(),
     };
+    let xml_error = |message: String| SitemapError::Xml { message, items_read: Vec::new() };
+    let mut buf = Vec::new();
     loop {
-        let event = match reader.read_event() {
-            Ok(event) => event,
-            Err(err) => return Err(SitemapError::Xml { message: err.to_string(), items_read: state.items }),
-        };
+        buf.clear();
+        let event = reader.read_event_into(&mut buf).map_err(|err| match err {
+            quick_xml::Error::Io(err) => SitemapError::Read { message: err.to_string(), items_read: Vec::new() },
+            err => xml_error(err.to_string()),
+        })?;
         match event {
             Event::Start(tag) => {
                 state.flush_text();
@@ -266,30 +307,44 @@ pub fn parse_sitemap_xml(content: &str) -> Result<Vec<SitemapItem>, SitemapError
                     let name = reference.xml10_content();
                     match resolve_predefined_entity(&name) {
                         Some(resolved) => state.text.push_str(resolved),
-                        None => {
-                            return Err(SitemapError::Xml {
-                                message: format!("unknown entity &{name};"),
-                                items_read: state.items,
-                            });
-                        }
+                        None => return Err(xml_error(format!("unknown entity &{name};"))),
                     }
                 }
             }
             Event::Eof => break,
             _ => {}
         }
+        for item in state.items.drain(..) {
+            if !emit(item) {
+                return Ok(());
+            }
+        }
     }
-    Ok(state.items)
+    Ok(())
 }
 
 /// One URL per line; blank lines are skipped.
 pub fn parse_sitemap_txt(content: &str) -> Vec<SitemapItem> {
-    content
-        .split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .map(|line| SitemapItem::Url(SitemapUrl { loc: line.to_owned(), ..SitemapUrl::default() }))
-        .collect()
+    collect(|emit| read_sitemap_txt(content.as_bytes(), emit)).unwrap_or_default()
+}
+
+/// [`parse_sitemap_txt`] as the lines are read.
+fn read_sitemap_txt(mut reader: impl BufRead, emit: &mut dyn FnMut(SitemapItem) -> bool) -> Result<(), SitemapError> {
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_until(b'\n', &mut line)
+            .map_err(|err| SitemapError::Read { message: err.to_string(), items_read: Vec::new() })?;
+        if read == 0 {
+            return Ok(());
+        }
+        let text = String::from_utf8_lossy(&line);
+        let loc = text.trim();
+        if !loc.is_empty() && !emit(SitemapItem::Url(SitemapUrl { loc: loc.to_owned(), ..SitemapUrl::default() })) {
+            return Ok(());
+        }
+    }
 }
 
 fn mime_essence(content_type: &str) -> String {
@@ -300,7 +355,18 @@ fn is_xml_mime(essence: &str) -> bool {
     essence == "text/xml" || essence == "application/xml" || essence.ends_with("+xml")
 }
 
-/// Parses a fetched sitemap like Crawlee for JS:
+/// How many bytes [`sitemap_format`] looks at: a byte order mark and `<?xml `.
+pub const SITEMAP_SNIFF_LEN: usize = 9;
+
+/// Which parser reads a sitemap, and whether it is gzipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SitemapFormat {
+    pub gzip: bool,
+    pub xml: bool,
+}
+
+/// Picks the parser of a fetched sitemap like Crawlee for JS, from the first
+/// [`SITEMAP_SNIFF_LEN`] bytes of its body (or all of a shorter one):
 /// - **Content type.** It is sniffed from the bytes when they are recognizable: gzip, or XML
 ///   starting with `<?xml`. Otherwise the header's type is used.
 /// - **Gzip.** A gzipped body is decompressed, and a `.gz` suffix is dropped from the URL.
@@ -308,69 +374,171 @@ fn is_xml_mime(essence: &str) -> bool {
 ///   `.xml` or `.txt` extension. A gzipped body with neither is read as XML.
 ///
 /// `url` is updated when the `.gz` suffix is dropped.
-pub fn decode_sitemap(
-    body: &[u8],
+pub fn sitemap_format(
+    prefix: &[u8],
     header_content_type: Option<&str>,
     url: &mut Url,
-) -> Result<Vec<SitemapItem>, SitemapError> {
-    let is_gzip = body.starts_with(&[0x1f, 0x8b, 0x08]);
-    let sniffed_xml = {
-        let text = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
-        text.starts_with(b"<?xml ")
-    };
-    let content_type = if is_gzip {
+) -> Result<SitemapFormat, SitemapError> {
+    let gzip = prefix.starts_with(&[0x1f, 0x8b, 0x08]);
+    let sniffed_xml = prefix.strip_prefix(b"\xef\xbb\xbf").unwrap_or(prefix).starts_with(b"<?xml ");
+    let content_type = if gzip {
         Some("application/gzip".to_owned())
     } else if sniffed_xml {
         Some("application/xml".to_owned())
     } else {
         header_content_type.map(str::to_owned)
     };
-
-    let decompressed;
-    let mut gzip_error = None;
-    let body = if is_gzip {
-        if let Some(stripped) = url.path().strip_suffix(".gz").map(str::to_owned) {
-            url.set_path(&stripped);
-        }
-        let mut out = Vec::new();
-        // On an error, `out` holds what was decompressed before it, which is parsed as JS would.
-        if let Err(err) = flate2::read::MultiGzDecoder::new(body).read_to_end(&mut out) {
-            gzip_error = Some(err.to_string());
-        }
-        decompressed = out;
-        &decompressed[..]
+    if gzip && let Some(stripped) = url.path().strip_suffix(".gz").map(str::to_owned) {
+        url.set_path(&stripped);
+    }
+    let essence = content_type.as_deref().map(mime_essence).unwrap_or_default();
+    let xml = if is_xml_mime(&essence) || url.path().ends_with(".xml") {
+        true
+    } else if essence == "text/plain" || url.path().ends_with(".txt") {
+        false
+    } else if essence == "application/gzip" {
+        // A name like `sitemap.gz` says nothing about what was compressed. Sitemaps are XML unless named otherwise.
+        true
     } else {
-        body
+        return Err(SitemapError::UnsupportedContentType {
+            content_type: content_type.unwrap_or_default(),
+            url: url.to_string(),
+        });
     };
-    let parsed = parse_decoded(body, content_type, url);
-    match gzip_error {
+    Ok(SitemapFormat { gzip, xml })
+}
+
+/// Reads a sitemap body of `format` as it arrives, as JS pipes it through gunzip into its
+/// parser: each entry is passed to `emit` once it is complete, and reading stops when `emit`
+/// returns `false`. Bytes that are not UTF-8 are replaced. On an error, the entries before it
+/// were emitted already, and the error holds none.
+pub fn read_sitemap(
+    body: impl Read,
+    format: SitemapFormat,
+    emit: &mut dyn FnMut(SitemapItem) -> bool,
+) -> Result<(), SitemapError> {
+    if !format.gzip {
+        return read_decoded(BufReader::new(LossyUtf8::new(body)), format.xml, emit);
+    }
+    // Errors of the gzip data end its stream, and are reported as such once the parser stops.
+    let gzip_error = Rc::new(RefCell::new(None));
+    let gunzipped = GzipErrorTrap { inner: flate2::read::MultiGzDecoder::new(body), error: gzip_error.clone() };
+    let parsed = read_decoded(BufReader::new(LossyUtf8::new(gunzipped)), format.xml, emit);
+    match gzip_error.take() {
+        Some(message) => Err(SitemapError::Gzip { message, items_read: Vec::new() }),
         None => parsed,
-        Some(message) => {
-            let items_read = match parsed {
-                Ok(items) | Err(SitemapError::Xml { items_read: items, .. }) => items,
-                Err(_) => Vec::new(),
-            };
-            Err(SitemapError::Gzip { message, items_read })
+    }
+}
+
+fn read_decoded(
+    reader: impl BufRead,
+    xml: bool,
+    emit: &mut dyn FnMut(SitemapItem) -> bool,
+) -> Result<(), SitemapError> {
+    if xml { read_sitemap_xml(reader, emit) } else { read_sitemap_txt(reader, emit) }
+}
+
+/// Parses a whole fetched sitemap: [`sitemap_format`], then [`read_sitemap`]. On an error, the
+/// entries before it are in the error.
+pub fn decode_sitemap(
+    body: &[u8],
+    header_content_type: Option<&str>,
+    url: &mut Url,
+) -> Result<Vec<SitemapItem>, SitemapError> {
+    let format = sitemap_format(&body[..body.len().min(SITEMAP_SNIFF_LEN)], header_content_type, url)?;
+    collect(|emit| read_sitemap(body, format, emit))
+}
+
+/// Ends the stream at an error of the gzip data, and keeps the error.
+struct GzipErrorTrap<R> {
+    inner: R,
+    error: Rc<RefCell<Option<String>>>,
+}
+
+impl<R: Read> Read for GzipErrorTrap<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.error.borrow().is_some() {
+            return Ok(0);
+        }
+        match self.inner.read(buf) {
+            Ok(read) => Ok(read),
+            Err(err) => {
+                *self.error.borrow_mut() = Some(err.to_string());
+                Ok(0)
+            }
         }
     }
 }
 
-/// Parses a decoded sitemap with the parser its content type or URL calls for.
-fn parse_decoded(body: &[u8], content_type: Option<String>, url: &Url) -> Result<Vec<SitemapItem>, SitemapError> {
-    let essence = content_type.as_deref().map(mime_essence).unwrap_or_default();
-    let text = String::from_utf8_lossy(body);
-    if is_xml_mime(&essence) || url.path().ends_with(".xml") {
-        parse_sitemap_xml(&text)
-    } else if essence == "text/plain" || url.path().ends_with(".txt") {
-        Ok(parse_sitemap_txt(&text))
-    } else if essence == "application/gzip" {
-        // A name like `sitemap.gz` says nothing about what was compressed. Sitemaps are XML unless named otherwise.
-        parse_sitemap_xml(&text)
-    } else {
-        Err(SitemapError::UnsupportedContentType {
-            content_type: content_type.unwrap_or_default(),
-            url: url.to_string(),
-        })
+/// Reads UTF-8, replacing what is not with U+FFFD (as `String::from_utf8_lossy`), across reads.
+struct LossyUtf8<R> {
+    inner: R,
+    /// The start of a character cut off at the end of the last read.
+    pending: Vec<u8>,
+    out: Vec<u8>,
+    out_pos: usize,
+    done: bool,
+}
+
+impl<R: Read> LossyUtf8<R> {
+    fn new(inner: R) -> Self {
+        LossyUtf8 { inner, pending: Vec::new(), out: Vec::new(), out_pos: 0, done: false }
+    }
+
+    /// Decodes the next read of the inner reader into `out`.
+    fn fill(&mut self) -> std::io::Result<()> {
+        const REPLACEMENT: &[u8] = "\u{fffd}".as_bytes();
+        let mut chunk = [0; 16 * 1024];
+        let read = self.inner.read(&mut chunk)?;
+        self.out.clear();
+        self.out_pos = 0;
+        let mut input = std::mem::take(&mut self.pending);
+        if read == 0 {
+            self.done = true;
+            if !input.is_empty() {
+                self.out.extend_from_slice(REPLACEMENT);
+            }
+            return Ok(());
+        }
+        input.extend_from_slice(&chunk[..read]);
+        let mut rest = &input[..];
+        loop {
+            match std::str::from_utf8(rest) {
+                Ok(text) => {
+                    self.out.extend_from_slice(text.as_bytes());
+                    return Ok(());
+                }
+                Err(err) => {
+                    let valid = err.valid_up_to();
+                    self.out.extend_from_slice(&rest[..valid]);
+                    match err.error_len() {
+                        Some(len) => {
+                            self.out.extend_from_slice(REPLACEMENT);
+                            rest = &rest[valid + len..];
+                        }
+                        None => {
+                            self.pending = rest[valid..].to_vec();
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<R: Read> Read for LossyUtf8<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.out_pos == self.out.len() {
+            if self.done {
+                return Ok(0);
+            }
+            self.fill()?;
+        }
+        let len = buf.len().min(self.out.len() - self.out_pos);
+        buf[..len].copy_from_slice(&self.out[self.out_pos..self.out_pos + len]);
+        self.out_pos += len;
+        Ok(len)
     }
 }
 
@@ -508,6 +676,66 @@ xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"><ns0:url><ns0:loc>
         let other =
             r#"<x:urlset xmlns:x="https://example.com/ns"><x:url><x:loc>https://a.test/1</x:loc></x:url></x:urlset>"#;
         assert!(parse_sitemap_xml(other).unwrap().is_empty());
+    }
+
+    /// Hands out one byte a read, then fails if asked to.
+    struct Trickle<'a> {
+        bytes: &'a [u8],
+        fail_at_end: bool,
+    }
+
+    impl Read for Trickle<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.bytes.split_first() {
+                Some((&first, rest)) if !buf.is_empty() => {
+                    buf[0] = first;
+                    self.bytes = rest;
+                    Ok(1)
+                }
+                _ if self.fail_at_end => Err(std::io::Error::other("connection reset")),
+                _ => Ok(0),
+            }
+        }
+    }
+
+    /// Entries come out as they are read, a character cut between reads stays whole, bytes that
+    /// are not UTF-8 are replaced, and a read error keeps what came before.
+    #[test]
+    fn a_sitemap_is_read_as_it_arrives() {
+        let xml =
+            "<urlset><url><loc>https://a.test/\u{e9}</loc></url><url><loc>https://a.test/2</loc></url><url><loc>x";
+        let format = SitemapFormat { gzip: false, xml: true };
+        let mut seen = Vec::new();
+        let err = read_sitemap(Trickle { bytes: xml.as_bytes(), fail_at_end: true }, format, &mut |item| {
+            seen.push(item);
+            true
+        })
+        .unwrap_err();
+        assert!(matches!(err, SitemapError::Read { .. }), "{err}");
+        let locs: Vec<_> = seen
+            .iter()
+            .map(|item| match item {
+                SitemapItem::Url(url) => url.loc.clone(),
+                SitemapItem::Sitemap(loc) => loc.clone(),
+            })
+            .collect();
+        assert_eq!(locs, ["https://a.test/\u{e9}", "https://a.test/2"]);
+
+        // Stopping after the first entry.
+        let mut first = None;
+        read_sitemap(Trickle { bytes: xml.as_bytes(), fail_at_end: true }, format, &mut |item| {
+            first = Some(item);
+            false
+        })
+        .unwrap();
+        assert!(first.is_some());
+
+        let latin1 = b"https://a.test/\xe9\nhttps://a.test/2\n";
+        let text = decode_sitemap(latin1, Some("text/plain"), &mut Url::parse("https://a.test/s").unwrap()).unwrap();
+        assert_eq!(
+            text[0],
+            SitemapItem::Url(SitemapUrl { loc: "https://a.test/\u{fffd}".into(), ..Default::default() })
+        );
     }
 
     #[test]

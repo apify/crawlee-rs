@@ -83,7 +83,7 @@ impl RequestManager for LockExtensions {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
         options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
     ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
         self.0.add_requests_batched(requests, options).await

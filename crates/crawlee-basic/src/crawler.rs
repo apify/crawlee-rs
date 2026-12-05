@@ -981,8 +981,7 @@ where
     {
         let shared = self.shared().await?;
         let requests: Vec<Request> = requests.into_iter().map(Into::into).collect();
-        let (result, _) = shared.add_requests_filtered(requests, &options.into(), None).await?;
-        Ok(result)
+        Ok(shared.add_requests_filtered(requests, &options.into(), None).await?)
     }
 
     /// What the crawler records its requests in (`statistics`).

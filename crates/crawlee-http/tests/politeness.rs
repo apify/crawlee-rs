@@ -135,6 +135,26 @@ async fn serve(robots: Option<&'static str>) -> Site {
                  <url><loc>{base}/page/b3</loc></url></urlset>"
             )
             .into_response(),
+            // An index whose first sitemap streams two pages, then holds the connection for 2 s.
+            "linger-index.xml" => format!(
+                "<sitemapindex><sitemap><loc>{base}/sitemaps/linger.xml</loc></sitemap>\
+                 <sitemap><loc>{base}/sitemaps/after.xml</loc></sitemap></sitemapindex>"
+            )
+            .into_response(),
+            "linger.xml" => {
+                let head = format!(
+                    "<?xml version=\"1.0\"?><urlset><url><loc>{base}/page/l1</loc></url>\
+                     <url><loc>{base}/page/l2</loc></url>"
+                );
+                let parts = futures::stream::iter([head, "</urlset>".to_owned()]).then(|part| async move {
+                    if part.starts_with("</") {
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Ok::<_, std::convert::Infallible>(part)
+                });
+                ([(header::CONTENT_TYPE, "application/xml")], axum::body::Body::from_stream(parts)).into_response()
+            }
+            "after.xml" => format!("<urlset><url><loc>{base}/page/after</loc></url></urlset>").into_response(),
             _ => StatusCode::NOT_FOUND.into_response(),
         }
     }
@@ -296,6 +316,30 @@ async fn a_truncated_gzip_sitemap_keeps_the_pages_before_the_break() {
     assert!(urls.len() > 10 && urls.len() < 200, "{} pages", urls.len());
     assert_eq!(urls[0], "/page/t0");
     assert_eq!(site.hits("/sitemaps/truncated.xml.gz"), 1, "not fetched again");
+}
+
+/// JS's 'timeout option works': a sitemap is read as it streams, so the pages that came before
+/// the loader's timeout are crawled, and the sitemaps after it are not loaded.
+#[tokio::test]
+async fn a_loader_timeout_keeps_the_pages_streamed_before_it() {
+    let site = serve(None).await;
+    let services = Services::in_memory();
+    let mut options = SitemapRequestLoaderOptions::new([format!("{}/sitemaps/linger-index.xml", site.base())]);
+    options.timeout = Some(Duration::from_millis(500));
+    let loader = SitemapRequestLoader::open(options, &services, crawlee_http_client::default_client()).await.unwrap();
+    let mut pages = Vec::new();
+    while loader.check_readiness().await.unwrap() != RequestSourceStatus::Finished {
+        match loader.fetch_next_request().await.unwrap() {
+            Some(mut request) => {
+                pages.push(request.url.trim_start_matches(&site.base()).to_owned());
+                loader.mark_request_as_handled(&mut request).await.unwrap();
+            }
+            None => tokio::time::sleep(Duration::from_millis(10)).await,
+        }
+    }
+    assert_eq!(pages, ["/page/l1", "/page/l2"]);
+    assert!(!loader.is_sitemap_fully_loaded());
+    assert_eq!(site.hits("/sitemaps/after.xml"), 0);
 }
 
 /// The pages a `SitemapRequestLoader` with `concurrency` loads from the sitemap `name`.

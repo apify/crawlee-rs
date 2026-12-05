@@ -13,7 +13,7 @@ use super::backend::{
     StorageBackend, StorageIdentity, StorageKind, StorageRef,
 };
 use super::batched_adds::{
-    AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
+    AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, RequestStream, drain_request_batches,
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::events::{EventKind, EventManager};
@@ -36,7 +36,7 @@ pub trait RequestManager: RequestLoader {
     /// [`max_new_requests`](AddRequestsBatchedOptions::max_new_requests) new requests are added.
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult>;
     /// Returns a request whose processing failed, to be fetched again (`reclaimRequest`). `None`
@@ -641,7 +641,7 @@ impl RequestQueue {
         let fetched_count = requests.len();
         let sample = source.sample(&requests);
         let options = AddRequestsBatchedOptions { forefront, ..Default::default() };
-        let added = self.add_requests_batched(requests, options).await?.added_requests;
+        let added = self.add_requests_batched(requests.into(), options).await?.added_requests;
         tracing::info!(
             requests_from_url = source.requests_from_url,
             regex = ?source.regex,
@@ -757,7 +757,7 @@ impl RequestManager for RequestQueue {
 
     async fn add_requests_batched(
         &self,
-        requests: Vec<Request>,
+        requests: RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
         let queue = self.clone();
@@ -921,7 +921,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = queue.add_requests_batched(urls(25), options).await.unwrap();
+        let result = queue.add_requests_batched(urls(25).into(), options).await.unwrap();
         assert_eq!(result.added_requests.len(), 10);
         let remainder = result.wait_for_all_requests_to_be_added.expect("background batches");
 
@@ -951,7 +951,7 @@ mod tests {
             ..Default::default()
         };
 
-        let result = queue.add_requests_batched(urls(25), options).await.unwrap();
+        let result = queue.add_requests_batched(urls(25).into(), options).await.unwrap();
         assert_eq!(result.added_requests.len(), 25);
         assert!(result.wait_for_all_requests_to_be_added.is_none());
         assert_eq!(queue.get_info().await.unwrap().total_request_count, 25);
@@ -962,7 +962,7 @@ mod tests {
         let storage = MemoryStorageBackend::new();
         let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
 
-        let result = queue.add_requests_batched(urls(5), AddRequestsBatchedOptions::default()).await.unwrap();
+        let result = queue.add_requests_batched(urls(5).into(), AddRequestsBatchedOptions::default()).await.unwrap();
         assert_eq!(result.added_requests.len(), 5);
         assert!(result.wait_for_all_requests_to_be_added.is_none());
     }
@@ -1174,7 +1174,7 @@ mod tests {
             wait_between_batches: Duration::from_secs(60),
             ..Default::default()
         };
-        let result = queue.add_requests_batched(urls(3), options).await.unwrap();
+        let result = queue.add_requests_batched(urls(3).into(), options).await.unwrap();
         assert!(result.wait_for_all_requests_to_be_added.is_some());
         // The second batch is added right away, the third after a minute.
         while queue.get_info().await.unwrap().total_request_count < 2 {

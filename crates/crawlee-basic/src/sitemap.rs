@@ -20,7 +20,9 @@ use url::Url;
 use crate::robots::RobotsTxtFile;
 
 use crawlee_http_client::{HttpClient, HttpRequest, SendOptions};
-use crawlee_utils::sitemap::{SitemapError, SitemapItem, SitemapUrl, decode_sitemap, parse_sitemap_xml};
+use crawlee_utils::sitemap::{
+    SITEMAP_SNIFF_LEN, SitemapError, SitemapItem, SitemapUrl, parse_sitemap_xml, read_sitemap, sitemap_format,
+};
 use crawlee_utils::{EnqueueStrategy, filter_url};
 
 /// Decides whether a nested sitemap is followed (`nestedSitemapFilter`).
@@ -88,26 +90,6 @@ pub struct SitemapEntry {
     pub origin_sitemap_url: String,
 }
 
-/// One fetched sitemap, filtered by the enqueue strategy and the nested sitemap filter.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct SitemapContents {
-    pub pages: Vec<SitemapUrl>,
-    pub nested_sitemaps: Vec<String>,
-}
-
-impl SitemapContents {
-    fn from_items(items: Vec<SitemapItem>) -> Self {
-        let mut contents = SitemapContents::default();
-        for item in items {
-            match item {
-                SitemapItem::Sitemap(nested) => contents.nested_sitemaps.push(nested),
-                SitemapItem::Url(page) => contents.pages.push(page),
-            }
-        }
-        contents
-    }
-}
-
 /// Whether the nested sitemap filter lets `nested` be followed.
 fn passes_nested_filter(nested: &str, options: &SitemapOptions) -> bool {
     let passes = options.nested_sitemap_filter.as_ref().is_none_or(|filter| filter(nested));
@@ -117,13 +99,46 @@ fn passes_nested_filter(nested: &str, options: &SitemapOptions) -> bool {
     passes
 }
 
-/// Fetches and parses one sitemap, with retries. `None` when every attempt failed.
-pub async fn fetch_sitemap(url: &str, client: &dyn HttpClient, options: &SitemapOptions) -> Option<SitemapContents> {
-    fetch_sitemap_items(url, client, options).await.map(SitemapContents::from_items)
+/// A fetched sitemap whose entries are parsed as its body arrives, on the blocking thread pool,
+/// as JS pipes the response through gunzip into its parser.
+struct SitemapReader {
+    items: tokio::sync::mpsc::Receiver<SitemapItem>,
+    parser: tokio::task::JoinHandle<Result<(), SitemapError>>,
+    /// Feeds the body to the parser; stopped when the reader is dropped.
+    pump: tokio::task::JoinHandle<()>,
 }
 
-/// [`fetch_sitemap`], keeping the pages and nested sitemaps in the order they are listed.
-async fn fetch_sitemap_items(url: &str, client: &dyn HttpClient, options: &SitemapOptions) -> Option<Vec<SitemapItem>> {
+impl Drop for SitemapReader {
+    fn drop(&mut self) {
+        self.pump.abort();
+    }
+}
+
+/// The body of a sitemap, as the parser reads it.
+struct ChunkReader {
+    chunks: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, String>>,
+    current: bytes::Bytes,
+}
+
+impl std::io::Read for ChunkReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while self.current.is_empty() {
+            match self.chunks.blocking_recv() {
+                Some(Ok(chunk)) => self.current = chunk,
+                Some(Err(message)) => return Err(std::io::Error::other(message)),
+                None => return Ok(0),
+            }
+        }
+        let len = buf.len().min(self.current.len());
+        buf[..len].copy_from_slice(&self.current.split_to(len));
+        Ok(len)
+    }
+}
+
+/// Fetches a sitemap, with retries, and starts parsing it. `None` when every attempt failed: the
+/// fetch, or the choice of a parser for what came back. What goes wrong once the parser started
+/// ends the entries, and is not retried.
+async fn open_sitemap(url: &str, client: &dyn HttpClient, options: &SitemapOptions) -> Option<SitemapReader> {
     let Ok(parsed) = Url::parse(url) else {
         tracing::warn!("Invalid sitemap URL: {url}");
         return None;
@@ -136,7 +151,7 @@ async fn fetch_sitemap_items(url: &str, client: &dyn HttpClient, options: &Sitem
         let note = if retries_left == 0 { "no retries left." } else { "retrying..." };
         let mut request = HttpRequest::get(parsed.clone());
         request.headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-        let response = match client.send_request(request, &send_options).await {
+        let mut response = match client.send_request_streaming(request, &send_options).await {
             Ok(response) if response.status.is_success() => response,
             other => {
                 if options.report_network_errors.unwrap_or(true) {
@@ -150,59 +165,103 @@ async fn fetch_sitemap_items(url: &str, client: &dyn HttpClient, options: &Sitem
             }
         };
 
+        // The first bytes tell the type, as `fileTypeStream` does in JS.
+        let mut prefix = Vec::new();
+        let mut ended = false;
+        while prefix.len() < SITEMAP_SNIFF_LEN && !ended {
+            match response.body.chunk().await {
+                Ok(Some(chunk)) => prefix.extend_from_slice(&chunk),
+                Ok(None) => ended = true,
+                Err(err) => {
+                    tracing::warn!("Malformed sitemap content: {url}, {note} ({err})");
+                    break;
+                }
+            }
+        }
+        if prefix.len() < SITEMAP_SNIFF_LEN && !ended {
+            continue;
+        }
         let content_type = response.headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).map(str::to_owned);
         let mut sitemap_url = parsed.clone();
-        let items = match decode_sitemap(&response.body, content_type.as_deref(), &mut sitemap_url) {
-            Ok(items) => items,
-            // As in JS, which reads a sitemap as a stream: the entries before the error are kept,
-            // and the sitemap is not fetched again.
-            Err(SitemapError::Xml { message, items_read }) => {
-                tracing::warn!("Malformed sitemap content: {url} (malformed sitemap XML: {message})");
-                items_read
-            }
-            // The same for gzip data that is corrupt or cut off: JS streams it through gunzip.
-            Err(SitemapError::Gzip { message, items_read }) => {
-                tracing::warn!("Malformed sitemap content: {url} (failed to decompress the sitemap: {message})");
-                items_read
-            }
+        let format = match sitemap_format(&prefix, content_type.as_deref(), &mut sitemap_url) {
+            Ok(format) => format,
             Err(err) => {
                 tracing::warn!("Malformed sitemap content: {url}, {note} ({err})");
                 continue;
             }
         };
 
-        let mut kept = Vec::new();
-        let mut dropped = 0;
-        for item in items {
-            match item {
-                SitemapItem::Sitemap(nested) => {
-                    if !passes_nested_filter(&nested, options) {
-                        continue;
-                    }
-                    match filter_url(&nested, sitemap_url.as_str(), options.enqueue_strategy) {
-                        Ok(_) => kept.push(SitemapItem::Sitemap(nested)),
-                        Err(reason) => tracing::warn!("Skipping nested sitemap {nested} (parent {url}): {reason}."),
-                    }
-                }
-                SitemapItem::Url(page) => match filter_url(&page.loc, sitemap_url.as_str(), options.enqueue_strategy) {
-                    Ok(_) => kept.push(SitemapItem::Url(page)),
-                    Err(reason) => {
-                        dropped += 1;
-                        tracing::debug!("Skipping sitemap URL {} (parent {url}): {reason}.", page.loc);
-                    }
-                },
+        let (chunk_sender, chunks) = tokio::sync::mpsc::channel(8);
+        let (item_sender, items) = tokio::sync::mpsc::channel(256);
+        let mut body = response.body;
+        let pump = tokio::spawn(async move {
+            if chunk_sender.send(Ok(prefix.into())).await.is_err() || ended {
+                return;
             }
-        }
-        if dropped > 0 {
-            tracing::warn!(
-                "Skipped {dropped} URL(s) from sitemap {url} not matching enqueue strategy '{}' (or using a non-http(s) \
-                 scheme). Enable debug logs to see each skipped URL.",
-                options.enqueue_strategy
-            );
-        }
-        return Some(kept);
+            loop {
+                let next = match body.chunk().await {
+                    Ok(Some(chunk)) => Ok(chunk),
+                    Ok(None) => return,
+                    Err(err) => Err(err.to_string()),
+                };
+                let failed = next.is_err();
+                if chunk_sender.send(next).await.is_err() || failed {
+                    return;
+                }
+            }
+        });
+        let parser = tokio::task::spawn_blocking(move || {
+            let reader = ChunkReader { chunks, current: bytes::Bytes::new() };
+            read_sitemap(reader, format, &mut |item| item_sender.blocking_send(item).is_ok())
+        });
+        return Some(SitemapReader { items, parser, pump });
     }
     None
+}
+
+/// The item of a sitemap at `url`, if it passes the nested sitemap filter and the enqueue
+/// strategy. Dropped pages are counted, for one warning a sitemap.
+fn keep_item(item: SitemapItem, url: &str, options: &SitemapOptions, dropped: &mut usize) -> Option<SitemapItem> {
+    match item {
+        SitemapItem::Sitemap(nested) => {
+            if !passes_nested_filter(&nested, options) {
+                return None;
+            }
+            match filter_url(&nested, url, options.enqueue_strategy) {
+                Ok(_) => Some(SitemapItem::Sitemap(nested)),
+                Err(reason) => {
+                    tracing::warn!("Skipping nested sitemap {nested} (parent {url}): {reason}.");
+                    None
+                }
+            }
+        }
+        SitemapItem::Url(page) => match filter_url(&page.loc, url, options.enqueue_strategy) {
+            Ok(_) => Some(SitemapItem::Url(page)),
+            Err(reason) => {
+                *dropped += 1;
+                tracing::debug!("Skipping sitemap URL {} (parent {url}): {reason}.", page.loc);
+                None
+            }
+        },
+    }
+}
+
+/// Logs how reading a sitemap ended, once its entries are all out.
+async fn finish_sitemap(reader: SitemapReader, url: &str, dropped: usize, options: &SitemapOptions) {
+    let SitemapReader { items, parser, .. } = &mut { reader };
+    items.close();
+    // As in JS, which reads a sitemap as a stream: the entries before an error are kept, and
+    // the sitemap is not fetched again.
+    if let Ok(Err(err)) = parser.await {
+        tracing::warn!("Malformed sitemap content: {url} ({err})");
+    }
+    if dropped > 0 {
+        tracing::warn!(
+            "Skipped {dropped} URL(s) from sitemap {url} not matching enqueue strategy '{}' (or using a non-http(s) \
+             scheme). Enable debug logs to see each skipped URL.",
+            options.enqueue_strategy
+        );
+    }
 }
 
 /// Where [`parse_sitemap`] reads a sitemap from (`SitemapSource`).
@@ -266,11 +325,13 @@ struct ParseState<'a> {
     /// entry is queued once (crawlee#4412).
     visited: HashSet<String>,
     ready: VecDeque<ParsedSitemapItem>,
+    /// The sitemap being read: its reader, URL and depth, and the pages dropped so far.
+    current: Option<(SitemapReader, String, u32, usize)>,
 }
 
 /// The pages of the sitemaps of `sources`, following nested sitemaps (each fetched once), as
 /// they are read (`parseSitemap`). Sitemaps are fetched one at a time, when the stream is polled
-/// for more.
+/// for more, and their entries come out as their bodies are parsed.
 pub fn parse_sitemap<'a>(
     sources: impl IntoIterator<Item = SitemapSource>,
     client: &'a dyn HttpClient,
@@ -285,41 +346,65 @@ pub fn parse_sitemap<'a>(
         })
         .map(|source| (source, 0))
         .collect();
-    let state = ParseState { client, options, sources, visited, ready: VecDeque::new() };
+    let state = ParseState { client, options, sources, visited, ready: VecDeque::new(), current: None };
     stream::unfold(state, |mut state| async move {
         loop {
             if let Some(item) = state.ready.pop_front() {
                 return Some((item, state));
             }
+            if let Some((reader, url, depth, dropped)) = &mut state.current {
+                match reader.items.recv().await {
+                    Some(item) => {
+                        if let Some(item) = keep_item(item, url, state.options, dropped) {
+                            let (url, depth) = (url.clone(), *depth);
+                            state.queue_item(item, &url, depth);
+                        }
+                    }
+                    None => {
+                        let (reader, url, _, dropped) = state.current.take().expect("matched above");
+                        finish_sitemap(reader, &url, dropped, state.options).await;
+                    }
+                }
+                continue;
+            }
             let (source, depth) = state.sources.pop_front()?;
             if state.options.max_depth.is_some_and(|max| depth > max) {
                 continue;
             }
-            let (items, origin) = match source {
+            match source {
                 SitemapSource::Url(url) => {
-                    let Some(items) = fetch_sitemap_items(&url, state.client, state.options).await else { continue };
-                    (items, url)
-                }
-                SitemapSource::Raw(content) => (raw_sitemap_items(&content, state.options), raw_origin(&content)),
-            };
-            for item in items {
-                match item {
-                    SitemapItem::Sitemap(nested) => {
-                        if state.visited.insert(normalize_sitemap_url(&nested)) {
-                            state.sources.push_back((SitemapSource::Url(nested.clone()), depth + 1));
-                            if state.options.emit_nested_sitemaps {
-                                state.ready.push_back(ParsedSitemapItem::NestedSitemap(nested));
-                            }
-                        }
+                    if let Some(reader) = open_sitemap(&url, state.client, state.options).await {
+                        state.current = Some((reader, url, depth, 0));
                     }
-                    SitemapItem::Url(page) => state.ready.push_back(ParsedSitemapItem::Url(SitemapEntry {
-                        url: page,
-                        origin_sitemap_url: origin.clone(),
-                    })),
+                }
+                SitemapSource::Raw(content) => {
+                    let origin = raw_origin(&content);
+                    for item in raw_sitemap_items(&content, state.options) {
+                        state.queue_item(item, &origin, depth);
+                    }
                 }
             }
         }
     })
+}
+
+impl ParseState<'_> {
+    /// Queues a nested sitemap to follow (once), or a page to give.
+    fn queue_item(&mut self, item: SitemapItem, origin: &str, depth: u32) {
+        match item {
+            SitemapItem::Sitemap(nested) => {
+                if self.visited.insert(normalize_sitemap_url(&nested)) {
+                    self.sources.push_back((SitemapSource::Url(nested.clone()), depth + 1));
+                    if self.options.emit_nested_sitemaps {
+                        self.ready.push_back(ParsedSitemapItem::NestedSitemap(nested));
+                    }
+                }
+            }
+            SitemapItem::Url(page) => self
+                .ready
+                .push_back(ParsedSitemapItem::Url(SitemapEntry { url: page, origin_sitemap_url: origin.to_owned() })),
+        }
+    }
 }
 
 /// Page URLs from sitemaps.
