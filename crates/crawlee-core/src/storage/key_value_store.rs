@@ -591,6 +591,11 @@ impl KeyValueStore {
         Ok(())
     }
 
+    /// Forgets the auto-saved values of this store without saving them (`clearCache`).
+    pub fn clear_cache(&self) {
+        self.auto_saved.values.lock().clear();
+    }
+
     pub async fn drop_storage(self) -> StorageResult<()> {
         self.backend.drop_storage().await?;
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());

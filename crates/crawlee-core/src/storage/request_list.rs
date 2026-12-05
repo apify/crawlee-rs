@@ -12,7 +12,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
-use std::io::{Read as _, Write as _};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -653,19 +652,11 @@ async fn add_requests_from_sources(
 
 /// A gzipped JSON array, as `serializeArray` of JS writes it.
 fn serialize_requests(requests: &[Request]) -> StorageResult<Bytes> {
-    let json = serde_json::to_vec(requests)?;
-    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
-    encoder
-        .write_all(&json)
-        .and_then(|()| encoder.finish())
-        .map(Bytes::from)
-        .map_err(|err| StorageError::Backend(err.into()))
+    crate::serialization::serialize_array(requests).map(Bytes::from).map_err(|err| StorageError::Backend(err.into()))
 }
 
 fn deserialize_requests(compressed: &[u8]) -> StorageResult<Vec<Request>> {
-    let mut json = Vec::new();
-    flate2::read::GzDecoder::new(compressed).read_to_end(&mut json).map_err(|err| StorageError::Backend(err.into()))?;
-    Ok(serde_json::from_slice(&json)?)
+    crate::serialization::deserialize_array(compressed).map_err(|err| StorageError::Backend(err.into()))
 }
 
 #[async_trait]
@@ -944,12 +935,7 @@ mod tests {
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         let record = store.get_record("some-key").await.unwrap().unwrap();
         assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_BINARY));
-        let saved: Vec<Value> = serde_json::from_slice(&{
-            let mut json = Vec::new();
-            flate2::read::GzDecoder::new(&record.value[..]).read_to_end(&mut json).unwrap();
-            json
-        })
-        .unwrap();
+        let saved: Vec<Value> = crate::serialization::deserialize_array(&record.value).unwrap();
         assert_eq!(saved[1]["uniqueKey"], "http://example.com/3");
 
         // A remote list without a fetcher cannot be read.

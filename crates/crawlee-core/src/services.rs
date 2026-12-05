@@ -502,8 +502,11 @@ impl CachedStorage {
 #[derive(Default)]
 pub(crate) struct StorageInstances {
     /// With the backend, whose address is only a key while it is alive.
-    entries: HashMap<(StorageKind, usize, CacheKey), (Weak<dyn StorageBackend>, CachedStorage)>,
+    entries: HashMap<InstanceKey, (Weak<dyn StorageBackend>, CachedStorage)>,
 }
+
+/// The kind of a storage, the address of its backend, and its id, name or alias.
+type InstanceKey = (StorageKind, usize, CacheKey);
 
 impl StorageInstances {
     fn get(&self, kind: StorageKind, backend: usize, key: &CacheKey) -> Option<CachedStorage> {
