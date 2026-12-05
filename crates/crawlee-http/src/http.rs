@@ -671,13 +671,7 @@ impl HttpPipeline {
                     request.url,
                     request.id.as_deref().unwrap_or_default()
                 );
-                let jar = crawlee_http_client::CookieJar::new();
-                for pair in [lower, upper].into_iter().flat_map(|header| header.split(';')).map(str::trim) {
-                    if !pair.is_empty() {
-                        jar.set_cookie(pair, &url);
-                    }
-                }
-                Some(jar.cookie_header(&url).unwrap_or_default())
+                Some(crawlee_http_client::merge_cookies(&url, &[lower, upper]))
             }
             _ => None,
         };

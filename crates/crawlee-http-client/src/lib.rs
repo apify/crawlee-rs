@@ -23,10 +23,11 @@ use http::header::{AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION, SET_COO
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use url::Url;
 
-pub use crate::cookies::CookieJar;
+pub use crate::cookies::{CookieJar, cookies_from_response, merge_cookies};
 pub use crate::fingerprint::{FingerprintBrowser, FingerprintDevice, FingerprintPlatform, SessionFingerprint};
 #[cfg(feature = "reqwest")]
 pub use crate::reqwest_transport::ReqwestTransport;
+pub use cookie_store::RawCookie;
 
 /// Maximum number of redirects followed, as in Crawlee for JS.
 pub const MAX_REDIRECTS: usize = 10;
