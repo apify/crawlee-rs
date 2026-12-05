@@ -218,7 +218,6 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 url: request.url,
                 body: "User-agent: *\nAllow: /".into(),
-                redirects: Vec::new(),
             })
         }
     }
@@ -257,7 +256,6 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 url: request.url,
                 body: Default::default(),
-                redirects: Vec::new(),
             })
         }
     }
@@ -308,7 +306,6 @@ mod tests {
                 headers: http::HeaderMap::new(),
                 url: request.url,
                 body: body.into(),
-                redirects: Vec::new(),
             })
         }
     }

@@ -453,7 +453,7 @@ impl HttpContext {
     }
 
     /// Whether the request was not fetched (`skip_navigation`): the handler has no response.
-    pub fn is_navigation_skipped(&self) -> bool {
+    pub(crate) fn is_navigation_skipped(&self) -> bool {
         self.response.is_none()
     }
 
@@ -489,13 +489,8 @@ impl HttpContext {
     }
 
     #[track_caller]
-    pub fn body_handle(&self) -> &Arc<Body> {
+    pub(crate) fn body_handle(&self) -> &Arc<Body> {
         &self.navigated("body_handle").body
-    }
-
-    /// The parsed document, shared with [`HtmlContext`](crate::HtmlContext).
-    pub(crate) fn document_slot(&self) -> &Arc<Mutex<Option<Document>>> {
-        &self.document
     }
 
     /// The elements matching `selector`, handed to `f` on the blocking thread pool
@@ -772,7 +767,6 @@ impl HttpPipeline {
     fn map_client_error(&self, err: HttpClientError) -> anyhow::Error {
         match err {
             HttpClientError::Proxy(message) => SessionError::new(message).into(),
-            err @ HttpClientError::BodyTooLarge { .. } => NonRetryableError::new(err.to_string()).into(),
             HttpClientError::Timeout(_) => self.navigation_timed_out(),
             err => err.into(),
         }

@@ -806,7 +806,6 @@ impl crawlee_http_client::HttpClient for SendRecorder {
             headers: http::HeaderMap::new(),
             url,
             body: bytes::Bytes::new(),
-            redirects: Vec::new(),
         })
     }
 }
@@ -1541,7 +1540,6 @@ impl crawlee_http_client::HttpClient for RobotsClient {
             headers: http::HeaderMap::new(),
             url: request.url,
             body: body.into(),
-            redirects: Vec::new(),
         })
     }
 }

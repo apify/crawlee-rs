@@ -176,11 +176,6 @@ Things crawlee-rs has that Crawlee for JS does not, kept because they are worth 
 | `SessionPool::new(options, proxies)` | Builds a pool that is not tied to a crawler, with the proxy source its sessions take their proxies from | Several crawlers can share one pool; JS gets the proxy configuration from the crawler instead |
 | Extra `FinalStatistics` fields | Besides JS's ten fields: retries, min/max durations, status codes, errors and retry errors with their snapshots | They are in the saved statistics anyway; a run's result is the natural place to read them |
 | A 30 s default timeout of `send_request` (`SEND_REQUEST_TIMEOUT`) | `send_request` from a handler gives up after 30 s unless `timeout` says otherwise | JS has no default: only the request handler timeout bounds it, so a hung request holds its slot until then |
-| `redirects` of `HttpResponse` and `StreamingResponse` | Every URL visited before the final one, in order | The redirect chain is otherwise lost; it is free to keep |
-| `ResponseBody::set_max_size` | Reading a streamed body past a size fails with `BodyTooLarge`, which fails the request without retries | Bounds memory on unexpectedly large downloads; a retry would get the same body |
-| `ReqwestTransport::with_pool_idle_timeout` | How long idle connections, and the clients of proxies not used, are kept (90 s by default) | Tunes connection reuse against the memory of idle proxy clients |
-| `HtmlContext::with_html_inline` | Runs a closure on the parsed page on the current thread, where `with_html` uses the blocking thread pool | Saves a thread hop for small pages |
-| `HttpContext::is_navigation_skipped`, `body_handle` | Whether the request was fetched, so a handler can check before the response members panic; the shared body with its decoded text | Rust's response members panic after `skip_navigation` rather than throw (see `skipNavigation`); the handle lets helpers share the decoded body |
 | Builder `services()` and `options()`, crawler `dataset()`, `key_value_store()`, `sessions()`, `id()` | Pass all the services or all the options at once; reach the crawler's storages, sessions and id | Rust has no options object to spread, and the crawler's storages are opened once per run |
 
 ## Behavior differences not yet covered by golden cases

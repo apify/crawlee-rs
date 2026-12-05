@@ -280,7 +280,6 @@ impl HttpClient for Recording {
             headers,
             url: request.url,
             body: Bytes::from_static(b"<title>t</title>"),
-            redirects: Vec::new(),
         })
     }
 }
@@ -530,7 +529,6 @@ async fn post_navigation_hooks_can_replace_the_response() {
             headers,
             url: ctx.response.url.clone(),
             body: Bytes::from_static(body.as_bytes()),
-            redirects: Vec::new(),
         };
         // Refetched "after solving a challenge".
         tokio::time::sleep(Duration::from_millis(20)).await;

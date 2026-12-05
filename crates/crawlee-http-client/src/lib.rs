@@ -55,8 +55,6 @@ pub struct HttpResponse {
     /// The URL the response came from, after redirects.
     pub url: Url,
     pub body: Bytes,
-    /// Every URL visited before `url`, in order.
-    pub redirects: Vec<Url>,
 }
 
 impl HttpResponse {
@@ -71,7 +69,6 @@ impl From<HttpResponse> for StreamingResponse {
             status: response.status,
             headers: response.headers,
             url: response.url,
-            redirects: response.redirects,
             body: ResponseBody::from_bytes(response.body),
         }
     }
@@ -94,8 +91,6 @@ pub struct ResponseBody {
     source: BodySource,
     /// The exact length, when known (`Content-Length` of a body that is not decompressed).
     exact_len: Option<u64>,
-    max_size: Option<usize>,
-    read: usize,
     deadline: Option<(tokio::time::Instant, Duration)>,
 }
 
@@ -105,12 +100,11 @@ impl std::fmt::Debug for ResponseBody {
     }
 }
 
-/// The buffer a body of `exact_len` bytes is read into: preallocated when the length is known and
-/// within the limit.
-fn body_buffer(exact_len: Option<u64>, max_size: Option<usize>) -> BytesMut {
+/// The buffer a body of `exact_len` bytes is read into: preallocated when the length is known.
+fn body_buffer(exact_len: Option<u64>) -> BytesMut {
     match exact_len.and_then(|len| usize::try_from(len).ok()) {
-        Some(len) if max_size.is_none_or(|limit| len <= limit) => BytesMut::with_capacity(len),
-        _ => BytesMut::new(),
+        Some(len) => BytesMut::with_capacity(len),
+        None => BytesMut::new(),
     }
 }
 
@@ -118,18 +112,12 @@ impl ResponseBody {
     /// A body that is already in memory.
     pub fn from_bytes(bytes: Bytes) -> Self {
         let exact_len = Some(bytes.len() as u64);
-        ResponseBody { source: BodySource::Bytes(Some(bytes)), exact_len, max_size: None, read: 0, deadline: None }
+        ResponseBody { source: BodySource::Bytes(Some(bytes)), exact_len, deadline: None }
     }
 
     /// A body read from `stream`. `exact_len` is its length when known in advance.
     pub fn from_stream(stream: impl BodyStream + 'static, exact_len: Option<u64>) -> Self {
-        ResponseBody {
-            source: BodySource::Stream(Box::new(stream)),
-            exact_len,
-            max_size: None,
-            read: 0,
-            deadline: None,
-        }
+        ResponseBody { source: BodySource::Stream(Box::new(stream)), exact_len, deadline: None }
     }
 
     /// The exact length of the body, when known in advance.
@@ -137,17 +125,13 @@ impl ResponseBody {
         self.exact_len
     }
 
-    /// Reading more than `max_size` bytes fails with [`HttpClientError::BodyTooLarge`].
-    pub fn set_max_size(&mut self, max_size: Option<usize>) {
-        self.max_size = max_size;
-    }
-
     /// Reading after `deadline` fails with [`HttpClientError::Timeout`] of `timeout`.
     pub fn set_deadline(&mut self, deadline: tokio::time::Instant, timeout: Duration) {
         self.deadline = Some((deadline, timeout));
     }
 
-    async fn next_raw(&mut self) -> Result<Option<Bytes>, HttpClientError> {
+    /// The next chunk of the body, or `None` at its end.
+    pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
         match &mut self.source {
             BodySource::Bytes(bytes) => Ok(bytes.take()),
             BodySource::Stream(stream) => match self.deadline {
@@ -159,26 +143,6 @@ impl ResponseBody {
         }
     }
 
-    /// The next chunk of the body, or `None` at its end.
-    pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
-        if let Some(limit) = self.max_size
-            && self.read == 0
-            && self.exact_len.is_some_and(|len| len > limit as u64)
-        {
-            return Err(HttpClientError::BodyTooLarge { limit });
-        }
-        let chunk = self.next_raw().await?;
-        if let Some(chunk) = &chunk {
-            self.read += chunk.len();
-            if let Some(limit) = self.max_size
-                && self.read > limit
-            {
-                return Err(HttpClientError::BodyTooLarge { limit });
-            }
-        }
-        Ok(chunk)
-    }
-
     /// The whole body. A body of a single chunk is not copied.
     pub async fn bytes(mut self) -> Result<Bytes, HttpClientError> {
         let Some(first) = self.chunk().await? else {
@@ -187,7 +151,7 @@ impl ResponseBody {
         let Some(second) = self.chunk().await? else {
             return Ok(first);
         };
-        let mut buffer = body_buffer(self.exact_len, self.max_size);
+        let mut buffer = body_buffer(self.exact_len);
         buffer.extend_from_slice(&first);
         buffer.extend_from_slice(&second);
         while let Some(chunk) = self.chunk().await? {
@@ -206,8 +170,6 @@ pub struct StreamingResponse {
     pub headers: HeaderMap,
     /// The URL the response came from, after redirects.
     pub url: Url,
-    /// Every URL visited before `url`, in order.
-    pub redirects: Vec<Url>,
     pub body: ResponseBody,
 }
 
@@ -223,8 +185,8 @@ impl StreamingResponse {
 
     /// Reads the body into an [`HttpResponse`].
     pub async fn into_response(self) -> Result<HttpResponse, HttpClientError> {
-        let StreamingResponse { status, headers, url, redirects, body } = self;
-        Ok(HttpResponse { status, headers, url, redirects, body: body.bytes().await? })
+        let StreamingResponse { status, headers, url, body } = self;
+        Ok(HttpResponse { status, headers, url, body: body.bytes().await? })
     }
 }
 
@@ -288,8 +250,6 @@ pub enum HttpClientError {
     /// The request, or a redirect, goes to another scheme than `http` or `https`.
     #[error("Invalid request URL '{0}': unsupported URL scheme (only http and https are allowed).")]
     UnsupportedScheme(Url),
-    #[error("Response body exceeds the limit of {limit} bytes")]
-    BodyTooLarge { limit: usize },
     #[error("Proxy error: {0}")]
     Proxy(String),
     #[error("Connection error: {0}")]
@@ -375,7 +335,7 @@ impl<T: Transport> RedirectingClient<T> {
         };
 
         let mut current = initial;
-        let mut redirects = Vec::new();
+        let mut redirects = 0;
 
         loop {
             if !matches!(current.url.scheme(), "http" | "https") {
@@ -384,7 +344,7 @@ impl<T: Transport> RedirectingClient<T> {
             let mut hop = current.clone();
             apply_cookies(&mut hop, &jar);
 
-            let mut response = self.transport.fetch_streaming(hop, &transport_options).await?;
+            let response = self.transport.fetch_streaming(hop, &transport_options).await?;
             jar.store_response_cookies(
                 response.headers.get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok()),
                 &response.url,
@@ -393,11 +353,9 @@ impl<T: Transport> RedirectingClient<T> {
             let location =
                 response.status.is_redirection().then(|| response.header(LOCATION).map(str::to_owned)).flatten();
             let Some(location) = location else {
-                response.redirects = redirects;
                 return Ok(response);
             };
             if options.redirect == RedirectMode::Manual {
-                response.redirects = redirects;
                 return Ok(response);
             }
             drain_redirect_body(response.body).await;
@@ -405,7 +363,7 @@ impl<T: Transport> RedirectingClient<T> {
                 return Err(HttpClientError::UnexpectedRedirect(current.url));
             }
 
-            if redirects.len() >= MAX_REDIRECTS {
+            if redirects >= MAX_REDIRECTS {
                 return Err(HttpClientError::TooManyRedirects { max: MAX_REDIRECTS, url: current.url });
             }
             let next_url = response.url.join(&location).map_err(|_| HttpClientError::InvalidRedirect {
@@ -431,7 +389,8 @@ impl<T: Transport> RedirectingClient<T> {
             }
             next.url = next_url;
 
-            redirects.push(std::mem::replace(&mut current, next).url);
+            current = next;
+            redirects += 1;
         }
     }
 }
@@ -443,8 +402,13 @@ async fn drain_redirect_body(mut body: ResponseBody) {
     if body.exact_len().is_some_and(|len| len > MAX_DRAINED as u64) {
         return;
     }
-    body.set_max_size(Some(MAX_DRAINED));
-    while let Ok(Some(_)) = body.chunk().await {}
+    let mut read = 0;
+    while let Ok(Some(chunk)) = body.chunk().await {
+        read += chunk.len();
+        if read > MAX_DRAINED {
+            return;
+        }
+    }
 }
 
 /// Sets the `Cookie` header from the jar, merged with any explicit `Cookie` header of the request.
@@ -536,13 +500,7 @@ mod tests {
             }
             let url = request.url.clone();
             self.seen.lock().push(request);
-            Ok(HttpResponse {
-                status: StatusCode::from_u16(status).unwrap(),
-                headers: map,
-                url,
-                body: Bytes::new(),
-                redirects: Vec::new(),
-            })
+            Ok(HttpResponse { status: StatusCode::from_u16(status).unwrap(), headers: map, url, body: Bytes::new() })
         }
     }
 
@@ -568,7 +526,6 @@ mod tests {
             .unwrap();
 
         assert_eq!(response.url.as_str(), "https://other.dev/final");
-        assert_eq!(response.redirects.len(), 2);
 
         let seen = client.transport().seen.lock();
         assert_eq!(seen[1].method, Method::GET, "302 after POST becomes GET");
@@ -610,22 +567,13 @@ mod tests {
     }
 
     #[test]
-    fn a_known_length_within_the_limit_preallocates_the_body() {
-        assert_eq!(body_buffer(Some(4096), Some(10_000)).capacity(), 4096);
-        assert_eq!(body_buffer(Some(4096), None).capacity(), 4096);
-        assert_eq!(body_buffer(Some(20_000), Some(10_000)).capacity(), 0, "too large: fails before reading");
+    fn a_known_length_preallocates_the_body() {
+        assert_eq!(body_buffer(Some(4096)).capacity(), 4096);
+        assert_eq!(body_buffer(None).capacity(), 0);
     }
 
     #[tokio::test]
-    async fn body_limits_and_deadlines_apply_when_reading() {
-        let mut body = ResponseBody::from_stream(Chunks(vec![b"abc"]), Some(10));
-        body.set_max_size(Some(5));
-        assert!(matches!(body.chunk().await, Err(HttpClientError::BodyTooLarge { limit: 5 })), "by the length");
-
-        let mut body = ResponseBody::from_stream(Chunks(vec![b"abc", b"def"]), None);
-        body.set_max_size(Some(5));
-        assert!(matches!(body.bytes().await, Err(HttpClientError::BodyTooLarge { limit: 5 })));
-
+    async fn deadlines_apply_when_reading() {
         let mut body = ResponseBody::from_stream(Chunks(vec![b"abc", b"def"]), None);
         let timeout = Duration::from_millis(50);
         body.set_deadline(tokio::time::Instant::now() + timeout, timeout);

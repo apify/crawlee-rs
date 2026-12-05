@@ -562,13 +562,6 @@ impl HtmlContext {
         self.http.with_document("with_html", f).await
     }
 
-    /// Like [`with_html`](Self::with_html), but on the current thread. Fine for small pages;
-    /// large documents are better parsed with `with_html`.
-    pub fn with_html_inline<R>(&self, f: impl FnOnce(&Document) -> R) -> R {
-        let xml = self.http.content_type().parses_as_xml();
-        with_document(self.http.body_handle(), xml, self.http.document_slot(), f)
-    }
-
     /// Absolute URLs of the `href`s of elements matching `selector` (default `a`), resolved
     /// against `base_url`, else the loaded URL (`extractLinks({ selector, baseUrl })`). A
     /// `<base href>` applies, resolved against that URL.

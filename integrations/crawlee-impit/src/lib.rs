@@ -463,7 +463,7 @@ impl Transport for ImpitTransport {
         let url = response.url().clone();
         let exact_len = response.content_length();
         let body = ResponseBody::from_stream(ImpitResponseBody(response), exact_len);
-        Ok(StreamingResponse { status, headers, url, body, redirects: Vec::new() })
+        Ok(StreamingResponse { status, headers, url, body })
     }
 }
 

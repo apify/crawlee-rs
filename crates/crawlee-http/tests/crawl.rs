@@ -475,7 +475,7 @@ async fn typed_json_legacy_charsets_and_cookies() {
                 }
             } else {
                 let title = ctx.with_html(|doc| doc.title()).await?;
-                ctx.push_data(&json!({ "title": title, "encoding": ctx.body_handle().encoding().name() }))?;
+                ctx.push_data(&json!({ "title": title }))?;
             }
             Ok(())
         })
@@ -490,8 +490,8 @@ async fn typed_json_legacy_charsets_and_cookies() {
 
     let items = items(crawler.dataset().await.unwrap()).await;
     assert!(items.contains(&json!({ "id": 2, "name": "two" })));
-    assert!(items.contains(&json!({ "title": "Žluťoučký kůň", "encoding": "windows-1250" })));
-    assert!(items.contains(&json!({ "title": "Private", "encoding": "UTF-8" })));
+    assert!(items.contains(&json!({ "title": "Žluťoučký kůň" })), "decoded from windows-1250");
+    assert!(items.contains(&json!({ "title": "Private" })));
 }
 
 #[tokio::test]
