@@ -441,6 +441,71 @@ async fn deferred_cleanups_run_after_the_error_handlers_in_reverse_order() {
 }
 
 #[tokio::test]
+async fn pipeline_cleanups_get_the_failure_after_the_error_handlers() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (in_handler, in_error_handler) = (seen.clone(), seen.clone());
+
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(move |ctx: BasicContext| {
+            let seen = in_handler.clone();
+            async move {
+                let attempt = ctx.request().retry_count;
+                let in_cleanup = seen.clone();
+                ctx.on_cleanup(move |failure: crawlee_basic::CleanupFailure| async move {
+                    let failure = failure.map(|error| format!("{error:#}"));
+                    in_cleanup.lock().push(format!("cleanup {attempt}: {failure:?}"));
+                    Ok(())
+                });
+                if attempt == 0 {
+                    anyhow::bail!("boom")
+                }
+                Ok(())
+            }
+        })
+        .error_handler(move |_ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let seen = in_error_handler.clone();
+            async move {
+                seen.lock().push("error handler".into());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(*seen.lock(), ["error handler", "cleanup 0: Some(\"boom\")", "cleanup 1: None"]);
+}
+
+#[tokio::test]
+async fn a_failing_pipeline_cleanup_stops_the_crawl() {
+    let ran: Arc<Mutex<Vec<u32>>> = Arc::default();
+    let log = ran.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                let first = log.clone();
+                ctx.on_cleanup(move |_| async move {
+                    first.lock().push(1);
+                    Ok(())
+                });
+                ctx.on_cleanup(|_| async { anyhow::bail!("cannot close") });
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    let error = crawler.run(["https://a.dev/"]).await.unwrap_err();
+    assert!(error.chain().any(|cause| cause.is::<crawlee_basic::ContextPipelineCleanupError>()), "{error:#}");
+    assert!(format!("{error:#}").contains("cannot close"), "{error:#}");
+    assert!(ran.lock().is_empty(), "the cleanups registered before the failing one are skipped");
+}
+
+#[tokio::test]
 async fn context_id_is_per_attempt_and_shared_with_its_error_handler() {
     let ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let (in_handler, in_error_handler, in_failed_request_handler) = (ids.clone(), ids.clone(), ids.clone());

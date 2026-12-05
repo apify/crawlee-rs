@@ -78,6 +78,13 @@ pub struct PersistentRateLimitError {
     pub reason: String,
 }
 
+/// A cleanup registered with [`BasicContext::on_cleanup`](crate::BasicContext::on_cleanup)
+/// failed (`ContextPipelineCleanupError`). Like in Crawlee for JS, this is a critical error: it
+/// stops the crawl.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct ContextPipelineCleanupError(pub anyhow::Error);
+
 /// The request handler did not finish in time.
 #[derive(Debug, thiserror::Error)]
 #[error("requestHandler timed out after {secs} seconds ({request_id}).")]
@@ -123,7 +130,10 @@ impl ErrorKind {
             if cause.is::<RetryRequestError>() {
                 return ErrorKind::RetryRequest;
             }
-            if cause.is::<CriticalError>() || cause.is::<MissingRouteError>() || cause.is::<PersistentRateLimitError>()
+            if cause.is::<CriticalError>()
+                || cause.is::<MissingRouteError>()
+                || cause.is::<PersistentRateLimitError>()
+                || cause.is::<ContextPipelineCleanupError>()
             {
                 return ErrorKind::Critical;
             }

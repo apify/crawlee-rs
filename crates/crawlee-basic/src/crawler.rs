@@ -1913,8 +1913,8 @@ where
             Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err).await,
         };
         // After the error handlers have seen the context, as the cleanups of the context
-        // pipeline in Crawlee for JS.
-        scope.run_deferred_cleanups().await;
+        // pipeline in Crawlee for JS. A failing one is critical, and takes over the outcome.
+        scope.run_deferred_cleanups().await?;
         outcome
     }
 
@@ -1975,7 +1975,12 @@ where
         let (request, err) = match skip_of(&err) {
             Some((reason, message)) => {
                 match self.try_skip_request(shared, SkippedRequest { request, reason, message }).await {
-                    Ok(()) => return Ok(()),
+                    Ok(()) => {
+                        if let Some(attempt) = attempt {
+                            attempt.record_failure(Arc::new(err));
+                        }
+                        return Ok(());
+                    }
                     // A failing skip makes this an ordinary failure, retried.
                     Err(failed) => *failed,
                 }
@@ -2114,6 +2119,9 @@ where
                 Ok(manager.reclaim_request(request, true).await?)
             })
             .await?;
+            if let Some(attempt) = attempt {
+                attempt.record_failure(Arc::new(error));
+            }
             return Ok(());
         }
 
@@ -2121,10 +2129,17 @@ where
         request.push_error_message(message.clone());
 
         if kind == ErrorKind::Critical {
+            // The error itself stops the crawl; the cleanups get its text.
+            if let Some(attempt) = attempt {
+                attempt.record_failure(Arc::new(anyhow::anyhow!("{error:#}")));
+            }
             return Err(error);
         }
 
         let error = Arc::new(error);
+        if let Some(attempt) = attempt {
+            attempt.record_failure(error.clone());
+        }
 
         if self.can_be_retried(request, kind) {
             if shared.statistics.add_retry_error(&message) {
@@ -2267,7 +2282,7 @@ where
         };
         // Without an attempt, nothing else runs what the handler registered.
         if attempt.is_none() {
-            scope.run_deferred_cleanups().await;
+            scope.run_deferred_cleanups().await?;
         }
         result
     }
