@@ -119,6 +119,25 @@ pub struct Request {
     pub loaded_url: Option<String>,
     /// ISO 8601 time the request was handled; `None` while pending.
     pub handled_at: Option<String>,
+    /// What a stored request held in `errorMessages` and `headers` that is not a string.
+    stored: StoredValues,
+}
+
+/// The `errorMessages` and `headers` of a stored request, as they were stored, when they hold
+/// values that are not strings (`null`s, numbers), which JS keeps. [`Request::error_messages`] and
+/// [`Request::headers`] hold them as text (numbers and booleans) or not at all (the rest); written
+/// back, the stored values are kept where the typed fields still hold what they were read as.
+#[derive(Clone, Debug, Default)]
+struct StoredValues {
+    error_messages: Option<Vec<Value>>,
+    headers: Option<Map<String, Value>>,
+}
+
+/// Requests are equal by their fields; how a stored request held its values does not count.
+impl PartialEq for StoredValues {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -155,6 +174,7 @@ impl Request {
             error_messages: Vec::new(),
             loaded_url: None,
             handled_at: None,
+            stored: StoredValues::default(),
         }
     }
 
@@ -442,6 +462,7 @@ impl RequestBuilder {
             error_messages: Vec::new(),
             loaded_url: None,
             handled_at: None,
+            stored: StoredValues::default(),
         })
     }
 }
@@ -558,8 +579,8 @@ struct RequestWireRef<'a> {
     payload: &'a Option<String>,
     no_retry: bool,
     retry_count: u32,
-    error_messages: &'a [String],
-    headers: &'a IndexMap<String, String>,
+    error_messages: ErrorMessagesOut<'a>,
+    headers: HeadersOut<'a>,
     user_data: UserDataWithBag<'a>,
     #[serde(skip_serializing_if = "Option::is_none")]
     loaded_url: &'a Option<String>,
@@ -577,13 +598,76 @@ impl Serialize for Request {
             payload: &self.payload,
             no_retry: self.no_retry,
             retry_count: self.retry_count,
-            error_messages: &self.error_messages,
-            headers: &self.headers,
+            error_messages: ErrorMessagesOut {
+                typed: &self.error_messages,
+                stored: self.stored.error_messages.as_deref(),
+            },
+            headers: HeadersOut { typed: &self.headers, stored: self.stored.headers.as_ref() },
             user_data: UserDataWithBag { user_data: &self.user_data, crawlee: &self.crawlee },
             loaded_url: &self.loaded_url,
             handled_at: &self.handled_at,
         }
         .serialize(serializer)
+    }
+}
+
+/// `errorMessages` to write: the stored entries, while the typed list still starts with what they
+/// were read as, then the messages added since.
+struct ErrorMessagesOut<'a> {
+    typed: &'a [String],
+    stored: Option<&'a [Value]>,
+}
+
+impl Serialize for ErrorMessagesOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        let Some(stored) = self.stored else {
+            return self.typed.serialize(serializer);
+        };
+        let read: Vec<String> = stored.iter().cloned().filter_map(scalar_text).collect();
+        if !self.typed.starts_with(&read) {
+            return self.typed.serialize(serializer);
+        }
+        let mut seq = serializer.serialize_seq(Some(stored.len() + self.typed.len() - read.len()))?;
+        for value in stored {
+            seq.serialize_element(value)?;
+        }
+        for message in &self.typed[read.len()..] {
+            seq.serialize_element(message)?;
+        }
+        seq.end()
+    }
+}
+
+/// `headers` to write: each stored header in its place, as stored while the typed map still holds
+/// what it was read as (or, for a value that was not read, does not hold it), else as the typed
+/// map holds it; then the headers added since.
+struct HeadersOut<'a> {
+    typed: &'a IndexMap<String, String>,
+    stored: Option<&'a Map<String, Value>>,
+}
+
+impl Serialize for HeadersOut<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let Some(stored) = self.stored else {
+            return self.typed.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(None)?;
+        for (name, value) in stored {
+            match (self.typed.get(name), scalar_text(value.clone())) {
+                (Some(typed), Some(read)) if *typed == read => map.serialize_entry(name, value)?,
+                (None, None) => map.serialize_entry(name, value)?,
+                (Some(typed), _) => map.serialize_entry(name, typed)?,
+                (None, Some(_)) => {}
+            }
+        }
+        for (name, value) in self.typed {
+            if !stored.contains_key(name) {
+                map.serialize_entry(name, value)?;
+            }
+        }
+        map.end()
     }
 }
 
@@ -674,6 +758,11 @@ struct RequestWire {
 impl<'de> Deserialize<'de> for Request {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut wire = RequestWire::deserialize(deserializer)?;
+        let is_text = |value: &Value| value.is_string();
+        let stored = StoredValues {
+            error_messages: (!wire.error_messages.iter().all(is_text)).then(|| wire.error_messages.clone()),
+            headers: (!wire.headers.values().all(is_text)).then(|| wire.headers.clone()),
+        };
         let crawlee = match wire.user_data.remove("__crawlee") {
             Some(Value::Object(bag)) => crawlee_request_data(bag),
             _ => CrawleeRequestData::default(),
@@ -692,6 +781,7 @@ impl<'de> Deserialize<'de> for Request {
             error_messages: wire.error_messages.into_iter().filter_map(scalar_text).collect(),
             loaded_url: wire.loaded_url,
             handled_at: wire.handled_at,
+            stored,
         })
     }
 }
@@ -750,6 +840,21 @@ mod tests {
         // A Crawlee value of another type is kept as it was, for the implementation that wrote it.
         let written = serde_json::to_value(&request).unwrap();
         assert_eq!(written["userData"]["__crawlee"], json!({ "sessionId": "s1", "crawlDepth": "2", "custom": true }));
+        // So are other values, as JS keeps them, with what was changed since.
+        assert_eq!(written["errorMessages"], json!(["first", null, 42]));
+        assert_eq!(written["headers"], json!({ "Accept": "text/html", "X-Count": 3, "X-Null": null }));
+        let mut changed = request.clone();
+        changed.push_error_message("second");
+        changed.headers.insert("Accept".to_owned(), "*/*".to_owned());
+        changed.headers.insert("X-New".to_owned(), "1".to_owned());
+        let written = serde_json::to_value(&changed).unwrap();
+        assert_eq!(written["errorMessages"], json!(["first", null, 42, "second"]));
+        assert_eq!(written["headers"], json!({ "Accept": "*/*", "X-Count": 3, "X-Null": null, "X-New": "1" }));
+        changed.error_messages.clear();
+        changed.headers.shift_remove("X-Count");
+        let written = serde_json::to_value(&changed).unwrap();
+        assert_eq!(written["errorMessages"], json!([]));
+        assert_eq!(written["headers"], json!({ "Accept": "*/*", "X-Null": null, "X-New": "1" }));
     }
 
     #[test]
