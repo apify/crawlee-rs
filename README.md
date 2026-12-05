@@ -265,8 +265,8 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
     and `max_requests_per_minute` caps the rate. As in JS, anything else (load signals, scaling
     steps) goes on a `ConcurrencySystem` of one's own, passed with `concurrency_system`, which its
     owner starts and stops.
-  - Custom load signals can be added that way. Not in Crawlee for JS: a signal whose `gates_task_start()`
-    returns `false` only steers scaling and never holds back a request start.
+  - Custom load signals can be added that way. A signal that should only steer scaling, as in JS,
+    returns no snapshots for the short window that decides request starts.
     `ConcurrencySystem::historical_status()` shows the load that scaling is based on.
 - **`#![forbid(unsafe_code)]`** holds in every crate. The lint is set at the workspace level.
 

@@ -1,6 +1,8 @@
 //! Conversions that behave like their JavaScript counterparts, where Crawlee for JS relies on them.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::LazyLock;
 
 /// `Number(text)` of JavaScript: `None` for `NaN`.
 pub(crate) fn number(text: &str) -> Option<f64> {
@@ -106,80 +108,186 @@ pub fn compare_utf16(a: &str, b: &str) -> Ordering {
 const WHITESPACE_CLASS: &str =
     r"\t\n\x0B\x0C\r \u{A0}\u{1680}\u{2000}-\u{200A}\u{2028}\u{2029}\u{202F}\u{205F}\u{3000}\u{FEFF}";
 
+/// JavaScript's `Canonicalize` for the `i` flag without `u`: the upper case of `c` when that is
+/// a single character and does not take a non-ASCII character to ASCII, else `c` itself.
+fn canonicalize(c: char) -> char {
+    let mut upper = c.to_uppercase();
+    match (upper.next(), upper.next()) {
+        (Some(u), None) if c.is_ascii() || !u.is_ascii() => u,
+        _ => c,
+    }
+}
+
+/// For each character that matches others under the `i` flag without `u`, every character it
+/// matches (itself included). Only BMP characters fold: without `u`, JavaScript sees a
+/// supplementary character as two surrogates, which fold to themselves.
+static CASE_CLASSES: LazyLock<HashMap<char, Vec<char>>> = LazyLock::new(|| {
+    let mut by_canonical: HashMap<char, Vec<char>> = HashMap::new();
+    for c in (0..=0xFFFF).filter_map(char::from_u32) {
+        by_canonical.entry(canonicalize(c)).or_default().push(c);
+    }
+    let mut classes = HashMap::new();
+    for class in by_canonical.into_values().filter(|class| class.len() > 1) {
+        for &c in &class {
+            classes.insert(c, class.clone());
+        }
+    }
+    classes
+});
+
+/// The characters `c` matches under the `i` flag without `u`, other than itself.
+fn case_variants(c: char) -> impl Iterator<Item = char> {
+    CASE_CLASSES.get(&c).into_iter().flatten().copied().filter(move |&other| other != c)
+}
+
 /// Translates the source of a JavaScript regular expression without the `u` flag into the
 /// syntax of `fancy_regex`, keeping its meaning: `\w`, `\d` and `\s` keep their JavaScript sets
 /// (ASCII word characters and digits, JavaScript whitespace), `.` excludes every line
-/// terminator, and escaped punctuation is a literal. `case_insensitive` is the `i` flag.
+/// terminator, and escaped punctuation is a literal. `case_insensitive` is the `i` flag, which
+/// folds case as JavaScript does without `u`: a literal letter also matches the letters with the
+/// same upper case, but the Kelvin sign and the long `ſ` match no ASCII letter.
 pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
     let mut out = String::with_capacity(source.len() * 2);
-    if case_insensitive {
-        out.push_str("(?i)");
-    }
     let mut chars = source.chars();
     let mut in_class = false;
     while let Some(c) = chars.next() {
-        match c {
+        let (literal, escaped) = match c {
             '\\' => {
                 let Some(next) = chars.next() else {
                     out.push_str("\\\\");
                     break;
                 };
-                let set = match next {
-                    'w' => Some((false, "0-9A-Za-z_")),
-                    'W' => Some((true, "0-9A-Za-z_")),
-                    'd' => Some((false, "0-9")),
-                    'D' => Some((true, "0-9")),
-                    's' => Some((false, WHITESPACE_CLASS)),
-                    'S' => Some((true, WHITESPACE_CLASS)),
-                    _ => None,
-                };
-                match set {
-                    // Inside a class, only the positive sets can be spliced in.
-                    Some((false, set)) if in_class => out.push_str(set),
-                    Some((negated, set)) if !in_class => {
-                        out.push_str(if negated { "[^" } else { "[" });
-                        out.push_str(set);
-                        out.push(']');
-                    }
-                    _ if next.is_ascii_punctuation() => {
-                        // `\/`, `\'` and the like are literals in JavaScript.
-                        let escaped = regex_syntax_escape(next);
-                        if in_class && next == '-' {
-                            out.push_str("\\-");
-                        } else {
-                            out.push_str(&escaped);
+                if let Some((negated, set)) = class_escape(next) {
+                    match (in_class, negated) {
+                        // Inside a class, only the positive sets can be spliced in.
+                        (true, false) => out.push_str(set),
+                        (true, true) => {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                        (false, _) => {
+                            out.push_str(if negated { "[^" } else { "[" });
+                            out.push_str(set);
+                            out.push(']');
                         }
                     }
-                    _ => {
+                    continue;
+                }
+                match escaped_literal(next, &mut chars, in_class) {
+                    Some(literal) => (literal, true),
+                    None => {
                         out.push('\\');
                         out.push(next);
+                        continue;
                     }
                 }
             }
             '[' if !in_class => {
                 in_class = true;
                 out.push('[');
+                if chars.as_str().starts_with('^') {
+                    chars.next();
+                    out.push('^');
+                }
                 // A leading `]` or `^]` is no literal in JavaScript, but it does not occur in
                 // the expressions this translates.
+                continue;
             }
             ']' if in_class => {
                 in_class = false;
                 out.push(']');
+                continue;
             }
-            '.' if !in_class => out.push_str(r"[^\n\r\u{2028}\u{2029}]"),
-            '[' | '&' | '~' | '-' if in_class => {
-                // Characters Rust's class syntax gives a meaning JavaScript's does not.
-                if c == '-' {
-                    out.push('-');
-                } else {
-                    out.push('\\');
-                    out.push(c);
+            '.' if !in_class => {
+                out.push_str(r"[^\n\r\u{2028}\u{2029}]");
+                continue;
+            }
+            _ => (c, false),
+        };
+        if in_class {
+            // A range `lo-hi`, or a single character.
+            let mut range = literal..=literal;
+            let mut ahead = chars.clone();
+            if ahead.next() == Some('-') {
+                let hi = match ahead.next() {
+                    Some('\\') => ahead.next().and_then(|next| escaped_literal(next, &mut ahead, true)),
+                    Some(']') | None => None,
+                    hi => hi,
+                };
+                if let Some(hi) = hi
+                    && hi >= literal
+                {
+                    chars = ahead;
+                    range = literal..=hi;
                 }
             }
-            _ => out.push(c),
+            out.push_str(&regex_syntax_escape(*range.start()));
+            if range.end() != range.start() {
+                out.push('-');
+                out.push_str(&regex_syntax_escape(*range.end()));
+            }
+            if case_insensitive {
+                // The class also matches the case variants of every character in it.
+                for variant in range.clone().flat_map(case_variants) {
+                    if !range.contains(&variant) {
+                        out.push_str(&regex_syntax_escape(variant));
+                    }
+                }
+            }
+            continue;
+        }
+        let variants: Vec<char> = if case_insensitive { case_variants(literal).collect() } else { Vec::new() };
+        if !variants.is_empty() {
+            out.push('[');
+            for c in std::iter::once(literal).chain(variants) {
+                out.push_str(&regex_syntax_escape(c));
+            }
+            out.push(']');
+        } else if escaped {
+            out.push_str(&regex_syntax_escape(literal));
+        } else {
+            out.push(literal);
         }
     }
     out
+}
+
+/// The set of a JavaScript class escape (`\w`, `\d`, `\s` and their negations) without `u`, for
+/// a Rust character class, with whether it is negated.
+fn class_escape(c: char) -> Option<(bool, &'static str)> {
+    Some(match c {
+        'w' => (false, "0-9A-Za-z_"),
+        'W' => (true, "0-9A-Za-z_"),
+        'd' => (false, "0-9"),
+        'D' => (true, "0-9"),
+        's' => (false, WHITESPACE_CLASS),
+        'S' => (true, WHITESPACE_CLASS),
+        _ => return None,
+    })
+}
+
+/// The character a JavaScript escape `\c…` stands for, consuming the rest of it from `rest`:
+/// escaped punctuation (`\/`, `\'` and the like are literals), `\xHH`, `\uHHHH` and the control
+/// escapes. `None` for an escape that is no single character (`\b`, a backreference).
+fn escaped_literal(c: char, rest: &mut std::str::Chars<'_>, in_class: bool) -> Option<char> {
+    let hex = |rest: &mut std::str::Chars<'_>, digits: usize| {
+        let text = rest.as_str().get(..digits).filter(|text| text.bytes().all(|b| b.is_ascii_hexdigit()))?;
+        let c = char::from_u32(u32::from_str_radix(text, 16).ok()?)?;
+        *rest = rest.as_str()[digits..].chars();
+        Some(c)
+    };
+    match c {
+        'x' => hex(rest, 2),
+        'u' => hex(rest, 4),
+        't' => Some('\t'),
+        'n' => Some('\n'),
+        'v' => Some('\x0B'),
+        'f' => Some('\x0C'),
+        'r' => Some('\r'),
+        'b' if in_class => Some('\x08'),
+        _ if c.is_ascii_punctuation() => Some(c),
+        _ => None,
+    }
 }
 
 /// `c` as a literal in a Rust regular expression.
@@ -203,6 +311,78 @@ pub fn regex(source: &str, case_insensitive: bool) -> fancy_regex::Regex {
         .backtrack_limit(100_000_000)
         .build()
         .unwrap_or_else(|err| panic!("invalid JavaScript regular expression /{source}/: {err}"))
+}
+
+/// The array index a property key is (`"0"` to `"4294967294"`, written as JavaScript writes the
+/// number), which JavaScript objects order before their other keys, ascending.
+fn array_index(key: &str) -> Option<u32> {
+    let canonical = key == "0" || (!key.starts_with('0') && key.len() <= 10);
+    if !canonical || key.is_empty() || !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
+}
+
+/// Orders the keys of every object in `value` as a JavaScript object orders its properties
+/// (`JSON.parse`, object literals): array indices first, ascending, then the other keys in the
+/// order they came.
+pub fn order_keys(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => items.iter_mut().for_each(order_keys),
+        serde_json::Value::Object(map) => {
+            map.values_mut().for_each(order_keys);
+            if map.keys().any(|key| array_index(key).is_some()) {
+                let mut entries: Vec<_> = std::mem::take(map).into_iter().collect();
+                entries.sort_by_key(|(key, _)| array_index(key).map_or((1, 0), |index| (0, index)));
+                *map = entries.into_iter().collect();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether JSON text may have a key that is an array index (a quoted run of digits followed by
+/// `:`), so that its keys may need [ordering](order_keys). A cheap scan: it may say yes for a
+/// string value that looks like one, never no for such a key.
+pub fn may_have_index_keys(json: &[u8]) -> bool {
+    let mut rest = json;
+    while let Some(quote) = rest.iter().position(|&b| b == b'"') {
+        rest = &rest[quote + 1..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && rest.get(digits) == Some(&b'"') {
+            let after = &rest[digits + 1..];
+            if after.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b':') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// `value` as JSON, its object keys in [JavaScript's order](order_keys), as `JSON.stringify`
+/// writes a JavaScript object; `pretty` indents by two spaces, as `JSON.stringify(value, null, 2)`.
+pub fn to_json<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
+    fn write<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
+        if pretty { serde_json::to_vec_pretty(value) } else { serde_json::to_vec(value) }
+    }
+    let json = write(value, pretty)?;
+    if !may_have_index_keys(&json) {
+        return Ok(json);
+    }
+    let mut value: serde_json::Value = serde_json::from_slice(&json)?;
+    order_keys(&mut value);
+    write(&value, pretty)
+}
+
+/// Parses JSON as `JSON.parse` does, with its object keys in [JavaScript's order](order_keys)
+/// where the target keeps an order (`serde_json::Value`, `Map`, `IndexMap`).
+pub fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> serde_json::Result<T> {
+    if !may_have_index_keys(json.as_bytes()) {
+        return serde_json::from_str(json);
+    }
+    let mut value: serde_json::Value = serde_json::from_str(json)?;
+    order_keys(&mut value);
+    serde_json::from_value(value)
 }
 
 #[cfg(test)]
@@ -270,5 +450,41 @@ mod tests {
         assert!(regex(r#"[\'\"\?\.\/]"#, false).is_match("/").unwrap());
         assert!(regex(r"\s", false).is_match("\u{feff}").unwrap());
         assert!(!regex(r"\d", false).is_match("\u{661}").unwrap());
+    }
+
+    #[test]
+    fn json_keys_are_ordered_as_javascript_orders_them() {
+        let parsed: serde_json::Value =
+            from_json(r#"{"b":1,"10":2,"a":{"2":0,"x":0,"1":0},"2":3,"01":4,"4294967295":5,"-1":6}"#).unwrap();
+        assert_eq!(
+            serde_json::to_string(&parsed).unwrap(),
+            r#"{"2":3,"10":2,"b":1,"a":{"1":0,"2":0,"x":0},"01":4,"4294967295":5,"-1":6}"#
+        );
+        let written = to_json(&serde_json::json!({ "b": [{ "y": 1, "3": 2 }], "7": null }), false).unwrap();
+        assert_eq!(String::from_utf8(written).unwrap(), r#"{"7":null,"b":[{"3":2,"y":1}]}"#);
+        assert!(!may_have_index_keys(br#"{"a":"1","b":["2"]}"#));
+    }
+
+    #[test]
+    fn case_insensitive_regexes_fold_case_as_javascript_does_without_u() {
+        let letters = regex("^[a-z]+$", true);
+        assert!(letters.is_match("AbZ").unwrap());
+        assert!(!letters.is_match("\u{212A}").unwrap(), "the Kelvin sign is no k");
+        assert!(!letters.is_match("\u{17F}").unwrap(), "the long s is no s");
+        assert!(!regex("^k$", true).is_match("\u{212A}").unwrap());
+        assert!(!regex("^S$", true).is_match("\u{17F}").unwrap());
+        assert!(regex("^K$", true).is_match("k").unwrap());
+        assert!(regex("^é$", true).is_match("É").unwrap());
+        assert!(regex("^[à-é]$", true).is_match("É").unwrap());
+        assert!(regex("^σ$", true).is_match("ς").unwrap());
+        assert!(!regex("^ß$", true).is_match("\u{1E9E}").unwrap());
+        assert!(!regex("^[^a-z]$", true).is_match("Q").unwrap());
+        assert!(regex(r"^\w$", true).is_match("K").unwrap());
+        assert!(!regex(r"^\w$", true).is_match("\u{212A}").unwrap());
+        assert!(regex(r"^[\x41-\x43]$", true).is_match("b").unwrap());
+        assert!(regex(r"^[\x01-\x08\x0e-\x1f]$", true).is_match("\x10").unwrap());
+        assert!(regex(r"^[!#~-]$", true).is_match("-").unwrap());
+        assert!(regex(r"^\u0041$", true).is_match("a").unwrap());
+        assert!(!regex("^\u{10400}$", true).is_match("\u{10428}").unwrap(), "no folding outside the BMP");
     }
 }

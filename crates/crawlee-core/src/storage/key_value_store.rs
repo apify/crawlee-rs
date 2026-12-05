@@ -140,7 +140,7 @@ fn received(value: &str) -> String {
 /// A record value serialized for storage.
 pub fn serialize_json<T: Serialize + ?Sized>(value: &T) -> StorageResult<Bytes> {
     // Pretty-printed with two spaces, like `JSON.stringify(value, null, 2)`.
-    Ok(Bytes::from(serde_json::to_vec_pretty(value)?))
+    Ok(Bytes::from(crawlee_utils::js::to_json(value, true)?))
 }
 
 /// How [`KeyValueStore::set_value`] stores a value (`serializeValue` in JS): a string as
@@ -210,9 +210,14 @@ pub fn buffer_to_string(value: &[u8], encoding: &str) -> Option<String> {
 
 /// Parses a JSON record as JS does, with JSON5 (comments, trailing commas, single quotes, ...).
 /// Strict JSON is tried first: it is faster, and it reads valid JSON the same way. Text that is
-/// neither fails with the JSON error.
+/// neither fails with the JSON error. Object keys are in JavaScript's order, as `JSON.parse`
+/// leaves them.
 fn parse_json<T: DeserializeOwned>(text: &str) -> Result<T, serde_json::Error> {
-    serde_json::from_str(text).or_else(|err| json5::from_str(text).map_err(|_| err))
+    crawlee_utils::js::from_json(text).or_else(|err| {
+        let mut value: serde_json::Value = json5::from_str(text).map_err(|_| err)?;
+        crawlee_utils::js::order_keys(&mut value);
+        serde_json::from_value(value)
+    })
 }
 
 /// Deserializes a record by its content type, as [`KeyValueStore::get_value`] does.
@@ -220,7 +225,7 @@ pub(crate) fn read_typed<T: DeserializeOwned>(key: &str, value: &[u8], content_t
     Ok(match decode(value, content_type) {
         Decoded::Json(text) => parse_json(&text)?,
         Decoded::Text(text) => T::deserialize(StringDeserializer::<serde_json::Error>::new(text))?,
-        Decoded::Bytes => match serde_json::from_slice(value) {
+        Decoded::Bytes => match std::str::from_utf8(value).map_err(serde::de::Error::custom).and_then(crawlee_utils::js::from_json) {
             Ok(parsed) if content_type.is_none() => parsed,
             _ => T::deserialize(BytesDeserializer::<serde_json::Error>::new(value)).map_err(|_| {
                 StorageError::InvalidArgument(format!(

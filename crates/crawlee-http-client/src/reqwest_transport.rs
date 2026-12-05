@@ -24,6 +24,10 @@ use crate::{
 pub const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36";
 
+/// The timeout of an exchange without a deadline of its own, headers and body: 30 s, as impit,
+/// the default client of Crawlee for JS, has (and drops when the caller sets a deadline).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
 type ClientKey = (Option<String>, bool);
 
 struct CachedClient {
@@ -187,9 +191,13 @@ impl ReqwestTransport {
     }
 }
 
-fn map_error(err: reqwest::Error, via_proxy: bool) -> HttpClientError {
+fn map_error(err: reqwest::Error, via_proxy: bool, default_timeout: Option<Duration>) -> HttpClientError {
     let message = error_chain(&err);
-    if via_proxy && (err.is_connect() || message.to_ascii_lowercase().contains("proxy")) {
+    if let Some(timeout) = default_timeout
+        && err.is_timeout()
+    {
+        HttpClientError::Timeout(timeout)
+    } else if via_proxy && (err.is_connect() || message.to_ascii_lowercase().contains("proxy")) {
         HttpClientError::Proxy(message)
     } else if err.is_connect() {
         HttpClientError::Connect(message)
@@ -240,14 +248,20 @@ impl Transport for ReqwestTransport {
         if let Some(body) = request.body {
             builder = builder.body(body);
         }
+        // A deadline is enforced by `RedirectingClient` around the whole exchange; without one,
+        // the default timeout applies, as impit's in JS.
+        let default_timeout = (!options.has_deadline).then_some(DEFAULT_TIMEOUT);
+        if let Some(timeout) = default_timeout {
+            builder = builder.timeout(timeout);
+        }
 
-        let mut response = builder.send().await.map_err(|err| map_error(err, via_proxy))?;
+        let mut response = builder.send().await.map_err(|err| map_error(err, via_proxy, default_timeout))?;
 
         let status = response.status();
         let headers = std::mem::take(response.headers_mut());
         let url = response.url().clone();
         let exact_len = response.content_length();
-        let body = ResponseBody::from_stream(ReqwestBody { response, via_proxy }, exact_len);
+        let body = ResponseBody::from_stream(ReqwestBody { response, via_proxy, default_timeout }, exact_len);
         Ok(StreamingResponse { status, headers, url, body })
     }
 }
@@ -256,12 +270,13 @@ impl Transport for ReqwestTransport {
 struct ReqwestBody {
     response: reqwest::Response,
     via_proxy: bool,
+    default_timeout: Option<Duration>,
 }
 
 #[async_trait]
 impl BodyStream for ReqwestBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
-        self.response.chunk().await.map_err(|err| map_error(err, self.via_proxy))
+        self.response.chunk().await.map_err(|err| map_error(err, self.via_proxy, self.default_timeout))
     }
 }
 

@@ -15,9 +15,6 @@
 //!   Crawlee for JS). The Apify platform flags a run that uses about its whole CPU share, which a
 //!   run near its best throughput does most of the time: with 0.4 over 5 s, requests started in
 //!   stop-and-go and the concurrency stayed far below the best throughput.
-//! - **Scaling-only signals** (not in Crawlee for JS). A signal whose
-//!   [`gates_task_start`](LoadSignal::gates_task_start) is `false` counts only in the scaling
-//!   decisions: its overload never holds back the start of a request.
 //!
 //! For a fixed concurrency, set `min_concurrency` and `max_concurrency` to the same value.
 
@@ -194,12 +191,9 @@ impl ConcurrencyOptions {
 /// The load of every signal over one window.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SystemStatusInfo {
-    /// No signal that counts in this status is overloaded. The current status leaves out the
-    /// signals whose [`gates_task_start`](LoadSignalInfo::gates_task_start) is `false`; the
-    /// historical status counts every signal.
+    /// No signal is overloaded.
     pub is_system_idle: bool,
-    /// `(signal name, info)`, e.g. `("memInfo", ...)`, for every signal, including those that do
-    /// not count in [`is_system_idle`](Self::is_system_idle).
+    /// `(signal name, info)`, e.g. `("memInfo", ...)`, for every signal.
     pub signals: Vec<(String, LoadSignalInfo)>,
 }
 
@@ -236,38 +230,32 @@ impl SystemStatus {
         self.current_history.max(self.history)
     }
 
-    /// The status over the current window, which decides whether a request may start. Only the
-    /// signals that [gate task starts](LoadSignal::gates_task_start) count in `is_system_idle`.
+    /// The status over the current window, which decides whether a request may start.
     pub fn current_status(&self) -> SystemStatusInfo {
-        self.status(self.current_history, true)
+        self.status(self.current_history)
     }
 
-    /// The status over the historical window, which drives the scaling. Every signal counts.
+    /// The status over the historical window, which drives the scaling.
     pub(crate) fn historical_status(&self) -> SystemStatusInfo {
-        self.status(self.history, false)
+        self.status(self.history)
     }
 
-    /// `current_status().is_system_idle`, without sampling the signals that do not count in it.
+    /// `current_status().is_system_idle`.
     fn is_idle_for_task_start(&self) -> bool {
-        self.signals.iter().filter(|signal| signal.gates_task_start()).all(|signal| {
+        self.signals.iter().all(|signal| {
             !evaluate_sample(&signal.sample(Some(self.current_history)), signal.overloaded_ratio()).is_overloaded
         })
     }
 
-    fn status(&self, window: Duration, gating_only: bool) -> SystemStatusInfo {
+    fn status(&self, window: Duration) -> SystemStatusInfo {
         let signals: Vec<(String, LoadSignalInfo)> = self
             .signals
             .iter()
             .map(|signal| {
-                let info = LoadSignalInfo {
-                    gates_task_start: signal.gates_task_start(),
-                    ..evaluate_sample(&signal.sample(Some(window)), signal.overloaded_ratio())
-                };
-                (signal.name().to_owned(), info)
+                (signal.name().to_owned(), evaluate_sample(&signal.sample(Some(window)), signal.overloaded_ratio()))
             })
             .collect();
-        let is_system_idle =
-            signals.iter().all(|(_, info)| !info.is_overloaded || (gating_only && !info.gates_task_start));
+        let is_system_idle = signals.iter().all(|(_, info)| !info.is_overloaded);
         SystemStatusInfo { is_system_idle, signals }
     }
 }
@@ -527,7 +515,6 @@ impl ConcurrencySystem {
 
     /// Whether a task may start now: fewer than `desired` are running, and the system is idle
     /// in the [current status](Self::current_status) (or fewer than `min` are running).
-    /// Signals that do not [gate task starts](LoadSignal::gates_task_start) are not sampled.
     pub fn has_capacity_for_task(&self) -> bool {
         self.warn_if_not_running();
         let state = self.state.lock();
@@ -584,15 +571,14 @@ impl ConcurrencySystem {
     }
 
     /// The load over the current window (`current_history`, 20 s), which decides whether a task
-    /// may start. Signals that do not [gate task starts](LoadSignal::gates_task_start) are
-    /// listed, with `gates_task_start: false`, but do not count in `is_system_idle`.
+    /// may start.
     pub fn current_status(&self) -> SystemStatusInfo {
         self.status.current_status()
     }
 
     #[cfg(test)]
     /// The load over the historical window (`snapshot_history`, 30 s), which
-    /// [`autoscale`](Self::autoscale) scales on. Every signal counts in `is_system_idle`.
+    /// [`autoscale`](Self::autoscale) scales on.
     pub(crate) fn historical_status(&self) -> SystemStatusInfo {
         self.status.historical_status()
     }
@@ -624,16 +610,11 @@ impl ConcurrencySystem {
                 None => state.last_logged = Some(now),
                 Some(last) if now.duration_since(last) > interval => {
                     state.last_logged = Some(now);
-                    // Signals that only steer scaling are marked, as they do not hold back requests.
                     let overloaded: Vec<String> = status
                         .signals
                         .iter()
                         .filter(|(_, info)| info.is_overloaded)
-                        .map(
-                            |(name, info)| {
-                                if info.gates_task_start { name.clone() } else { format!("{name} (scaling only)") }
-                            },
-                        )
+                        .map(|(name, _)| name.clone())
                         .collect();
                     tracing::info!(
                         current_concurrency = state.current,
@@ -678,29 +659,6 @@ mod tests {
         }
     }
 
-    /// A [`Switch`] that only steers scaling.
-    #[derive(Default)]
-    struct ScalingOnly(Switch);
-
-    impl LoadSignal for ScalingOnly {
-        fn name(&self) -> &str {
-            "scalingOnly"
-        }
-        fn overloaded_ratio(&self) -> f64 {
-            self.0.overloaded_ratio()
-        }
-        fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
-            Ok(())
-        }
-        fn stop(&self) {}
-        fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot> {
-            self.0.sample(duration)
-        }
-        fn gates_task_start(&self) -> bool {
-            false
-        }
-    }
-
     fn system(options: ConcurrencyOptions, switch: &Arc<Switch>) -> ConcurrencySystem {
         let custom: Arc<dyn LoadSignal> = switch.clone();
         system_with(options, vec![custom])
@@ -718,19 +676,6 @@ mod tests {
             ..options
         })
         .unwrap()
-    }
-
-    /// A gating switch and a scaling-only one, both idle, in a system at its minimum
-    /// concurrency, where the load decides whether a task may start.
-    fn gating_and_scaling_only() -> (ConcurrencySystem, Arc<Switch>, Arc<ScalingOnly>) {
-        let (gating, scaling_only) = (Arc::new(Switch::default()), Arc::new(ScalingOnly::default()));
-        let system = system_with(
-            ConcurrencyOptions { desired_concurrency: Some(10), ..Default::default() },
-            vec![gating.clone(), scaling_only.clone()],
-        );
-        system.register_task_start();
-        assert!(system.has_capacity_for_task());
-        (system, gating, scaling_only)
     }
 
     #[test]
@@ -759,29 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn an_overloaded_scaling_only_signal_scales_down_without_holding_back_tasks() {
-        let (system, _, scaling_only) = gating_and_scaling_only();
-        scaling_only.0.overloaded.store(true, Ordering::SeqCst);
-
+    fn an_overloaded_signal_holds_back_tasks_and_scales_down() {
+        let switch = Arc::new(Switch::default());
+        let system = system(ConcurrencyOptions { desired_concurrency: Some(10), ..Default::default() }, &switch);
+        system.register_task_start();
         assert!(system.has_capacity_for_task());
-        let current = system.current_status();
-        assert!(current.is_system_idle);
-        let info = current.signal("scalingOnly").unwrap();
-        assert!(info.is_overloaded, "reported although it does not count");
-        assert!(!info.gates_task_start);
-        assert!(current.signal("switch").unwrap().gates_task_start);
-
-        let historical = system.historical_status();
-        assert!(!historical.is_system_idle);
-        assert!(!historical.signal("scalingOnly").unwrap().gates_task_start);
-        system.autoscale();
-        assert_eq!(system.desired_concurrency(), 9);
-    }
-
-    #[test]
-    fn an_overloaded_gating_signal_holds_back_tasks_and_scales_down() {
-        let (system, gating, _) = gating_and_scaling_only();
-        gating.overloaded.store(true, Ordering::SeqCst);
+        switch.overloaded.store(true, Ordering::SeqCst);
 
         assert!(!system.has_capacity_for_task());
         assert!(!system.current_status().is_system_idle);
@@ -801,17 +729,11 @@ mod tests {
     }
 
     #[test]
-    fn signals_gate_task_starts_by_default() {
-        let switch = Switch::default();
-        assert!(switch.gates_task_start(), "the default of the trait");
-        assert!(LoadSignalInfo::default().gates_task_start);
-        assert!(evaluate_sample(&switch.sample(None), 0.5).gates_task_start);
-
+    fn the_default_signals_are_listed_in_both_windows() {
         let system = ConcurrencySystem::new(ConcurrencyOptions::default()).unwrap();
         for status in [system.current_status(), system.historical_status()] {
             let names: Vec<&str> = status.signals.iter().map(|(name, _)| name.as_str()).collect();
             assert_eq!(names, ["memInfo", "eventLoopInfo", "cpuInfo", "storageBackendInfo"]);
-            assert!(status.signals.iter().all(|(_, info)| info.gates_task_start));
         }
     }
 

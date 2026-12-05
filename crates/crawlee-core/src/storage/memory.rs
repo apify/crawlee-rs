@@ -400,27 +400,30 @@ impl KeyValueStoreBackend for MemoryKeyValueStore {
 // Request queue
 // ---------------------------------------------------------------------------------------------
 
-/// Order numbers come from a process-wide counter rather than timestamps, so ordering is
-/// deterministic. Regular requests get increasing positive numbers (FIFO); forefront requests get
-/// decreasing negative numbers, so the most recent forefront request is served first, exactly as
-/// with the `±Date.now()` order numbers in Crawlee for JS.
-static ORDER_COUNTER: AtomicI64 = AtomicI64::new(1);
+/// The order number of a request added or reclaimed now: `±Date.now()`, as in Crawlee for JS, so
+/// regular requests are served oldest first and forefront ones newest first. Requests numbered in
+/// the same millisecond keep the order JS's stable sort leaves them in: regular ones in the order
+/// they came, forefront ones last first.
+type OrderNo = (i64, i64);
 
-fn next_order_no(forefront: bool) -> i64 {
-    let n = ORDER_COUNTER.fetch_add(1, Ordering::Relaxed);
-    if forefront { -n } else { n }
+static ORDER_SEQUENCE: AtomicI64 = AtomicI64::new(1);
+
+fn next_order_no(forefront: bool) -> OrderNo {
+    let now = Utc::now().timestamp_millis();
+    let sequence = ORDER_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    if forefront { (-now, -sequence) } else { (now, sequence) }
 }
 
 struct StoredRequest {
     /// `None` once handled.
-    order_no: Option<i64>,
+    order_no: Option<OrderNo>,
     request: Request,
 }
 
 struct QueueState {
     requests: HashMap<String, StoredRequest>,
     /// Unhandled requests (pending or in progress), keyed by order number.
-    pending: BTreeMap<i64, String>,
+    pending: BTreeMap<OrderNo, String>,
     in_progress: HashSet<String>,
     handled_count: u64,
     timestamps: Timestamps,
@@ -487,7 +490,7 @@ impl MemoryRequestQueue {
             if state.in_progress.contains(id) {
                 snapshot.in_progress.push(request);
             } else {
-                snapshot.pending.push((request, order_no < 0));
+                snapshot.pending.push((request, order_no.0 < 0));
             }
         }
         snapshot.handled =

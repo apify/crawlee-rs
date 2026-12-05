@@ -99,11 +99,11 @@ impl Document {
     }
 
     /// Parses `xml` as XML, as cheerio's `xmlMode` does: tag names keep their case, CDATA is
-    /// text, and no element is void, so `<link>` in a feed keeps its content.
+    /// text, no element is void, so `<link>` in a feed keeps its content, and names are not
+    /// resolved against namespaces: `<dc:creator>` is named `dc:creator`, which the selector
+    /// `dc\:creator` matches, and its attributes keep their prefixes too (`xml:lang`).
     pub fn parse_xml(xml: &str) -> Self {
-        use xml5ever::tendril::TendrilSink;
-        let sink = scraper::HtmlTreeSink::new(scraper::Html::new_document());
-        Document { html: xml5ever::driver::parse_document(sink, Default::default()).one(xml), origin: Origin::Xml }
+        Document { html: crate::xml::parse(xml), origin: Origin::Xml }
     }
 
     /// Parses `text` as [XML](Self::parse_xml) when `xml` is set, as HTML otherwise.
@@ -672,12 +672,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xml_names_with_a_prefix_match_by_their_local_name() {
+    fn xml_names_keep_their_prefix_as_in_cheerio() {
         let doc = Document::parse_xml(
             r#"<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><item><dc:creator>Ann</dc:creator></item></rss>"#,
         );
-        assert_eq!(doc.select("creator").unwrap().map(|el| el.text()), ["Ann"]);
-        assert_eq!(doc.select(r"dc\:creator").unwrap().len(), 0, "unlike cheerio's XML mode");
+        let creators = doc.select(r"dc\:creator").unwrap();
+        assert_eq!(creators.map(|el| el.text()), ["Ann"]);
+        assert_eq!(creators.first().unwrap().name(), "dc:creator");
+        assert_eq!(creators.first().unwrap().html(), "<dc:creator>Ann</dc:creator>");
+        assert_eq!(doc.select("creator").unwrap().len(), 0);
+        assert_eq!(doc.select("rss").unwrap().attr("xmlns:dc"), Some("http://purl.org/dc/elements/1.1/"));
+        let lang = Document::parse_xml(r#"<a xml:lang="en"><B/></a>"#);
+        assert_eq!(lang.select(r"[xml\:lang]").unwrap().len(), 1);
+        assert_eq!(lang.select("[lang]").unwrap().len(), 0);
+        assert_eq!(lang.select("b").unwrap().len(), 0, "XML names keep their case");
     }
 
     #[test]

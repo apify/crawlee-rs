@@ -60,7 +60,8 @@ pub struct SendRequestOptions {
     pub proxy_url: Option<Url>,
     /// Instead of the session's cookie jar.
     pub cookie_jar: Option<Arc<CookieJar>>,
-    /// Instead of [`SEND_REQUEST_TIMEOUT`](crate::context::SEND_REQUEST_TIMEOUT) (`timeoutMillis`).
+    /// For the whole exchange (`timeoutMillis`). Without one, the client's default applies: 30 s
+    /// for the built-in transports, as for impit in JS; none for a custom one.
     pub timeout: Option<Duration>,
     /// Also when the session's proxy does not ask for it.
     pub ignore_tls_errors: bool,
@@ -185,7 +186,7 @@ impl SendRequestOptions {
             if !headers.contains_key(CONTENT_TYPE) {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
             }
-            Some(Bytes::from(serde_json::to_vec(json)?))
+            Some(Bytes::from(crawlee_utils::js::to_json(json, false)?))
         } else if let Some(body) = &self.body {
             Some(body.clone())
         } else {

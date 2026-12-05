@@ -42,18 +42,18 @@ pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
 const MAYBE_RUN_INTERVAL: Duration = Duration::from_millis(500);
-/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, a hash
-/// of the error and the start of its message. As JS hashes the stack trace (the message and where
-/// it was thrown), the error with its causes and its backtrace are hashed, when a backtrace was
-/// captured (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`); else the error alone.
+/// The key of an error snapshot (`ErrorSnapshotter.#generateFilename`): `ERROR_SNAPSHOT_`, the
+/// start of a SHA-1 of the error and the start of its message. As JS hashes the stack trace (the
+/// message and where it was thrown), the error with its causes and its backtrace are hashed, when a
+/// backtrace was captured (`RUST_BACKTRACE` or `RUST_LIB_BACKTRACE`); else the error alone.
 fn error_snapshot_key(error: &anyhow::Error) -> String {
-    use sha2::Digest as _;
+    use sha1::Digest as _;
     let backtrace = error.backtrace();
     let stack = match backtrace.status() {
         std::backtrace::BacktraceStatus::Captured => format!("{error:#}\n{backtrace}"),
         _ => format!("{error:#}"),
     };
-    let digest = sha2::Sha256::digest(stack.as_bytes());
+    let digest = sha1::Sha1::digest(stack.as_bytes());
     let hash: String = digest.iter().map(|byte| format!("{byte:02x}")).collect::<String>()[..30].to_owned();
     let message = error.to_string();
     let message = if message.is_empty() { "An error occurred".to_owned() } else { message };
@@ -202,7 +202,9 @@ pub struct CrawlerOptions {
     pub max_requests_per_minute: Option<u64>,
     /// Retries per request after the first attempt (`maxRequestRetries`).
     pub max_request_retries: u32,
-    /// Stop after this many requests finished (`maxRequestsPerCrawl`).
+    /// Start no request once this many have been handled (`maxRequestsPerCrawl`). The requests
+    /// still running then finish, so the count may end slightly higher, as in JS. What is added to
+    /// the queue is capped by the same limit.
     pub max_requests_per_crawl: Option<u64>,
     /// Links deeper than this are not enqueued (`maxCrawlDepth`).
     pub max_crawl_depth: Option<u32>,
@@ -323,13 +325,35 @@ impl std::fmt::Debug for TaskLoopOptions {
 }
 
 /// What a [`StatusMessageCallback`] gets (`statusMessageCallback` of Crawlee for JS).
-#[derive(Clone, Debug)]
-pub struct StatusMessageInfo {
+pub struct StatusMessageInfo<P: Middleware<BasicContext> = Identity> {
+    /// The crawler, to call [`set_status_message`](BasicCrawler::set_status_message) on.
+    pub crawler: BasicCrawler<P>,
     /// The message the crawler would set.
     pub message: String,
     pub state: FinalStatistics,
     /// The statistics at the previous status message.
     pub previous_state: FinalStatistics,
+}
+
+impl<P: Middleware<BasicContext>> Clone for StatusMessageInfo<P> {
+    fn clone(&self) -> Self {
+        StatusMessageInfo {
+            crawler: self.crawler.clone(),
+            message: self.message.clone(),
+            state: self.state.clone(),
+            previous_state: self.previous_state.clone(),
+        }
+    }
+}
+
+impl<P: Middleware<BasicContext>> std::fmt::Debug for StatusMessageInfo<P> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StatusMessageInfo")
+            .field("message", &self.message)
+            .field("state", &self.state)
+            .field("previous_state", &self.previous_state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The file format of [`BasicCrawler::export_data`] (`'json' | 'csv'`).
@@ -350,7 +374,7 @@ pub struct SetStatusMessageOptions {
 
 /// Called instead of [`BasicCrawler::set_status_message`] every
 /// [`status_message_interval`](CrawlerOptions::status_message_interval).
-pub type StatusMessageCallback = Arc<dyn Fn(StatusMessageInfo) -> BoxFuture<()> + Send + Sync>;
+pub type StatusMessageCallback<P = Identity> = Arc<dyn Fn(StatusMessageInfo<P>) -> BoxFuture<()> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
@@ -403,7 +427,7 @@ struct Inner<P: Middleware<BasicContext>> {
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
-    status_message_callback: Option<StatusMessageCallback>,
+    status_message_callback: Option<StatusMessageCallback<P>>,
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
     /// The explicit id, or the instantiation index; held until the crawler is dropped.
@@ -487,7 +511,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
-    status_message_callback: Option<StatusMessageCallback>,
+    status_message_callback: Option<StatusMessageCallback<P>>,
     task_loop: TaskLoopOptions,
     options: CrawlerOptions,
     services: Option<Services>,
@@ -570,7 +594,7 @@ where
     /// status message (`statusMessageCallback`).
     pub fn status_message_callback<F, Fut>(mut self, callback: F) -> Self
     where
-        F: Fn(StatusMessageInfo) -> Fut + Send + Sync + 'static,
+        F: Fn(StatusMessageInfo<P>) -> Fut + Send + Sync + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         self.status_message_callback = Some(Arc::new(move |info| Box::pin(callback(info))));
@@ -1200,7 +1224,9 @@ where
                 };
                 let previous_state = std::mem::replace(&mut previous, state.clone());
                 match &crawler.inner.status_message_callback {
-                    Some(callback) => callback(StatusMessageInfo { message, state, previous_state }).await,
+                    Some(callback) => {
+                        callback(StatusMessageInfo { crawler: crawler.clone(), message, state, previous_state }).await
+                    }
                     None => crawler.set_status_message(message, SetStatusMessageOptions::default()),
                 }
             }
@@ -1587,7 +1613,7 @@ where
                 // booking, which applies the cap (`maybeRunTask`).
                 let consumer = self.inner.identity.id.as_str();
                 let ready = concurrency.has_capacity_for_task(consumer)
-                    && self.is_task_ready(shared, run, tasks.len(), &mut wake_at).await.inspect_err(|err| {
+                    && self.is_task_ready(shared, run, &mut wake_at).await.inspect_err(|err| {
                         tracing::error!(error = %format!("{err:#}"), "isTaskReadyFunction failed");
                     })?;
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
@@ -1639,18 +1665,26 @@ where
         }
     }
 
+    /// `isMaxPagesExceeded`: `maxRequestsPerCrawl && maxRequestsPerCrawl <= handledRequestsCount`.
+    fn max_requests_per_crawl_reached(&self) -> bool {
+        self.inner
+            .options
+            .max_requests_per_crawl
+            .is_some_and(|max| max > 0 && max <= self.inner.statistics.requests_handled())
+    }
+
     /// Whether a task may start: the limits are not reached and the request manager has a
     /// request (`isTaskReadyFunction`). A manager that will have one later sets `wake_at`.
     async fn is_task_ready(
         &self,
         shared: &CrawlerShared,
         run: &RunState,
-        in_flight: usize,
         wake_at: &mut Option<tokio::time::Instant>,
     ) -> anyhow::Result<bool> {
-        // In-flight requests count too, so that the limit is never exceeded.
+        // As in JS, only the handled requests count: the requests in flight may take the crawl past
+        // the limit ("might be slightly higher than this value"), and 0 sets no limit here.
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_handled() + in_flight as u64 >= max
+            && self.max_requests_per_crawl_reached()
         {
             run.log_once("shuttingDown", || {
                 format!(
@@ -1689,7 +1723,7 @@ where
     /// (`isFinishedFunction`).
     async fn is_finished(&self, shared: &CrawlerShared, run: &RunState) -> anyhow::Result<bool> {
         if let Some(max) = self.inner.options.max_requests_per_crawl
-            && self.inner.statistics.requests_handled() >= max
+            && self.max_requests_per_crawl_reached()
         {
             tracing::info!(
                 "Earlier, the crawler reached the maxRequestsPerCrawl limit of {max} requests and all requests that \
