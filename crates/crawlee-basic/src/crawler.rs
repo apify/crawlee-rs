@@ -1103,21 +1103,17 @@ where
         }
     }
 
-    /// Ends the run in progress now, and returns once the run is over: the session pool torn down,
-    /// the state saved and an owned event manager closed (`crawler.teardown()` in JS). No new
-    /// request starts, and the running ones are cancelled at their next `.await`, without waiting
-    /// for them (JS does not wait for them either, but leaves them running). Their requests are
-    /// not given back to the queue, and requests still in the queue are left there. To let the
-    /// running requests finish instead, use [`stop`](Self::stop). Without a run, a session pool
-    /// the crawler built is torn down and the state saved.
+    /// Ends the run in progress now, without waiting for it (`crawler.teardown()` in JS): tears
+    /// down a session pool the crawler built, saves every state, then aborts the run. No new
+    /// request starts, and the running ones are cancelled at their next `.await` (JS leaves them
+    /// running). Their requests are not given back to the queue, and requests still in the queue
+    /// are left there. [`run`](Self::run) returns once its own end is done. To let the running
+    /// requests finish instead, use [`stop`](Self::stop). Without a run, the pool is torn down
+    /// and the state saved all the same.
     pub async fn teardown(&self) {
-        match self.live_run() {
-            Some(run) => {
-                run.abort();
-                run.wait_finished().await;
-            }
-            // Without a run, an owned session pool is torn down and the state saved, as in JS.
-            None => self.tear_down_owned_state().await,
+        self.tear_down_owned_state().await;
+        if let Some(run) = self.live_run() {
+            run.abort();
         }
     }
 
@@ -2353,9 +2349,6 @@ struct RunState {
     paused: std::sync::atomic::AtomicBool,
     resumed: Notify,
     logged: parking_lot::Mutex<std::collections::HashSet<&'static str>>,
-    /// Set once [`run`](BasicCrawler::run) is over, its state saved, and [`finished`] notified.
-    done: std::sync::atomic::AtomicBool,
-    finished: Notify,
 }
 
 impl RunState {
@@ -2370,19 +2363,6 @@ impl RunState {
             paused: Default::default(),
             resumed: Notify::new(),
             logged: Default::default(),
-            done: Default::default(),
-            finished: Notify::new(),
-        }
-    }
-
-    /// Waits until the run is over (see [`done`](Self::done)).
-    async fn wait_finished(&self) {
-        loop {
-            let finished = self.finished.notified();
-            if self.done.load(Ordering::Acquire) {
-                return;
-            }
-            finished.await;
         }
     }
 
@@ -2412,10 +2392,7 @@ struct LiveRun<'a>(&'a parking_lot::Mutex<Option<Arc<RunState>>>);
 
 impl Drop for LiveRun<'_> {
     fn drop(&mut self) {
-        if let Some(run) = self.0.lock().take() {
-            run.done.store(true, Ordering::Release);
-            run.finished.notify_waiters();
-        }
+        self.0.lock().take();
     }
 }
 

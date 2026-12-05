@@ -1745,11 +1745,11 @@ async fn teardown_ends_the_run_now_and_saves_its_state_as_in_js() {
     tokio::time::timeout(Duration::from_secs(5), crawler.teardown())
         .await
         .expect("teardown does not wait for the request");
-    assert!(!crawler.running());
     let saved: Option<Value> =
         crawler.key_value_store().await.unwrap().get_value("CRAWLEE_CRAWLER_STATISTICS_teardown").await.unwrap();
     assert!(saved.is_some(), "the final statistics are saved before teardown returns");
-    run.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(5), run).await.expect("the run ends").unwrap().unwrap();
+    assert!(!crawler.running());
 
     // Without a run, the state is saved again, as in JS.
     crawler.teardown().await;
