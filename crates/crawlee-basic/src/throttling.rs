@@ -35,7 +35,7 @@ use parking_lot::Mutex;
 use tokio::sync::OnceCell;
 use url::Url;
 
-use crawlee_core::storage::backend::{BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo};
+use crawlee_core::storage::backend::{ProcessedRequest, RequestQueueOperationInfo};
 use crawlee_core::storage::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
 };
@@ -382,7 +382,10 @@ impl Shared {
         Ok(Some(queue))
     }
 
-    fn domain_limit_error(&self, domain: &str) -> StorageError {
+    /// The error for a request of `url`, whose domain would be one more than
+    /// `max_throttled_domains`.
+    fn domain_limit_error(&self, url: &str) -> StorageError {
+        let domain = self.domain_of(url).unwrap_or_default();
         StorageError::InvalidArgument(format!(
             "Refusing to throttle \"{domain}\": {} domains are already being throttled (max_throttled_domains). \
              Each of them holds a request queue of its own. Narrow the crawl down, pace it with \
@@ -559,7 +562,7 @@ impl Shared {
             };
             let mut moved = request.clone();
             moved.id = None;
-            if let Err(err) = target.add_requests(vec![moved], false).await {
+            if let Err(err) = target.add_request(moved, false).await {
                 self.inner().await?.reclaim_request(&request, true).await?;
                 return Err(err);
             }
@@ -576,7 +579,7 @@ impl Shared {
         let mut overflowing = None;
         for request in chunk {
             let Some(manager) = self.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| self.domain_of(&request.url).unwrap_or_default());
+                overflowing.get_or_insert_with(|| request.url.clone());
                 continue;
             };
             match groups
@@ -598,8 +601,8 @@ impl Shared {
             manager.add_requests_batched(slice, options).await
         }))
         .await?;
-        if let Some(domain) = overflowing {
-            return Err(self.domain_limit_error(&domain));
+        if let Some(url) = overflowing {
+            return Err(self.domain_limit_error(&url));
         }
         Ok(results.into_iter().flat_map(|result| result.added_requests).collect())
     }
@@ -697,7 +700,7 @@ impl RequestLoader for ThrottlingRequestManager {
         Ok(request)
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
         let released = self.0.release_in_flight(request);
         // Succeeded or out of retries, the domain answered either way.
@@ -855,33 +858,11 @@ impl RequestManager for ThrottlingRequestManager {
         self.0.inner().await?.purge().await
     }
 
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+    /// Adds the request to the manager of its domain (`addRequest`).
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
         self.0.ensure_ready().await?;
-        let mut groups: Vec<(Arc<dyn RequestManager>, Vec<Request>)> = Vec::new();
-        let mut overflowing = None;
-        for request in requests {
-            let Some(manager) = self.0.select(&request.url).await? else {
-                overflowing.get_or_insert_with(|| self.0.domain_of(&request.url).unwrap_or_default());
-                continue;
-            };
-            match groups
-                .iter_mut()
-                .find(|(existing, _)| std::ptr::addr_eq(Arc::as_ptr(existing), Arc::as_ptr(&manager)))
-            {
-                Some((_, batch)) => batch.push(request),
-                None => groups.push((manager, vec![request])),
-            }
-        }
-        let mut result = BatchAddRequestsResult::default();
-        for (manager, batch) in groups {
-            let added = manager.add_requests(batch, forefront).await?;
-            result.processed_requests.extend(added.processed_requests);
-            result.unprocessed_requests.extend(added.unprocessed_requests);
-        }
-        match overflowing {
-            Some(domain) => Err(self.0.domain_limit_error(&domain)),
-            None => Ok(result),
-        }
+        let manager = self.0.select(&request.url).await?.ok_or_else(|| self.0.domain_limit_error(&request.url))?;
+        manager.add_request(request, forefront).await
     }
 
     /// Adds the requests in batches, each routed by domain (`addRequestsBatched`).
@@ -900,7 +881,11 @@ impl RequestManager for ThrottlingRequestManager {
         .await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let manager = self.0.holding(request).await?;
         self.0.release_in_flight(request);
         manager.reclaim_request(request, forefront).await
@@ -991,6 +976,22 @@ impl RequestManager for ThrottlingRequestManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Adds requests one by one, as the batch adds of the tests before `add_request`.
+    #[async_trait]
+    trait AddAll {
+        async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<()>;
+    }
+
+    #[async_trait]
+    impl AddAll for ThrottlingRequestManager {
+        async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<()> {
+            for request in requests {
+                self.add_request(request, forefront).await?;
+            }
+            Ok(())
+        }
+    }
     use crawlee_core::RequestSourceStatus;
 
     #[test]

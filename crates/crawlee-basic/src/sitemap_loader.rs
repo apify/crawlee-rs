@@ -43,7 +43,7 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use crawlee_core::recoverable_state::{BoxError, PersistedState};
-use crawlee_core::storage::backend::QueueOperationInfo;
+use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::{
     RecoverableState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, Services,
     StorageIdentifier, StorageResult,
@@ -453,7 +453,7 @@ impl RequestLoader for SitemapRequestLoader {
         Ok(Some(request))
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let mut state = self.shared.state.lock();
         state.handled += 1;
         state.in_progress.shift_remove(&request.url);

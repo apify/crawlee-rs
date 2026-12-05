@@ -48,6 +48,8 @@ pub struct Router<C> {
     middlewares: Vec<Middleware<C>>,
     /// The `user_data` checks of the typed routes, by label.
     validators: HashMap<String, RouteValidator>,
+    /// The `user_data` check of a typed default route (the `[defaultRoute]` schema).
+    default_validator: Option<RouteValidator>,
 }
 
 impl<C> Default for Router<C> {
@@ -58,6 +60,7 @@ impl<C> Default for Router<C> {
             timeouts: HashMap::new(),
             middlewares: Vec::new(),
             validators: HashMap::new(),
+            default_validator: None,
         }
     }
 }
@@ -143,6 +146,35 @@ impl<C: CrawlingContext> Router<C> {
         })
     }
 
+    /// Like [`add_typed_handler`](Self::add_typed_handler), for the default route (a route map
+    /// with a `[defaultRoute]` schema in Crawlee for JS): requests without a label, or with a label
+    /// without a route of its own, are checked against `T`.
+    ///
+    /// # Panics
+    ///
+    /// If there already is a default route, as Crawlee for JS throws.
+    pub fn add_typed_default_handler<T, F, Fut>(&mut self, handler: F) -> &mut Self
+    where
+        T: DeserializeOwned + Send + 'static,
+        F: Fn(C, T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.add_default_handler(move |ctx: C| {
+            let handler = handler.clone();
+            let request = ctx.basic().request();
+            let parsed = request.user_data_as::<T>();
+            let label = request.label().unwrap_or("undefined").to_owned();
+            async move {
+                let data = parsed.map_err(|err| RequestValidationError { label, issues: err.to_string() })?;
+                handler(ctx, data).await
+            }
+        });
+        self.default_validator =
+            Some(Arc::new(|request: &Request| request.user_data_as::<T>().map(drop).map_err(|err| err.to_string())));
+        self
+    }
+
     /// Runs `middleware` before the handler of every request (`router.use()`), in the order they
     /// were added. A middleware gets the context and hands it on, possibly changed; an error fails
     /// the request without running the handler. The route is chosen by the label the request had
@@ -215,19 +247,26 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
         self.timeouts.values().copied().max()
     }
 
-    /// The check of the route a request's label leads to, if it is a typed one. A label without a
-    /// route of its own leads to the default route, which has none.
+    /// The check of the route a request's label leads to, if it is a typed one (`getSchema`). A
+    /// label without a route of its own, or no label, leads to the default route.
     fn user_data_validator(&self) -> Option<crate::handler::UserDataValidator> {
-        if self.validators.is_empty() {
+        if self.validators.is_empty() && self.default_validator.is_none() {
             return None;
         }
         let validators = self.validators.clone();
+        let default_validator = self.default_validator.clone();
+        let labels: std::collections::HashSet<String> = self.routes.keys().cloned().collect();
         Some(Arc::new(move |request: &Request| {
-            let Some(label) = request.label() else { return Ok(()) };
-            match validators.get(label) {
-                Some(validate) => {
-                    validate(request).map_err(|issues| RequestValidationError { label: label.to_owned(), issues })
-                }
+            let label = request.label();
+            let validate = match label {
+                Some(label) if labels.contains(label) => validators.get(label),
+                _ => default_validator.as_ref(),
+            };
+            match validate {
+                Some(validate) => validate(request).map_err(|issues| RequestValidationError {
+                    label: label.unwrap_or("undefined").to_owned(),
+                    issues,
+                }),
                 None => Ok(()),
             }
         }))

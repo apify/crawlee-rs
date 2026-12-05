@@ -6,7 +6,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 
 use crawlee_basic::{BasicContext, BasicCrawler, BasicCrawlerBuilder, Middleware};
-use crawlee_core::storage::backend::{BatchAddRequestsResult, QueueOperationInfo};
+use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::{Request, RequestLoader, RequestManager, RequestQueue, Services, StorageIdentifier, StorageResult};
 
 /// A pipeline step that navigates: it takes `delay`, within a navigation timeout of `timeout`.
@@ -54,7 +54,7 @@ impl RequestLoader for LockExtensions {
         self.0.fetch_next_request().await
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -73,11 +73,27 @@ impl RequestLoader for LockExtensions {
 
 #[async_trait::async_trait]
 impl RequestManager for LockExtensions {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn add_requests_batched(
+        &self,
+        requests: Vec<Request>,
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
+    }
+
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 

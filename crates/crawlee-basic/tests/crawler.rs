@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 
 use crawlee_basic::{BasicContext, BasicCrawler, Router};
 use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, SessionError};
-use crawlee_core::storage::backend::{BatchAddRequestsResult, QueueOperationInfo};
+use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
 use crawlee_core::{
     Configuration, Request, RequestLoader, RequestManager, RequestQueue, Services, StorageError, StorageIdentifier,
@@ -107,7 +107,7 @@ impl RequestLoader for LaterBatchesFail {
         self.0.fetch_next_request().await
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -126,8 +126,12 @@ impl RequestLoader for LaterBatchesFail {
 
 #[async_trait::async_trait]
 impl RequestManager for LaterBatchesFail {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
     }
 
     async fn add_requests_batched(
@@ -145,7 +149,11 @@ impl RequestManager for LaterBatchesFail {
         })
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
@@ -735,6 +743,42 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
     let stats = crawler.run([good().unwrap()]).await.unwrap();
     assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
     assert_eq!(handled.load(Ordering::SeqCst), 1);
+}
+
+/// A typed default route checks unlabelled requests and labels without a route of their own, on
+/// add and when handled (the `[defaultRoute]` schema of JS); a label with an untyped route is not
+/// checked.
+#[tokio::test]
+async fn a_typed_default_route_checks_requests_without_a_route() {
+    #[derive(serde::Deserialize)]
+    struct Listing {
+        page: u32,
+    }
+
+    let pages = Arc::new(Mutex::new(Vec::new()));
+    let seen = pages.clone();
+    let mut router = Router::<BasicContext>::new();
+    router.add_handler("PLAIN", |_ctx: BasicContext| async move { Ok(()) });
+    router.add_typed_default_handler(move |_ctx: BasicContext, listing: Listing| {
+        let seen = seen.clone();
+        async move {
+            seen.lock().push(listing.page);
+            Ok(())
+        }
+    });
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
+
+    let err = crawler.add_requests(["https://a.dev/no-data"]).await.unwrap_err();
+    assert!(err.to_string().starts_with("Request userData for label 'undefined' failed schema validation:"), "{err}");
+    let unknown = Request::builder("https://a.dev/unknown").label("UNKNOWN").build().unwrap();
+    let err = crawler.add_requests([unknown]).await.unwrap_err();
+    assert!(err.to_string().starts_with("Request userData for label 'UNKNOWN' failed"), "{err}");
+    crawler.add_requests([Request::builder("https://a.dev/plain").label("PLAIN").build().unwrap()]).await.unwrap();
+
+    let listing = Request::builder("https://a.dev/1").user_data(&json!({ "page": 1 })).unwrap().build().unwrap();
+    let stats = crawler.run([listing]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (2, 0));
+    assert_eq!(*pages.lock(), [1]);
 }
 
 #[tokio::test]
@@ -1645,7 +1689,7 @@ impl crawlee_core::RequestLoader for SlowFetches {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -1664,19 +1708,27 @@ impl crawlee_core::RequestLoader for SlowFetches {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for SlowFetches {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
@@ -1842,7 +1894,7 @@ impl crawlee_core::RequestLoader for FlakyMarks {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         if self.1.fetch_add(1, Ordering::SeqCst) < 2 {
             return Err(crawlee_core::StorageError::InvalidArgument("flaky".into()));
         }
@@ -1864,19 +1916,27 @@ impl crawlee_core::RequestLoader for FlakyMarks {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for FlakyMarks {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 
@@ -2064,7 +2124,7 @@ impl crawlee_core::RequestLoader for ExpectedTime {
     async fn mark_request_as_handled(
         &self,
         request: &mut Request,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.mark_request_as_handled(request).await
     }
 
@@ -2083,19 +2143,27 @@ impl crawlee_core::RequestLoader for ExpectedTime {
 
 #[async_trait::async_trait]
 impl crawlee_core::RequestManager for ExpectedTime {
-    async fn add_requests(
+    async fn add_request(
+        &self,
+        request: Request,
+        forefront: bool,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
         &self,
         requests: Vec<Request>,
-        forefront: bool,
-    ) -> crawlee_core::StorageResult<crawlee_core::storage::backend::BatchAddRequestsResult> {
-        self.0.add_requests(requests, forefront).await
+        options: crawlee_core::storage::batched_adds::AddRequestsBatchedOptions,
+    ) -> crawlee_core::StorageResult<crawlee_core::storage::batched_adds::AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
     }
 
     async fn reclaim_request(
         &self,
         request: &Request,
         forefront: bool,
-    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::QueueOperationInfo>> {
+    ) -> crawlee_core::StorageResult<Option<crawlee_core::storage::backend::RequestQueueOperationInfo>> {
         self.0.reclaim_request(request, forefront).await
     }
 

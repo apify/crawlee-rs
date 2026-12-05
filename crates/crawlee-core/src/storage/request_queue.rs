@@ -9,12 +9,11 @@ use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 
 use super::backend::{
-    BatchAddRequestsResult, ProcessedRequest, QueueOperationInfo, RequestQueueBackend, RequestQueueInfo,
+    BatchAddRequestsResult, ProcessedRequest, RequestQueueBackend, RequestQueueInfo, RequestQueueOperationInfo,
     StorageBackend, StorageIdentity, StorageKind, StorageRef,
 };
 use super::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
-    drain_request_batches_inline,
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::events::{EventKind, EventManager};
@@ -29,7 +28,8 @@ use serde_json::Value;
 /// throttling and a list in front of a queue implement it as well.
 #[async_trait]
 pub trait RequestManager: RequestLoader {
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult>;
+    /// Adds one request (`addRequest`).
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo>;
     /// Adds the requests in batches: the first before returning, the rest in the background
     /// (`addRequestsBatched`). A manager that does not batch in the background adds every batch
     /// before returning. Either way, at most
@@ -38,19 +38,14 @@ pub trait RequestManager: RequestLoader {
         &self,
         requests: Vec<Request>,
         options: AddRequestsBatchedOptions,
-    ) -> StorageResult<AddRequestsBatchedResult> {
-        let forefront = options.forefront;
-        let (added_requests, requests_over_limit) = drain_request_batches_inline(
-            requests,
-            options.batch_size,
-            options.max_new_requests,
-            Duration::ZERO,
-            |chunk, _| async move { Ok(self.add_requests(chunk, forefront).await?.processed_requests) },
-        )
-        .await?;
-        Ok(AddRequestsBatchedResult { added_requests, wait_for_all_requests_to_be_added: None, requests_over_limit })
-    }
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>>;
+    ) -> StorageResult<AddRequestsBatchedResult>;
+    /// Returns a request whose processing failed, to be fetched again (`reclaimRequest`). `None`
+    /// when there was nothing to reclaim.
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>>;
     /// Empties the manager, so that the same requests can be crawled again (`purge`). A manager
     /// that cannot does nothing, as a call of the optional `purge?.()` on one in JS.
     async fn purge(&self) -> StorageResult<()> {
@@ -290,16 +285,24 @@ const DEDUP_CACHE_MAX_SLOTS: usize = 1 << 22;
 
 /// A cache of unique keys this client has already added, so repeated adds of the same URL (the
 /// common case when every page links to the same navigation) skip the backend. It also remembers
-/// whether each request was handled, as the backend last reported it (the `requestCache` of
-/// `RequestQueue` in JS), so that a cached add reports it.
+/// whether each request was handled, as the backend last reported it, and whether it last went to
+/// the forefront (the `requestCache` of `RequestQueue` in JS), so that a cached add and a request
+/// marked handled report them.
 ///
 /// It is a hash table of 64-bit fingerprints of the keys, not of the keys themselves: 8 bytes a
-/// key, with the lowest bit as the handled flag. It starts at 8 KiB on the first add and doubles
+/// key, with the lowest two bits as the handled and forefront flags. It starts at 8 KiB on the first add and doubles
 /// whenever it is 3/4 full, keeping every key, up to [`DEDUP_CACHE_MAX_SLOTS`]. From there a new
 /// key replaces the one in its slot, so the table stays at most 3/4 full and a lookup a short
 /// probe. A fingerprint collision would make the cache report an unseen request as present; with
-/// 63-bit fingerprints and n keys cached, that is a chance of about n × 2^-63 a lookup (about
-/// 2^-41 at 3M keys).
+/// 62-bit fingerprints and n keys cached, that is a chance of about n × 2^-62 a lookup (about
+/// 2^-40 at 3M keys).
+/// What [`DedupCache`] keeps about a request besides its key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CachedRequest {
+    handled: bool,
+    forefront: bool,
+}
+
 struct DedupCache {
     /// Empty slots are zero. A power of two long, or empty before the first add.
     slots: Box<[u64]>,
@@ -316,19 +319,21 @@ impl Default for DedupCache {
 
 impl DedupCache {
     const HANDLED: u64 = 1;
+    const FOREFRONT: u64 = 2;
+    const FLAGS: u64 = Self::HANDLED | Self::FOREFRONT;
 
     fn with_max_slots(max_slots: usize) -> Self {
         DedupCache { slots: Box::default(), len: 0, max_slots }
     }
 
     fn fingerprint(unique_key: &str) -> u64 {
-        // FNV-1a, 64-bit, without the flag bit. Zero marks an empty slot.
+        // FNV-1a, 64-bit, without the flag bits. Zero marks an empty slot.
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         for byte in unique_key.bytes() {
             hash ^= u64::from(byte);
             hash = hash.wrapping_mul(0x0100_0000_01b3);
         }
-        (hash & !Self::HANDLED).max(2)
+        (hash & !Self::FLAGS).max(Self::FLAGS + 1)
     }
 
     /// The slot a fingerprint starts its probe at, in a table of `len` slots (a power of two).
@@ -342,30 +347,34 @@ impl DedupCache {
     fn probe(slots: &[u64], fingerprint: u64) -> usize {
         let mask = slots.len() - 1;
         let mut index = Self::home(fingerprint, slots.len());
-        while slots[index] != 0 && slots[index] & !Self::HANDLED != fingerprint {
+        while slots[index] != 0 && slots[index] & !Self::FLAGS != fingerprint {
             index = (index + 1) & mask;
         }
         index
     }
 
-    /// Whether the request was handled, or `None` if it is not cached.
-    fn get(&self, unique_key: &str) -> Option<bool> {
+    /// Whether the request was handled and whether it last went to the forefront, or `None` if it
+    /// is not cached.
+    fn get(&self, unique_key: &str) -> Option<CachedRequest> {
         if self.slots.is_empty() {
             return None;
         }
         let slot = self.slots[Self::probe(&self.slots, Self::fingerprint(unique_key))];
-        (slot != 0).then_some(slot & Self::HANDLED != 0)
+        (slot != 0)
+            .then_some(CachedRequest { handled: slot & Self::HANDLED != 0, forefront: slot & Self::FOREFRONT != 0 })
     }
 
-    fn insert(&mut self, unique_key: &str, handled: bool) {
+    fn insert(&mut self, unique_key: &str, cached: CachedRequest) {
         let fingerprint = Self::fingerprint(unique_key);
-        let entry = fingerprint | u64::from(handled);
+        let entry = fingerprint
+            | if cached.handled { Self::HANDLED } else { 0 }
+            | if cached.forefront { Self::FOREFRONT } else { 0 };
         if self.slots.is_empty() {
             self.slots = vec![0; DEDUP_CACHE_MIN_SLOTS.min(self.max_slots)].into_boxed_slice();
         }
         let index = Self::probe(&self.slots, fingerprint);
         if self.slots[index] != 0 {
-            // Cached already: only its handled flag changes.
+            // Cached already: only its flags change.
             self.slots[index] = entry;
             return;
         }
@@ -392,7 +401,7 @@ impl DedupCache {
     fn grow(&mut self) {
         let mut slots = vec![0; self.slots.len() * 2].into_boxed_slice();
         for &entry in self.slots.iter().filter(|&&entry| entry != 0) {
-            let index = Self::probe(&slots, entry & !Self::HANDLED);
+            let index = Self::probe(&slots, entry & !Self::FLAGS);
             slots[index] = entry;
         }
         self.slots = slots;
@@ -510,18 +519,74 @@ impl RequestQueue {
         &self.backend
     }
 
-    /// Adds one request. Fails with [`StorageError::InvalidArgument`] when the backend rejects it
-    /// (reports it as unprocessed), as it does with malformed request data. Crawlee for JS returns
-    /// a result without an id there, which reads as "added".
-    pub async fn add_request(&self, request: impl Into<Request>, forefront: bool) -> StorageResult<ProcessedRequest> {
+    /// Adds one request (`addRequest`). Fails with [`StorageError::InvalidArgument`] when the
+    /// backend rejects it (reports it as unprocessed), as it does with malformed request data.
+    /// Crawlee for JS returns a result without an id there, which reads as "added".
+    pub async fn add_request(
+        &self,
+        request: impl Into<Request>,
+        forefront: bool,
+    ) -> StorageResult<RequestQueueOperationInfo> {
         let request = request.into();
         let (url, unique_key) = (request.url.clone(), request.unique_key.clone());
         let mut result = self.add_requests(vec![request], forefront).await?;
-        result.processed_requests.pop().ok_or_else(|| {
+        let processed = result.processed_requests.pop().ok_or_else(|| {
             StorageError::InvalidArgument(format!(
                 "the request queue rejected the request {url} (unique key {unique_key})"
             ))
-        })
+        })?;
+        Ok(RequestQueueOperationInfo::from_processed(processed, forefront))
+    }
+
+    /// Adds requests in one batch (`addRequests`), deduplicated by unique key: the first request
+    /// of each key in the batch, and none this handle added before.
+    pub async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
+        // Before anything is added, as the `Request` constructor throws in JS.
+        if let Some(request) = requests.iter().find(|request| !crawlee_utils::is_allowed_url_scheme(&request.url)) {
+            return Err(StorageError::InvalidArgument(format!(
+                "Invalid request URL '{}': {}.",
+                request.url,
+                crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
+            )));
+        }
+        let mut result = BatchAddRequestsResult::default();
+        let mut to_add = Vec::with_capacity(requests.len());
+        // A batch keeps the first request of each unique key, as in Crawlee for JS: the Apify
+        // platform rejects a whole batch that repeats one.
+        let mut in_batch = std::collections::HashSet::with_capacity(requests.len());
+        {
+            let cache = self.added.lock();
+            for request in requests {
+                // As in JS, a cached request is not added again, not even to the forefront.
+                if let Some(cached) = cache.get(&request.unique_key) {
+                    result.processed_requests.push(ProcessedRequest {
+                        request_id: unique_key_to_request_id(&request.unique_key),
+                        unique_key: request.unique_key,
+                        was_already_present: true,
+                        was_already_handled: cached.handled,
+                    });
+                } else if in_batch.insert(request.unique_key.clone()) {
+                    to_add.push(request);
+                }
+            }
+        }
+
+        if to_add.is_empty() {
+            return Ok(result);
+        }
+
+        self.count_write();
+        let added = self.backend.add_batch_of_requests(to_add, forefront).await?;
+        {
+            let mut cache = self.added.lock();
+            for processed in &added.processed_requests {
+                cache
+                    .insert(&processed.unique_key, CachedRequest { handled: processed.was_already_handled, forefront });
+            }
+        }
+        result.processed_requests.extend(added.processed_requests);
+        result.unprocessed_requests.extend(added.unprocessed_requests);
+        Ok(result)
     }
 
     pub async fn get_request(&self, unique_key: &str) -> StorageResult<Option<Request>> {
@@ -600,8 +665,8 @@ impl RequestQueue {
         self.counters.write.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn cache_request(&self, unique_key: &str, handled: bool) {
-        self.added.lock().insert(unique_key, handled);
+    fn cache_request(&self, unique_key: &str, handled: bool, forefront: bool) {
+        self.added.lock().insert(unique_key, CachedRequest { handled, forefront });
     }
 
     pub async fn drop_storage(self) -> StorageResult<()> {
@@ -622,19 +687,21 @@ impl RequestLoader for RequestQueue {
         self.backend.fetch_next_request().await
     }
 
-    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         let previous = request.handled_at.clone();
         if request.handled_at.is_none() {
             request.handled_at = Some(crate::now_iso());
         }
+        // As in JS, where the request last went (by this handle's cache), or the back.
+        let forefront = self.added.lock().get(&request.unique_key).is_some_and(|cached| cached.forefront);
         self.count_write();
-        let info = self.backend.mark_request_as_handled(request).await?;
-        match &info {
+        let Some(info) = self.backend.mark_request_as_handled(request).await? else {
             // The request was not in progress: nothing changed, the request included.
-            None => request.handled_at = previous,
-            Some(info) => self.cache_request(&request.unique_key, info.was_already_handled),
-        }
-        Ok(info)
+            request.handled_at = previous;
+            return Ok(None);
+        };
+        self.cache_request(&request.unique_key, info.was_already_handled, forefront);
+        Ok(Some(RequestQueueOperationInfo::new(info, request.unique_key.clone(), forefront)))
     }
 
     async fn is_empty(&self) -> StorageResult<bool> {
@@ -684,52 +751,8 @@ impl RequestManager for RequestQueue {
         RequestQueue::purge(self).await
     }
 
-    async fn add_requests(&self, requests: Vec<Request>, forefront: bool) -> StorageResult<BatchAddRequestsResult> {
-        // Before anything is added, as the `Request` constructor throws in JS.
-        if let Some(request) = requests.iter().find(|request| !crawlee_utils::is_allowed_url_scheme(&request.url)) {
-            return Err(StorageError::InvalidArgument(format!(
-                "Invalid request URL '{}': {}.",
-                request.url,
-                crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE
-            )));
-        }
-        let mut result = BatchAddRequestsResult::default();
-        let mut to_add = Vec::with_capacity(requests.len());
-        // A batch keeps the first request of each unique key, as in Crawlee for JS: the Apify
-        // platform rejects a whole batch that repeats one.
-        let mut in_batch = std::collections::HashSet::with_capacity(requests.len());
-        {
-            let cache = self.added.lock();
-            for request in requests {
-                // As in JS, a cached request is not added again, not even to the forefront.
-                if let Some(handled) = cache.get(&request.unique_key) {
-                    result.processed_requests.push(ProcessedRequest {
-                        request_id: unique_key_to_request_id(&request.unique_key),
-                        unique_key: request.unique_key,
-                        was_already_present: true,
-                        was_already_handled: handled,
-                    });
-                } else if in_batch.insert(request.unique_key.clone()) {
-                    to_add.push(request);
-                }
-            }
-        }
-
-        if to_add.is_empty() {
-            return Ok(result);
-        }
-
-        self.count_write();
-        let added = self.backend.add_batch_of_requests(to_add, forefront).await?;
-        {
-            let mut cache = self.added.lock();
-            for processed in &added.processed_requests {
-                cache.insert(&processed.unique_key, processed.was_already_handled);
-            }
-        }
-        result.processed_requests.extend(added.processed_requests);
-        result.unprocessed_requests.extend(added.unprocessed_requests);
-        Ok(result)
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
+        RequestQueue::add_request(self, request, forefront).await
     }
 
     async fn add_requests_batched(
@@ -758,13 +781,15 @@ impl RequestManager for RequestQueue {
         .await
     }
 
-    async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
         self.count_write();
-        let info = self.backend.reclaim_request(request, forefront).await?;
-        if let Some(info) = &info {
-            self.cache_request(&request.unique_key, info.was_already_handled);
-        }
-        Ok(info)
+        let Some(info) = self.backend.reclaim_request(request, forefront).await? else { return Ok(None) };
+        self.cache_request(&request.unique_key, info.was_already_handled, forefront);
+        Ok(Some(RequestQueueOperationInfo::new(info, request.unique_key.clone(), forefront)))
     }
 
     /// Passed on to the backend only when it raises the highest time so far.
@@ -788,7 +813,7 @@ impl RequestManager for RequestQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::backend::StorageIdentifier;
+    use crate::storage::backend::{QueueOperationInfo, StorageIdentifier};
 
     #[tokio::test]
     async fn downloads_a_list_of_urls_as_in_js() {
@@ -832,9 +857,36 @@ mod tests {
         let storage = MemoryStorageBackend::new();
         let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
         let requests = vec![Request::new("https://example.com/a"), Request::new("javascript:alert(1)")];
-        let err = RequestManager::add_requests(&queue, requests, false).await.unwrap_err();
+        let err = queue.add_requests(requests, false).await.unwrap_err();
         assert!(err.to_string().contains("Invalid request URL 'javascript:alert(1)'"), "{err}");
         assert!(queue.is_empty().await.unwrap(), "nothing added");
+    }
+
+    /// As `RequestQueueOperationInfo` in JS: the unique key, and the forefront flag of the call,
+    /// or for a request marked handled, of its last add or reclaim.
+    #[tokio::test]
+    async fn operations_report_the_unique_key_and_the_forefront() {
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let added = RequestManager::add_request(&queue, Request::new("https://a.dev/1"), true).await.unwrap();
+        assert_eq!(
+            (added.unique_key.as_str(), added.forefront, added.was_already_present),
+            ("https://a.dev/1", true, false)
+        );
+        let again = queue.add_request("https://a.dev/1", false).await.unwrap();
+        assert_eq!((again.forefront, again.was_already_present), (false, true), "the call's flag, from the cache");
+
+        let mut request = queue.fetch_next_request().await.unwrap().unwrap();
+        let reclaimed = queue.reclaim_request(&request, false).await.unwrap().unwrap();
+        assert_eq!((reclaimed.unique_key.as_str(), reclaimed.forefront), ("https://a.dev/1", false));
+        request = queue.fetch_next_request().await.unwrap().unwrap();
+        let handled = queue.mark_request_as_handled(&mut request).await.unwrap().unwrap();
+        assert_eq!((handled.forefront, handled.was_already_handled), (false, false), "as last reclaimed");
+
+        queue.add_request("https://a.dev/2", true).await.unwrap();
+        let mut second = queue.fetch_next_request().await.unwrap().unwrap();
+        let handled = queue.mark_request_as_handled(&mut second).await.unwrap().unwrap();
+        assert_eq!((handled.unique_key.as_str(), handled.forefront), ("https://a.dev/2", true), "as added");
     }
 
     #[tokio::test]
@@ -1271,19 +1323,25 @@ mod tests {
         assert!(err.to_string().ends_with("Cannot fetch a request list from https://x.com/l: connection refused"));
     }
 
+    fn handled(handled: bool) -> CachedRequest {
+        CachedRequest { handled, forefront: false }
+    }
+
     #[test]
     fn dedup_cache_fingerprints() {
         let mut cache = DedupCache::default();
         assert_eq!(cache.get("https://a.dev"), None);
-        cache.insert("https://a.dev", false);
-        assert_eq!(cache.get("https://a.dev"), Some(false));
-        cache.insert("https://a.dev", true);
-        assert_eq!(cache.get("https://a.dev"), Some(true));
+        cache.insert("https://a.dev", handled(false));
+        assert_eq!(cache.get("https://a.dev"), Some(handled(false)));
+        cache.insert("https://a.dev", handled(true));
+        assert_eq!(cache.get("https://a.dev"), Some(handled(true)));
+        cache.insert("https://a.dev", CachedRequest { handled: true, forefront: true });
+        assert_eq!(cache.get("https://a.dev"), Some(CachedRequest { handled: true, forefront: true }));
         assert_eq!(cache.get("https://b.dev"), None);
 
         // Keys that differ only in their last character land in different slots.
         for i in 0..100 {
-            cache.insert(&format!("https://example.com/{i}"), false);
+            cache.insert(&format!("https://example.com/{i}"), handled(false));
         }
         assert!((0..100).all(|i| cache.get(&format!("https://example.com/{i}")).is_some()));
     }
@@ -1293,9 +1351,9 @@ mod tests {
         let mut cache = DedupCache::default();
         let key = |i: usize| format!("https://example.com/page/{i}");
         for i in 0..300_000 {
-            cache.insert(&key(i), i % 3 == 0);
+            cache.insert(&key(i), handled(i % 3 == 0));
         }
-        assert!((0..300_000).all(|i| cache.get(&key(i)) == Some(i % 3 == 0)));
+        assert!((0..300_000).all(|i| cache.get(&key(i)) == Some(handled(i % 3 == 0))));
         assert_eq!(cache.get("https://example.com/other"), None);
     }
 
@@ -1303,10 +1361,10 @@ mod tests {
     fn the_dedup_cache_starts_small_and_grows_with_the_keys() {
         let mut cache = DedupCache::default();
         assert_eq!(cache.allocated_bytes(), 0, "nothing is allocated before the first add");
-        cache.insert("https://a.dev", false);
+        cache.insert("https://a.dev", handled(false));
         assert_eq!(cache.allocated_bytes(), 8 * 1024);
         for i in 0..10_000 {
-            cache.insert(&format!("https://example.com/{i}"), false);
+            cache.insert(&format!("https://example.com/{i}"), handled(false));
         }
         // 10,001 keys at most 3/4 full: 16,384 slots of 8 bytes.
         assert_eq!(cache.allocated_bytes(), 16_384 * 8);
@@ -1320,7 +1378,7 @@ mod tests {
         let mut cache = DedupCache::with_max_slots(1 << 12);
         let key = |i: usize| format!("https://example.com/{i}");
         for i in 0..50_000 {
-            cache.insert(&key(i), false);
+            cache.insert(&key(i), handled(false));
         }
         assert_eq!(cache.allocated_bytes(), (1 << 12) * 8);
         // Never more than 3/4 full, so a miss stays a short probe.
@@ -1330,8 +1388,8 @@ mod tests {
         assert!(kept > 500, "{kept}");
         // Updating a key that is cached does not replace another one.
         let len = cache.len;
-        cache.insert(&key(49_999), true);
-        assert_eq!(cache.get(&key(49_999)), Some(true));
+        cache.insert(&key(49_999), handled(true));
+        assert_eq!(cache.get(&key(49_999)), Some(handled(true)));
         assert_eq!(cache.len, len);
     }
 }
