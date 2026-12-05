@@ -217,7 +217,10 @@ async fn rate_limited_requests_wait_for_retry_after() {
     let stats = crawler.run([format!("{}/page/limited", site.base())]).await.unwrap();
 
     assert_eq!(site.hits("/page/limited"), 2);
-    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 0, 0));
+    assert_eq!(
+        (stats.requests_succeeded, stats.requests_failed, crawler.statistics().state().requests_retries),
+        (1, 0, 0)
+    );
     assert!(started.elapsed() >= Duration::from_secs(1), "Retry-After: 1 was honoured");
 }
 

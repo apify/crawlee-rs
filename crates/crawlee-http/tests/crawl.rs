@@ -201,7 +201,7 @@ async fn html_crawl_follows_same_hostname_links() {
     assert_eq!(hits.get("/page/error"), 2);
     assert_eq!(hits.get("/page/other-host"), 0);
     assert_eq!(hits.get("/page/a"), 1, "the #fragment duplicate is deduplicated");
-    assert_eq!(stats.status_codes.get(&500), Some(&2));
+    assert_eq!(crawler.statistics().state().requests_with_status_code.get(&500), Some(&2));
 
     let mut items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
@@ -363,7 +363,7 @@ async fn enqueue_options_filter_and_label() {
     let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let log = seen.clone();
 
-    let mut router = crawlee_basic::Router::<HtmlContext>::new();
+    let router = crawlee_basic::Router::<HtmlContext>::new();
     router.add_default_handler(|ctx: HtmlContext| async move {
         let skipped = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let log = skipped.clone();
@@ -391,7 +391,7 @@ async fn enqueue_options_filter_and_label() {
         }
     });
 
-    let crawler = HtmlCrawler::builder().services(Services::in_memory()).router(router).build().unwrap();
+    let crawler = HtmlCrawler::builder().services(Services::in_memory()).request_handler(router).build().unwrap();
     crawler.run([format!("http://{addr}/page/start")]).await.unwrap();
 
     let mut seen = seen.lock().clone();
@@ -614,10 +614,23 @@ async fn error_snapshots_save_the_failed_page() {
         .unwrap();
     crawler.run([format!("http://{addr}/page/a"), format!("http://{addr}/page/error")]).await.unwrap();
 
-    let stats = statistics.snapshot();
-    assert_eq!(stats.error_snapshots.len(), 1, "{:?}", stats.error_snapshots);
-    assert_eq!(stats.retry_error_snapshots.len(), 1);
-    let url = stats.error_snapshots.values().next().unwrap();
+    // The first error of each group has a snapshot, in both trackers (`firstErrorHtmlUrl`).
+    let snapshots = |tree: serde_json::Map<String, Value>| {
+        let mut urls = Vec::new();
+        let mut groups = vec![Value::Object(tree)];
+        while let Some(group) = groups.pop() {
+            match group.get("firstErrorHtmlUrl") {
+                Some(url) => urls.push(url.as_str().unwrap().to_owned()),
+                None => groups.extend(group.as_object().unwrap().values().filter(|v| v.is_object()).cloned()),
+            }
+        }
+        urls
+    };
+    let state = statistics.state();
+    let error_snapshots = snapshots(state.errors);
+    assert_eq!(error_snapshots.len(), 1, "{error_snapshots:?}");
+    assert_eq!(snapshots(state.retry_errors).len(), 1);
+    let url = &error_snapshots[0];
     assert!(url.starts_with("file://"), "{url}");
     let key = url.rsplit('/').next().unwrap().trim_end_matches(".html");
     assert!(key.starts_with("ERROR_SNAPSHOT_") && key.ends_with("_Price-not-found-on-the-page"), "{key}");

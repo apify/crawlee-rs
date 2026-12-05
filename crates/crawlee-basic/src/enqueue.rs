@@ -13,7 +13,9 @@ use crawlee_core::errors::StorageError;
 use crawlee_core::request::unique_key_to_request_id;
 use crawlee_core::storage::backend::ProcessedRequest;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult, RequestStream};
-use crawlee_core::{EnqueuedUrl, Request, StorageTransaction, StorageWriteMode, active_storage_transaction};
+use crawlee_core::{
+    EnqueuedUrl, Request, RequestOptions, StorageTransaction, StorageWriteMode, active_storage_transaction,
+};
 use crawlee_utils::patterns::PatternError;
 use crawlee_utils::url::resolve_base_url_for_filtering;
 use crawlee_utils::{EnqueueStrategy, UrlFilter, UrlPattern, matches_enqueue_strategy};
@@ -23,8 +25,37 @@ use parking_lot::Mutex;
 use crate::context::{BasicContext, CrawlerShared};
 use crate::handler::BoxFuture;
 
-/// Changes a request before it is enqueued, or drops it by returning `None`.
-pub type RequestTransform = Arc<dyn Fn(Request) -> Option<Request> + Send + Sync>;
+/// Changes the options of a request before it is made and enqueued, or drops it
+/// (`RequestTransform`).
+pub type RequestTransform = Arc<dyn Fn(RequestOptions) -> TransformedRequest + Send + Sync>;
+
+/// What a [`RequestTransform`] returns.
+// Returned once per request and consumed right away: boxing the options would only add an
+// allocation.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug)]
+pub enum TransformedRequest {
+    /// The options to make the request from: the request, and its unique key, are made after
+    /// the transform.
+    Options(RequestOptions),
+    /// The request as it was (`'unchanged'`).
+    Unchanged,
+    /// Leaves the request out (a falsy value or `'skip'`); it is reported as skipped.
+    Skip,
+}
+
+impl From<RequestOptions> for TransformedRequest {
+    fn from(options: RequestOptions) -> Self {
+        TransformedRequest::Options(options)
+    }
+}
+
+/// `None` skips the request, as a falsy value does in JS.
+impl From<Option<RequestOptions>> for TransformedRequest {
+    fn from(options: Option<RequestOptions>) -> Self {
+        options.map_or(TransformedRequest::Skip, TransformedRequest::Options)
+    }
+}
 
 /// A request that was not added or not crawled, and why: the argument of
 /// [`SkippedRequestCallback`].
@@ -185,12 +216,25 @@ impl EnqueueLinksOptions {
         self
     }
 
-    /// Changes or drops (`None`) each request that passed the filters (`transformRequestFunction`).
-    /// A unique key the transform leaves as it was, and that was computed from the URL, is
-    /// computed again from the URL it returns, as JS builds the request after the transform.
-    /// Call [`Request::recompute_unique_key`] for `keepUrlFragment` or `useExtendedUniqueKey`.
-    pub fn transform(mut self, transform: impl Fn(Request) -> Option<Request> + Send + Sync + 'static) -> Self {
-        self.transform = Some(Arc::new(transform));
+    /// Changes the options of each request that passed the filters, or drops it
+    /// (`transformRequestFunction`): the transform returns [`RequestOptions`] (or `Some` of
+    /// them), [`TransformedRequest::Unchanged`], or [`TransformedRequest::Skip`] (or `None`). The
+    /// request, and its unique key, are made from the options it returns.
+    ///
+    /// ```
+    /// use crawlee_basic::EnqueueLinksOptions;
+    ///
+    /// let options = EnqueueLinksOptions::new().transform(|mut request| {
+    ///     request.user_data.insert("foo".into(), "bar".into());
+    ///     request.keep_url_fragment = true;
+    ///     request
+    /// });
+    /// ```
+    pub fn transform<R: Into<TransformedRequest>>(
+        mut self,
+        transform: impl Fn(RequestOptions) -> R + Send + Sync + 'static,
+    ) -> Self {
+        self.transform = Some(Arc::new(move |options| transform(options).into()));
         self
     }
 
@@ -344,12 +388,25 @@ impl CrawlerAddRequestsOptions {
         self
     }
 
-    /// Changes or drops (`None`) each request that passed the filters (`transformRequestFunction`).
-    /// A unique key the transform leaves as it was, and that was computed from the URL, is
-    /// computed again from the URL it returns, as JS builds the request after the transform.
-    /// Call [`Request::recompute_unique_key`] for `keepUrlFragment` or `useExtendedUniqueKey`.
-    pub fn transform(mut self, transform: impl Fn(Request) -> Option<Request> + Send + Sync + 'static) -> Self {
-        self.transform = Some(Arc::new(transform));
+    /// Changes the options of each request that passed the filters, or drops it
+    /// (`transformRequestFunction`): the transform returns [`RequestOptions`] (or `Some` of
+    /// them), [`TransformedRequest::Unchanged`], or [`TransformedRequest::Skip`] (or `None`). The
+    /// request, and its unique key, are made from the options it returns.
+    ///
+    /// ```
+    /// use crawlee_basic::EnqueueLinksOptions;
+    ///
+    /// let options = EnqueueLinksOptions::new().transform(|mut request| {
+    ///     request.user_data.insert("foo".into(), "bar".into());
+    ///     request.keep_url_fragment = true;
+    ///     request
+    /// });
+    /// ```
+    pub fn transform<R: Into<TransformedRequest>>(
+        mut self,
+        transform: impl Fn(RequestOptions) -> R + Send + Sync + 'static,
+    ) -> Self {
+        self.transform = Some(Arc::new(move |options| transform(options).into()));
         self
     }
 
@@ -396,6 +453,9 @@ pub enum EnqueueError {
     /// The error of an `on_skipped_request` callback.
     #[error(transparent)]
     OnSkippedRequest(anyhow::Error),
+    /// The options a transform returned make no request (`new Request()` throws).
+    #[error(transparent)]
+    Request(#[from] crawlee_core::request::RequestError),
 }
 
 impl CrawlerShared {
@@ -726,16 +786,10 @@ impl RequestFilter {
             return self.skip(request, SkipReason::RobotsTxt);
         }
         let request = match &options.transform {
-            Some(transform) => match transform(request.clone()) {
-                Some(mut transformed) => {
-                    // JS builds the request after the transform, so a unique key nobody set
-                    // follows the URL (and method and payload) the transform left.
-                    if transformed.unique_key == request.unique_key && request.has_default_unique_key() {
-                        transformed.recompute_unique_key(false, false);
-                    }
-                    transformed
-                }
-                None => return self.skip(request, SkipReason::Transform),
+            Some(transform) => match transform(request.to_options()) {
+                TransformedRequest::Options(transformed) => transformed.build()?,
+                TransformedRequest::Unchanged => request,
+                TransformedRequest::Skip => return self.skip(request, SkipReason::Transform),
             },
             None => request,
         };

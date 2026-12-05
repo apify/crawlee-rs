@@ -39,7 +39,7 @@ use rand::Rng as _;
 
 use crawlee_http_client::{
     BodyStream, FingerprintBrowser, HttpClientError, HttpRequest, HttpResponse, ResponseBody, SessionFingerprint,
-    StreamingResponse, Transport, TransportOptions,
+    Transport, TransportOptions,
 };
 
 /// The browser impit impersonates: a family or a version, with the names of impit's `Browser`.
@@ -422,14 +422,6 @@ impl Transport for ImpitTransport {
     }
 
     async fn fetch(&self, request: HttpRequest, options: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
-        self.fetch_streaming(request, options).await?.into_response().await
-    }
-
-    async fn fetch_streaming(
-        &self,
-        request: HttpRequest,
-        options: &TransportOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
         let client = self.client(options)?;
         let via_proxy = options.proxy_url.is_some();
 
@@ -463,7 +455,7 @@ impl Transport for ImpitTransport {
         let url = response.url().clone();
         let exact_len = response.content_length();
         let body = ResponseBody::from_stream(ImpitResponseBody(response), exact_len);
-        Ok(StreamingResponse { status, headers, url, body })
+        Ok(HttpResponse { status, headers, url, body })
     }
 }
 

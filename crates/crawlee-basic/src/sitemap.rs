@@ -151,7 +151,7 @@ async fn open_sitemap(url: &str, client: &dyn HttpClient, options: &SitemapOptio
         let note = if retries_left == 0 { "no retries left." } else { "retrying..." };
         let mut request = HttpRequest::get(parsed.clone());
         request.headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
-        let mut response = match client.send_request_streaming(request, &send_options).await {
+        let mut response = match client.send_request(request, &send_options).await {
             Ok(response) if response.status.is_success() => response,
             other => {
                 if options.report_network_errors.unwrap_or(true) {

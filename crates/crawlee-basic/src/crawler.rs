@@ -28,6 +28,7 @@ use crate::context::{BasicContext, CrawlerShared, CrawlingContext, InFlight, Req
 use crate::enqueue::{
     CrawlerAddRequestsOptions, SkipReason, SkippedRequest, SkippedRequestCallback, skipped_request_callback,
 };
+use crate::error_tracker::ErrorTracker;
 use crate::errors::{
     ErrorKind, HandlerPanic, MissingSessionError, PersistentRateLimitError, RequestHandlerTimeout, RequestSkipped,
     SkipRequestError, error_message,
@@ -36,7 +37,7 @@ use crate::handler::{BoxFuture, ErrorHandler, Identity, Middleware, RequestHandl
 use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
 use crate::session::{CrawlerSession, SessionPool, SessionPoolOptions, SessionSource, proxied_session_function};
-use crate::statistics::{FinalStatistics, Statistics, StatisticsRecorder};
+use crate::statistics::{FinalStatistics, StatisticState, Statistics, StatisticsRecorder};
 use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
@@ -81,10 +82,10 @@ async fn capture_error_snapshot(
     shared: &CrawlerShared,
     attempt: Option<&RequestScope>,
     error: &anyhow::Error,
-    message: &str,
-    retry: bool,
+    tracker: &ErrorTracker,
+    group: Vec<String>,
 ) {
-    if !shared.statistics.save_error_snapshots() {
+    if !tracker.options().save_error_snapshots {
         return;
     }
     let Some(html) = attempt.and_then(|attempt| attempt.error_snapshot_html.lock().clone()) else { return };
@@ -94,7 +95,7 @@ async fn capture_error_snapshot(
         return;
     }
     if let Ok(Some(url)) = store.get_public_url(&key).await {
-        shared.statistics.set_error_snapshot(retry, message, url);
+        tracker.set_first_error_snapshot(&group, url);
     }
 }
 
@@ -332,9 +333,9 @@ pub struct StatusMessageInfo<P: Middleware<BasicContext> = Identity> {
     pub crawler: BasicCrawler<P>,
     /// The message the crawler would set.
     pub message: String,
-    pub state: FinalStatistics,
+    pub state: StatisticState,
     /// The statistics at the previous status message.
-    pub previous_state: FinalStatistics,
+    pub previous_state: StatisticState,
 }
 
 impl<P: Middleware<BasicContext>> Clone for StatusMessageInfo<P> {
@@ -380,8 +381,6 @@ pub type StatusMessageCallback<P = Identity> = Arc<dyn Fn(StatusMessageInfo<P>) 
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
-    #[error("a request handler is required: call `request_handler()` or `router()`")]
-    MissingRequestHandler,
     #[error(
         "The `request_manager` option cannot be used in conjunction with `request_list`: combine them with \
          `RequestManagerTandem::new(list, manager)` (or `RequestList::to_tandem`) and pass the tandem as the \
@@ -426,6 +425,8 @@ pub enum BuildError {
 struct Inner<P: Middleware<BasicContext>> {
     pipeline: P,
     handler: Arc<dyn RequestHandler<P::Out>>,
+    /// The default router, the handler when none was given.
+    router: crate::Router<P::Out>,
     error_handler: Option<Arc<dyn ErrorHandler>>,
     failed_request_handler: Option<Arc<dyn ErrorHandler>>,
     on_skipped_request: Option<SkippedRequestCallback>,
@@ -556,15 +557,11 @@ where
         }
     }
 
-    /// The handler run for every request. A [`Router`](crate::Router) is a handler too.
+    /// The handler run for every request (`requestHandler`). A [`Router`](crate::Router) is a
+    /// handler too. Without one, the crawler's own [`router`](BasicCrawler::router) is.
     pub fn request_handler(mut self, handler: impl RequestHandler<P::Out>) -> Self {
         self.handler = Some(Arc::new(handler));
         self
-    }
-
-    /// Alias of [`request_handler`](Self::request_handler) for routers.
-    pub fn router(self, router: crate::Router<P::Out>) -> Self {
-        self.request_handler(router)
     }
 
     /// Called before each retry of a failed request.
@@ -801,7 +798,10 @@ where
 
     pub fn build(self) -> Result<BasicCrawler<P>, BuildError> {
         let concurrency_options = self.default_concurrency_options();
-        let handler = self.handler.ok_or(BuildError::MissingRequestHandler)?;
+        // Without a request handler, requests go to the crawler's own router (`requestHandler ??
+        // this.router`), which takes routes after the crawler is built.
+        let router = crate::Router::new();
+        let handler = self.handler.unwrap_or_else(|| Arc::new(router.clone()));
         self.pipeline.validate().map_err(BuildError::InvalidOptions)?;
         if self.request_list.is_some() && self.request_manager.is_some() {
             return Err(BuildError::RequestListWithRequestManager);
@@ -870,6 +870,7 @@ where
             inner: Arc::new(Inner {
                 pipeline: self.pipeline,
                 handler,
+                router,
                 error_handler: self.error_handler,
                 failed_request_handler: self.failed_request_handler,
                 on_skipped_request: self.on_skipped_request,
@@ -1019,6 +1020,22 @@ where
     /// What the crawler records its requests in (`statistics`).
     pub fn statistics(&self) -> &Arc<dyn StatisticsRecorder> {
         &self.inner.statistics
+    }
+
+    /// The crawler's default router (`router`): the request handler when the builder was given
+    /// none. Routes can be added to it after the crawler is built, also while it runs.
+    ///
+    /// ```
+    /// use crawlee_basic::{BasicContext, BasicCrawler};
+    ///
+    /// let crawler = BasicCrawler::builder().build().unwrap();
+    /// crawler.router().add_default_handler(|ctx: BasicContext| async move {
+    ///     println!("{}", ctx.request().url);
+    ///     Ok(())
+    /// });
+    /// ```
+    pub fn router(&self) -> &crate::Router<P::Out> {
+        &self.inner.router
     }
 
     /// Where the crawler takes its sessions from (`sessionPool`): its own [`SessionPool`], or the
@@ -1200,12 +1217,12 @@ where
         let interval = self.inner.options.status_message_interval;
         tokio::spawn(async move {
             let statistics = &crawler.inner.statistics;
-            let mut previous = statistics.snapshot();
+            let mut previous = statistics.state();
             let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(1)));
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let state = statistics.snapshot();
+                let state = statistics.state();
                 let failed_delta = state.requests_failed.saturating_sub(previous.requests_failed);
                 let message = if failed_delta > 0 {
                     format!(
@@ -1491,7 +1508,13 @@ where
         // The final status message, from the final statistics, goes out with the final saves; JS
         // sets it after them. No periodic status message comes after it.
         status_logger.abort();
-        let stats = inner.statistics.snapshot();
+        let state = inner.statistics.state();
+        let stats = FinalStatistics::new(
+            state.requests_succeeded,
+            state.requests_failed,
+            state.request_retry_histogram,
+            inner.statistics.calculate(),
+        );
         self.set_status_message(
             format!(
                 "Finished! Total {} requests: {} succeeded, {} failed.",
@@ -1521,8 +1544,8 @@ where
             requests_succeeded = stats.requests_succeeded,
             requests_failed = stats.requests_failed,
             retry_histogram = ?stats.retry_histogram,
-            request_avg_failed_duration_millis = stats.request_avg_failed_duration_millis,
-            request_avg_succeeded_duration_millis = stats.request_avg_succeeded_duration_millis,
+            request_avg_failed_duration_millis = ?stats.request_avg_failed_duration_millis,
+            request_avg_succeeded_duration_millis = ?stats.request_avg_succeeded_duration_millis,
             requests_succeeded_per_minute = stats.requests_succeeded_per_minute,
             requests_failed_per_minute = stats.requests_failed_per_minute,
             request_total_duration_millis = stats.request_total_duration_millis,
@@ -1543,15 +1566,20 @@ where
                 ));
             }
         }
-        let total_errors: u64 = stats.errors.values().sum();
-        if total_errors > 0 {
-            let mut most_common: Vec<(&String, &u64)> = stats.errors.iter().collect();
-            most_common.sort_by(|a, b| b.1.cmp(a.1));
-            let most_common: Vec<String> =
-                most_common.iter().take(3).map(|(message, count)| format!("{count}x: {message}")).collect();
+        let errors = inner.statistics.error_tracker();
+        if errors.total() != 0 {
+            let most_common: Vec<String> = errors
+                .most_popular_errors(3)
+                .iter()
+                .map(|(count, path)| {
+                    let last = path.last().map_or("", |message| message.trim());
+                    let first = path.first().map_or("", String::as_str);
+                    format!("{count}x: {last} ({first})")
+                })
+                .collect();
             tracing::info!(
-                total_errors,
-                unique_errors = stats.errors.len(),
+                total_errors = errors.total(),
+                unique_errors = errors.unique_error_count(),
                 most_common_errors = ?most_common,
                 "Error analysis:"
             );
@@ -2178,8 +2206,9 @@ where
         }
 
         if self.can_be_retried(request, kind) {
-            if shared.statistics.add_retry_error(&message) {
-                capture_error_snapshot(shared, attempt, &error, &message, true).await;
+            let tracker = shared.statistics.error_tracker_retry();
+            if let Some(group) = tracker.add_first(&error) {
+                capture_error_snapshot(shared, attempt, &error, tracker, group).await;
             }
             if let Some(handler) = &self.inner.error_handler
                 && let Err(handler_error) = self
@@ -2232,8 +2261,11 @@ where
         {
             session.retire();
         }
-        if shared.statistics.add_error(&message) {
-            capture_error_snapshot(shared, attempt, &error, &message, false).await;
+        // Every final failure may take a snapshot; JS skips those of requests with retries of
+        // their own (see the allowed differences).
+        let tracker = shared.statistics.error_tracker();
+        if let Some(group) = tracker.add_first(&error) {
+            capture_error_snapshot(shared, attempt, &error, tracker, group).await;
         }
         let timeout = self.internal_timeout();
         with_deadline(timeout, &marking_timed_out(request, timeout), async {
@@ -2584,7 +2616,7 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
             ..Default::default()
         };
         let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
-        Ok(self.0.send_request(request, &options).await?.body.to_vec())
+        Ok(self.0.send_request(request, &options).await?.bytes().await?.to_vec())
     }
 }
 

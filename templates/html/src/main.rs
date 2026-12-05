@@ -26,7 +26,7 @@ async fn main() -> anyhow::Result<()> {
     let crawler = HtmlCrawler::builder()
         // Uncomment to route requests through your proxies:
         // .proxy_configuration(std::sync::Arc::new(crawlee::ProxyConfiguration::new(["http://user:pass@proxy:8000"])?))
-        .router(routes::router(site))
+        .request_handler(routes::router(site))
         // Comment this out to scrape the full website.
         .max_requests_per_crawl(20)
         .build()?;

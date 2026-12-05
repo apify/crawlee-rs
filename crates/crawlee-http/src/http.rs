@@ -23,7 +23,7 @@ use crawlee_basic::{
 };
 use crawlee_core::RequestState;
 use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionError};
-use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
+use crawlee_http_client::{HttpClientError, HttpRequest, HttpResponse, SendOptions};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
 
 use crate::body::Body;
@@ -47,7 +47,7 @@ pub type PostNavigationHook = Arc<dyn Fn(PostNavigationContext) -> HookFuture<Po
 /// `{ response }` does in Crawlee for JS.
 pub struct PostNavigationContext {
     context: BasicContext,
-    pub response: StreamingResponse,
+    pub response: HttpResponse,
 }
 
 impl std::fmt::Debug for PostNavigationContext {
@@ -878,7 +878,7 @@ impl Middleware<BasicContext> for HttpPipeline {
 
         // `crawlee.http.makeHttpRequest`, the outbound request.
         let span = telemetry::request_span(RequestSpan::MakeHttpRequest, ctx.request());
-        let sent = ctx.http_client().send_request_streaming(http_request, &send_options).instrument(span.clone()).await;
+        let sent = ctx.http_client().send_request(http_request, &send_options).instrument(span.clone()).await;
         if let Err(error) = &sent {
             telemetry::record_error(&span, error);
         }
@@ -918,7 +918,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             ctx.statistics().register_status_code(status);
         }
 
-        let StreamingResponse { status: status_code, headers, url, body, .. } = response;
+        let HttpResponse { status: status_code, headers, url, body, .. } = response;
         if self.is_error_status(status) {
             let encoding = self.declared_encoding(&request_url, &content_type)?;
             let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;

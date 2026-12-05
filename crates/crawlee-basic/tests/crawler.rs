@@ -8,7 +8,7 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 
-use crawlee_basic::{BasicContext, BasicCrawler, CrawlerSession, Router, Session, SessionPool};
+use crawlee_basic::{BasicContext, BasicCrawler, CrawlerSession, Router, Session, SessionPool, TransformedRequest};
 use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, SessionError};
 use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
@@ -359,7 +359,7 @@ async fn retries_then_fails_and_rolls_back_writes() {
     assert_eq!(attempts.load(Ordering::SeqCst), 3, "1 attempt + 2 retries");
     assert_eq!(stats.requests_failed, 1);
     // One finished request that needed retries, however many (`requestsRetries` of JS).
-    assert_eq!(stats.requests_retries, 1);
+    assert_eq!(crawler.statistics().state().requests_retries, 1);
     assert_eq!(stats.retry_histogram, vec![0, 0, 1]);
 
     let failed = failed.lock().clone().unwrap();
@@ -390,7 +390,7 @@ async fn error_handler_changes_are_kept_for_the_retry() {
         .unwrap();
 
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_retries), (1, 1));
+    assert_eq!((stats.requests_succeeded, crawler.statistics().state().requests_retries), (1, 1));
 }
 
 #[tokio::test]
@@ -625,7 +625,7 @@ async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally
 async fn router_middlewares_run_in_order_before_the_route() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let router = || {
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         for name in ["first", "second"] {
             let seen = seen.clone();
             router.use_middleware(move |mut ctx: BasicContext| {
@@ -743,7 +743,10 @@ async fn a_failing_after_commit_callback_fails_the_request_without_a_retry() {
         .unwrap();
 
     let stats = crawler.run(["https://a.dev/ok", "https://a.dev/notify-fails"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
+    assert_eq!(
+        (stats.requests_succeeded, stats.requests_failed, crawler.statistics().state().requests_retries),
+        (1, 1, 0)
+    );
     let mut calls = calls.lock().clone();
     calls.sort();
     assert_eq!(calls, ["https://a.dev/notify-fails committed: true", "https://a.dev/ok committed: true"]);
@@ -784,7 +787,7 @@ async fn an_async_proxy_function_that_fails_is_tried_again() {
         .build()
         .unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_retries), (1, 1));
+    assert_eq!((stats.requests_succeeded, crawler.statistics().state().requests_retries), (1, 1));
     assert_eq!(*seen.lock(), ["proxy.test"]);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
@@ -806,7 +809,7 @@ impl crawlee_http_client::HttpClient for SendRecorder {
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
             url,
-            body: bytes::Bytes::new(),
+            body: Default::default(),
         })
     }
 }
@@ -852,7 +855,7 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
 
     let handled = Arc::new(AtomicUsize::new(0));
     let counter = handled.clone();
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_typed_handler("DETAIL", move |ctx: BasicContext, _detail: Detail| {
         let counter = counter.clone();
         async move {
@@ -882,7 +885,10 @@ async fn typed_routes_check_user_data_when_requests_are_added() {
     crawler.add_requests([Request::builder("https://a.dev/other").label("OTHER").build().unwrap()]).await.unwrap();
 
     let stats = crawler.run([good().unwrap()]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 1, 0));
+    assert_eq!(
+        (stats.requests_succeeded, stats.requests_failed, crawler.statistics().state().requests_retries),
+        (1, 1, 0)
+    );
     assert_eq!(handled.load(Ordering::SeqCst), 1);
 }
 
@@ -898,7 +904,7 @@ async fn a_typed_default_route_checks_requests_without_a_route() {
 
     let pages = Arc::new(Mutex::new(Vec::new()));
     let seen = pages.clone();
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler("PLAIN", |_ctx: BasicContext| async move { Ok(()) });
     router.add_typed_default_handler(move |_ctx: BasicContext, listing: Listing| {
         let seen = seen.clone();
@@ -1014,7 +1020,7 @@ async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
         .build()
         .unwrap();
     let stats = crawler.run(["https://a.dev/start"]).await.unwrap();
-    assert_eq!((stats.requests_succeeded, stats.requests_retries), (2, 1));
+    assert_eq!((stats.requests_succeeded, crawler.statistics().state().requests_retries), (2, 1));
     let mut seen = seen.lock().clone();
     seen.sort();
     // The child of the failed attempt was never added.
@@ -1100,12 +1106,40 @@ async fn critical_errors_and_missing_routes_stop_the_crawl() {
     let err = crawler.run(["https://a.dev/"]).await.unwrap_err();
     assert_eq!(err.to_string(), "stop everything");
 
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler("KNOWN", |_ctx: BasicContext| async move { Ok(()) });
-    let crawler = BasicCrawler::builder().services(services()).router(router).build().unwrap();
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
     let request = Request::builder("https://a.dev/").label("UNKNOWN").build().unwrap();
     let err = crawler.run([request]).await.unwrap_err();
     assert!(err.to_string().contains("Route not found for label 'UNKNOWN'"), "{err}");
+}
+
+/// Without a request handler, the crawler's own router handles the requests, and takes routes
+/// after the crawler is built (`crawler.router.addHandler()` in JS), typed ones included.
+#[tokio::test]
+async fn the_default_router_takes_routes_after_the_crawler_is_built() {
+    #[derive(serde::Deserialize)]
+    struct Detail {
+        id: u32,
+    }
+
+    let crawler = BasicCrawler::builder().services(services()).build().unwrap();
+    crawler.router().add_default_handler(|ctx: BasicContext| async move {
+        let detail = Request::builder("https://a.dev/item").label("DETAIL").user_data(&json!({ "id": 7 }))?.build()?;
+        ctx.add_requests([detail]).await?;
+        Ok(())
+    });
+    crawler.router().add_typed_handler("DETAIL", |ctx: BasicContext, data: Detail| async move {
+        ctx.push_data(&json!({ "id": data.id })).await?;
+        Ok(())
+    });
+    let stats = crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(stats.requests_succeeded, 2);
+    assert_eq!(items(&crawler).await, [json!({ "id": 7 })]);
+
+    // The typed route added after the build checks the requests being added.
+    let bad = Request::builder("https://a.dev/bad").label("DETAIL").build().unwrap();
+    assert!(crawler.add_requests([bad]).await.is_err());
 }
 
 #[tokio::test]
@@ -1115,7 +1149,7 @@ async fn router_dispatches_by_label_and_enqueues_deeper() {
         id: u32,
     }
 
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_default_handler(|ctx: BasicContext| async move {
         let requests = (1..=3).map(|id| {
             Request::builder(format!("https://a.dev/item/{id}"))
@@ -1133,7 +1167,7 @@ async fn router_dispatches_by_label_and_enqueues_deeper() {
         Ok(())
     });
 
-    let crawler = BasicCrawler::builder().services(services()).router(router).build().unwrap();
+    let crawler = BasicCrawler::builder().services(services()).request_handler(router).build().unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
     assert_eq!(stats.requests_succeeded, 4);
 
@@ -1712,7 +1746,7 @@ async fn robots_txt_is_checked_after_the_filters() {
 }
 
 #[tokio::test]
-async fn a_transform_that_changes_the_url_changes_the_unique_key() {
+async fn a_transform_returns_options_unchanged_or_skip() {
     // In JS the transform edits request options and the request (and its unique key) is built
     // after it, so the unique key follows the URL the transform set.
     let keys = Arc::new(Mutex::new(Vec::new()));
@@ -1728,14 +1762,22 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
                 let options = crawlee_basic::CrawlerAddRequestsOptions::new().transform(|mut request| {
                     if request.url.ends_with("/old") {
                         request.url = "https://a.dev/new".to_owned();
+                    } else if request.url.ends_with("/skipped") {
+                        return TransformedRequest::Skip;
+                    } else if request.url.ends_with("/as-is#part") {
+                        return TransformedRequest::Unchanged;
                     } else {
-                        // `keepUrlFragment: true` in a JS transform.
-                        request.recompute_unique_key(true, false);
+                        request.keep_url_fragment = true;
                     }
-                    Some(request)
+                    TransformedRequest::Options(request)
                 });
-                let result =
-                    ctx.add_requests_with_options(["https://a.dev/old", "https://a.dev/page#part"], options).await?;
+                let urls = [
+                    "https://a.dev/old",
+                    "https://a.dev/page#part",
+                    "https://a.dev/skipped",
+                    "https://a.dev/as-is#part",
+                ];
+                let result = ctx.add_requests_with_options(urls, options).await?;
                 out.lock().extend(result.added_requests.into_iter().map(|added| added.unique_key));
                 Ok(())
             }
@@ -1744,7 +1786,7 @@ async fn a_transform_that_changes_the_url_changes_the_unique_key() {
         .unwrap();
 
     crawler.run(["https://a.dev/"]).await.unwrap();
-    assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part"]);
+    assert_eq!(*keys.lock(), ["https://a.dev/new", "https://a.dev/page#part", "https://a.dev/as-is"]);
 }
 
 #[tokio::test]
@@ -2178,7 +2220,10 @@ async fn a_request_whose_marking_fails_is_retried() {
         .unwrap();
     let stats = crawler.run(["https://a.dev/"]).await.unwrap();
     // Two failed marks, two retries of the one request (counted once in `requests_retries`).
-    assert_eq!((stats.requests_succeeded, stats.requests_failed, stats.requests_retries), (1, 0, 1));
+    assert_eq!(
+        (stats.requests_succeeded, stats.requests_failed, crawler.statistics().state().requests_retries),
+        (1, 0, 1)
+    );
     assert_eq!(stats.retry_histogram, [0, 0, 1]);
 }
 
@@ -2307,7 +2352,7 @@ async fn a_failing_on_skipped_request_fails_the_skip_and_the_add() {
 
 #[tokio::test]
 async fn a_route_can_have_a_handler_timeout_of_its_own() {
-    let mut router = Router::<BasicContext>::new();
+    let router = Router::<BasicContext>::new();
     router.add_handler_with_timeout(
         "SLOW",
         |_ctx: BasicContext| async move {
@@ -2320,7 +2365,7 @@ async fn a_route_can_have_a_handler_timeout_of_its_own() {
     let crawler = BasicCrawler::builder()
         .services(services())
         .max_request_retries(0)
-        .router(router)
+        .request_handler(router)
         .failed_request_handler(|ctx: BasicContext, _e: Arc<anyhow::Error>| async move {
             ctx.push_data(&json!({ "error": ctx.request().error_messages[0] })).await?;
             Ok(())
@@ -2406,7 +2451,7 @@ async fn requests_are_locked_for_the_longest_handler_timeout_and_a_margin() {
         let services = services();
         let queue = services.open_request_queue(&crawlee_core::StorageIdentifier::Default).await.unwrap();
         let manager = Arc::new(ExpectedTime(queue, Mutex::new(Vec::new())));
-        let mut router = Router::<BasicContext>::new();
+        let router = Router::<BasicContext>::new();
         let handler = |_ctx: BasicContext| async move { Ok(()) };
         match route_timeout {
             Some(secs) => router.add_handler_with_timeout("LABEL", handler, Duration::from_secs(secs)),
@@ -2416,7 +2461,7 @@ async fn requests_are_locked_for_the_longest_handler_timeout_and_a_margin() {
             .services(services)
             .request_manager(manager.clone())
             .request_handler_timeout(Duration::from_secs(handler_timeout))
-            .router(router)
+            .request_handler(router)
             .build()
             .unwrap();
         crawler.add_requests(Vec::<Request>::new()).await.unwrap();
@@ -2576,7 +2621,7 @@ async fn keep_alive_waits_for_more_requests_until_stopped() {
     tokio::time::sleep(Duration::from_millis(700)).await;
     assert!(!run.is_finished(), "an empty queue does not end the run");
     crawler.add_requests(["https://a.dev/late"]).await.unwrap();
-    while crawler.statistics().snapshot().requests_succeeded == 0 {
+    while crawler.statistics().state().requests_succeeded == 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     crawler.stop(Some("done"));
@@ -3784,6 +3829,8 @@ async fn a_concurrency_governor_of_ones_own_is_booked_against() {
 #[derive(Default)]
 struct RecordingStatistics {
     events: Mutex<Vec<String>>,
+    errors: crawlee_basic::ErrorTracker,
+    retry_errors: crawlee_basic::ErrorTracker,
 }
 
 #[async_trait::async_trait]
@@ -3801,19 +3848,17 @@ impl crawlee_basic::StatisticsRecorder for RecordingStatistics {
         self.events.lock().push(format!("discard {id}"));
     }
     fn register_status_code(&self, _status: u16) {}
-    fn add_error(&self, message: &str) -> bool {
-        self.events.lock().push(format!("error {message}"));
-        true
+    fn error_tracker(&self) -> &crawlee_basic::ErrorTracker {
+        &self.errors
     }
-    fn add_retry_error(&self, message: &str) -> bool {
-        self.events.lock().push(format!("retry error {message}"));
-        true
+    fn error_tracker_retry(&self) -> &crawlee_basic::ErrorTracker {
+        &self.retry_errors
     }
-    fn snapshot(&self) -> crawlee_basic::FinalStatistics {
-        crawlee_basic::FinalStatistics::default()
+    fn state(&self) -> crawlee_basic::StatisticState {
+        crawlee_basic::StatisticState::default()
     }
-    fn requests_handled(&self) -> u64 {
-        0
+    fn calculate(&self) -> crawlee_basic::CalculatedStatistics {
+        crawlee_basic::CalculatedStatistics::default()
     }
     async fn start_capturing(self: Arc<Self>, _services: &Services) -> anyhow::Result<()> {
         self.events.lock().push("capture".into());
@@ -3850,15 +3895,16 @@ async fn a_statistics_recorder_of_ones_own_is_told_about_every_request() {
     assert_eq!(events.first().map(String::as_str), Some("capture"));
     assert_eq!(events.last().map(String::as_str), Some("stop"));
     let id = |unique_key: &str| crawlee_core::request::unique_key_to_request_id(unique_key);
-    for expected in [
-        format!("success {} 0", id("ok")),
-        format!("discard {}", id("skip")),
-        "retry error boom".to_owned(),
-        "error boom".to_owned(),
-        format!("failure {} 1", id("fail")),
-    ] {
+    for expected in
+        [format!("success {} 0", id("ok")), format!("discard {}", id("skip")), format!("failure {} 1", id("fail"))]
+    {
         assert!(events.contains(&expected), "{expected} in {events:?}");
     }
+    let messages = |tracker: &crawlee_basic::ErrorTracker| -> Vec<(u64, String)> {
+        tracker.most_popular_errors(10).into_iter().map(|(count, path)| (count, path.last().unwrap().clone())).collect()
+    };
+    assert_eq!(messages(&statistics.retry_errors), [(1, "boom".to_owned())]);
+    assert_eq!(messages(&statistics.errors), [(1, "boom".to_owned())]);
     assert_eq!(events.iter().filter(|event| event.starts_with("start ")).count(), 4, "{events:?}");
 }
 

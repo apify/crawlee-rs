@@ -15,10 +15,7 @@ use http::HeaderValue;
 use http::header::{ACCEPT, ACCEPT_LANGUAGE, USER_AGENT};
 use parking_lot::Mutex;
 
-use crate::{
-    BodyStream, HttpClientError, HttpRequest, HttpResponse, ResponseBody, StreamingResponse, Transport,
-    TransportOptions,
-};
+use crate::{BodyStream, HttpClientError, HttpRequest, HttpResponse, ResponseBody, Transport, TransportOptions};
 
 /// User agent sent when the request does not set one.
 pub const DEFAULT_USER_AGENT: &str =
@@ -226,14 +223,6 @@ impl Transport for ReqwestTransport {
     }
 
     async fn fetch(&self, request: HttpRequest, options: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
-        self.fetch_streaming(request, options).await?.into_response().await
-    }
-
-    async fn fetch_streaming(
-        &self,
-        request: HttpRequest,
-        options: &TransportOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
         let client = self.client(options)?;
         let via_proxy = options.proxy_url.is_some();
 
@@ -262,7 +251,7 @@ impl Transport for ReqwestTransport {
         let url = response.url().clone();
         let exact_len = response.content_length();
         let body = ResponseBody::from_stream(ReqwestBody { response, via_proxy, default_timeout }, exact_len);
-        Ok(StreamingResponse { status, headers, url, body })
+        Ok(HttpResponse { status, headers, url, body })
     }
 }
 
@@ -383,7 +372,7 @@ mod tests {
         let client = RedirectingClient::new(ReqwestTransport::new());
         let timeout = Duration::from_millis(300);
         let mut response = client
-            .send_request_streaming(
+            .send_request(
                 HttpRequest::get(base.join("/slow").unwrap()),
                 &SendOptions { timeout: Some(timeout), ..Default::default() },
             )
@@ -409,13 +398,13 @@ mod tests {
             .unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.url.path(), "/landing");
-        assert_eq!(response.body, Bytes::from(format!("ua={DEFAULT_USER_AGENT}")));
+        assert_eq!(response.text().await.unwrap(), format!("ua={DEFAULT_USER_AGENT}"));
         assert_eq!(jar.cookie_header(&base).as_deref(), Some("visited=yes"));
 
         // zstd is decoded, as by the default client of Crawlee for JS.
         let response =
             client.send_request(HttpRequest::get(base.join("/zstd").unwrap()), &SendOptions::default()).await.unwrap();
-        assert_eq!(response.body, Bytes::from_static(b"hi"));
+        assert_eq!(response.bytes().await.unwrap(), Bytes::from_static(b"hi"));
     }
 
     /// The address of a port nothing listens on.
