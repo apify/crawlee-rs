@@ -126,6 +126,29 @@ async fn add_requests_filters_each_batch_as_it_is_read() {
     assert_eq!(all, ["https://a.dev/skip-1", "https://a.dev/skip-2"]);
 }
 
+/// A request keeps the strategy it already had, as JS's `Request` constructor does (`??=`).
+#[tokio::test]
+async fn adding_a_request_keeps_its_strategy() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push(ctx.request().crawlee.enqueue_strategy);
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let mut request = Request::new("https://a.dev/");
+    request.crawlee.enqueue_strategy = Some(crawlee_core::EnqueueStrategy::SameHostname);
+    crawler.add_requests([request]).await.unwrap();
+    crawler.run(Vec::<Request>::new()).await.unwrap();
+    assert_eq!(*seen.lock(), [Some(crawlee_core::EnqueueStrategy::SameHostname)]);
+}
+
 /// A request queue whose batches after the first fail to be added.
 struct LaterBatchesFail(RequestQueue);
 

@@ -80,7 +80,8 @@ impl DomParser for ScraperParser {
 
     fn extract_links(&self, parsed: &Document, selector: &str, base_url: &Url) -> anyhow::Result<Vec<Url>> {
         let base = parsed
-            .select_first("base[href]")?
+            // The first `<base>`, as cheerio's `$('base').attr('href')`.
+            .select_first("base")?
             .and_then(|el| el.attr("href"))
             .and_then(|href| base_url.join(href.trim()).ok())
             .unwrap_or_else(|| base_url.clone());
@@ -313,5 +314,22 @@ impl DomCrawler {
         options: HttpCrawlerOptions,
     ) -> BasicCrawlerBuilder<DomPipeline<P>> {
         BasicCrawlerBuilder::with_pipeline(Then(HttpPipeline::new(options), DomLayer { parser: Arc::new(parser) }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only the first `<base>` counts, as cheerio's `$('base').attr('href')` reads it.
+    #[test]
+    fn links_resolve_against_the_first_base_element() {
+        let page = Url::parse("https://a.dev/dir/page").unwrap();
+        let links = |html: &str| -> Vec<String> {
+            let parsed = Document::parse_as(html, false);
+            ScraperParser.extract_links(&parsed, "a", &page).unwrap().into_iter().map(String::from).collect()
+        };
+        assert_eq!(links(r#"<base href="/other/"><a href="x">x</a>"#), ["https://a.dev/other/x"]);
+        assert_eq!(links(r#"<base target="_top"><base href="/other/"><a href="x">x</a>"#), ["https://a.dev/dir/x"]);
     }
 }

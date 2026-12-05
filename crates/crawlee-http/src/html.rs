@@ -607,7 +607,8 @@ impl HtmlContext {
     async fn extract_links_from_dom(&self, selector: String, base: Url) -> anyhow::Result<Vec<Url>> {
         self.with_html(move |doc| -> anyhow::Result<Vec<Url>> {
             let base = doc
-                .select_first("base[href]")?
+                // The first `<base>`, as cheerio's `$('base').attr('href')`.
+                .select_first("base")?
                 .and_then(|el| el.attr("href"))
                 .and_then(|href| base.join(href.trim()).ok())
                 .unwrap_or(base);
