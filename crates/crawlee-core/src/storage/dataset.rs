@@ -3,10 +3,14 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use std::future::Future;
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use bytes::Bytes;
 use crawlee_utils::js;
+use futures::future::{BoxFuture, FutureExt as _};
+use futures::stream::{self, BoxStream, Stream, StreamExt as _, TryStreamExt as _};
 use indexmap::IndexSet;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -284,37 +288,72 @@ impl Dataset {
     }
 
     /// The items from `options.offset` on, at most `options.limit` of them, fetched in pages of
-    /// [`DATASET_ITERATORS_DEFAULT_LIMIT`] (`Dataset.values` in JS).
-    pub async fn values<T: DeserializeOwned>(&self, options: DatasetListOptions) -> StorageResult<Vec<T>> {
-        let mut out = Vec::new();
-        let mut offset = options.offset;
-        loop {
-            let fetch_limit = match options.limit {
-                Some(limit) => DATASET_ITERATORS_DEFAULT_LIMIT.min(limit - out.len()),
-                None => DATASET_ITERATORS_DEFAULT_LIMIT,
-            };
-            if fetch_limit == 0 {
-                return Ok(out);
-            }
-            let page: DatasetPage<T> =
-                self.get_data(DatasetListOptions { offset, limit: Some(fetch_limit), ..options.clone() }).await?;
-            let received = page.items.len();
-            out.extend(page.items);
-            if received < fetch_limit || offset + received >= page.total {
-                return Ok(out);
-            }
-            offset += received;
-        }
+    /// [`DATASET_ITERATORS_DEFAULT_LIMIT`] (`Dataset.values` in JS). As in JS, the result is both
+    /// a stream that reads one page at a time and, awaited, all of the items:
+    ///
+    /// ```no_run
+    /// # async fn example(dataset: crawlee_core::Dataset) -> crawlee_core::errors::StorageResult<()> {
+    /// use futures::TryStreamExt as _;
+    ///
+    /// let mut items = dataset.values::<serde_json::Value>(Default::default());
+    /// while let Some(item) = items.try_next().await? {
+    ///     println!("{item}");
+    /// }
+    /// let all: Vec<serde_json::Value> = dataset.values(Default::default()).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn values<T: DeserializeOwned + Send + 'static>(&self, options: DatasetListOptions) -> DatasetItems<T> {
+        DatasetItems::new(
+            self.pages::<T>(options).map_ok(|items| stream::iter(items.into_iter().map(Ok))).try_flatten(),
+        )
     }
 
-    /// Like [`values`](Self::values), each item with its index (starting at `options.offset`).
-    pub async fn entries<T: DeserializeOwned>(&self, options: DatasetListOptions) -> StorageResult<Vec<(usize, T)>> {
+    /// Like [`values`](Self::values), each item with its index (starting at `options.offset`):
+    /// `Dataset.entries` in JS.
+    pub fn entries<T: DeserializeOwned + Send + 'static>(
+        &self,
+        options: DatasetListOptions,
+    ) -> DatasetItems<(usize, T)> {
         let offset = options.offset;
-        Ok(self.values(options).await?.into_iter().enumerate().map(|(i, item)| (offset + i, item)).collect())
+        DatasetItems::new(
+            self.values::<T>(options).enumerate().map(move |(index, item)| item.map(|item| (offset + index, item))),
+        )
+    }
+
+    /// The pages of [`values`](Self::values) (`#fetchPages`). An error ends them.
+    fn pages<T: DeserializeOwned + Send + 'static>(
+        &self,
+        options: DatasetListOptions,
+    ) -> impl Stream<Item = StorageResult<Vec<T>>> + Send + 'static {
+        let offset = options.offset;
+        stream::try_unfold(
+            (self.clone(), options, offset, 0usize, false),
+            |(dataset, options, offset, yielded, done)| async move {
+                if done {
+                    return Ok(None);
+                }
+                let fetch_limit = match options.limit {
+                    Some(limit) => DATASET_ITERATORS_DEFAULT_LIMIT.min(limit - yielded),
+                    None => DATASET_ITERATORS_DEFAULT_LIMIT,
+                };
+                if fetch_limit == 0 {
+                    return Ok(None);
+                }
+                let page: DatasetPage<T> = dataset
+                    .get_data(DatasetListOptions { offset, limit: Some(fetch_limit), ..options.clone() })
+                    .await?;
+                let received = page.items.len();
+                let done = received < fetch_limit || offset + received >= page.total;
+                Ok(Some((page.items, (dataset, options, offset + received, yielded + received, done))))
+            },
+        )
     }
 
     /// Every item, as `Dataset.export` in JS.
-    pub async fn export<T: DeserializeOwned>(&self, options: &DatasetExportOptions) -> StorageResult<Vec<T>> {
+    pub async fn export<T: DeserializeOwned + Send + 'static>(
+        &self,
+        options: &DatasetExportOptions,
+    ) -> StorageResult<Vec<T>> {
         self.values(options.list_options()).await
     }
 
@@ -371,6 +410,43 @@ impl Dataset {
 
 /// The pages [`Dataset::for_each`] walks: `limit` items at a time from `offset`, until
 /// `offset + limit` reaches the total.
+/// Items of a dataset, read one page at a time: what [`Dataset::values`] and
+/// [`Dataset::entries`] return. A [`Stream`] of the items, or, awaited, all of them (the
+/// `AsyncIterable & Promise` of JS).
+#[must_use = "a stream does nothing unless polled or awaited"]
+pub struct DatasetItems<T> {
+    stream: BoxStream<'static, StorageResult<T>>,
+}
+
+impl<T> DatasetItems<T> {
+    fn new(stream: impl Stream<Item = StorageResult<T>> + Send + 'static) -> Self {
+        DatasetItems { stream: stream.boxed() }
+    }
+}
+
+impl<T> std::fmt::Debug for DatasetItems<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DatasetItems").finish_non_exhaustive()
+    }
+}
+
+impl<T> Stream for DatasetItems<T> {
+    type Item = StorageResult<T>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.stream.poll_next_unpin(cx)
+    }
+}
+
+impl<T: Send + 'static> IntoFuture for DatasetItems<T> {
+    type Output = StorageResult<Vec<T>>;
+    type IntoFuture = BoxFuture<'static, StorageResult<Vec<T>>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        self.stream.try_collect().boxed()
+    }
+}
+
 struct IterationPages {
     options: Option<DatasetListOptions>,
 }
@@ -831,6 +907,29 @@ mod tests {
         assert_eq!(dataset.values::<serde_json::Value>(Default::default()).await.unwrap().len(), 10_001);
         let limits: Vec<_> = backend.calls.lock().iter().map(|call| (call.offset, call.limit)).collect();
         assert_eq!(limits, [(0, Some(10_000)), (10_000, Some(10_000))]);
+    }
+
+    /// As a stream, `values` reads a page only when the items before it were taken.
+    #[tokio::test]
+    async fn values_stream_one_page_at_a_time() {
+        use futures::TryStreamExt as _;
+
+        let storage = MemoryStorageBackend::new();
+        let (dataset, backend) = recording(&storage).await;
+        let items: Vec<_> = (0..10_001).map(|i| json!({ "i": i })).collect();
+        dataset.push_data(&items).await.unwrap();
+
+        let mut values = dataset.values::<serde_json::Value>(Default::default());
+        assert_eq!(values.try_next().await.unwrap(), Some(json!({ "i": 0 })));
+        assert_eq!(backend.calls.lock().len(), 1, "only the first page was read");
+        let rest: Vec<_> = values.try_collect().await.unwrap();
+        assert_eq!(rest.len(), 10_000);
+        assert_eq!(backend.calls.lock().len(), 2);
+
+        let mut entries =
+            dataset.entries::<serde_json::Value>(DatasetListOptions { offset: 10_000, ..Default::default() });
+        assert_eq!(entries.try_next().await.unwrap(), Some((10_000, json!({ "i": 10_000 }))));
+        assert_eq!(entries.try_next().await.unwrap(), None);
     }
 
     #[tokio::test]
