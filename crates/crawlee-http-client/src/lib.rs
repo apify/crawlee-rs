@@ -5,9 +5,9 @@
 //! the redirect loop, session cookies and the overall timeout, ported from `BaseHttpClient` of
 //! Crawlee for JS.
 //!
-//! Bodies are [`Bytes`] from the socket to the crawler, so they are never copied. A
-//! [`StreamingResponse`] hands the status and headers over before the body is read, so a crawler
-//! can reject a response without downloading it.
+//! Bodies are [`Bytes`] from the socket to the crawler, so they are never copied. An
+//! [`HttpResponse`] hands the status and headers over before the body is read (like a `fetch`
+//! `Response`), so a crawler can reject a response without downloading it.
 
 pub mod cookies;
 pub mod fingerprint;
@@ -47,33 +47,6 @@ impl HttpRequest {
     }
 }
 
-/// A fully received response.
-#[derive(Clone, Debug)]
-pub struct HttpResponse {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    /// The URL the response came from, after redirects.
-    pub url: Url,
-    pub body: Bytes,
-}
-
-impl HttpResponse {
-    pub fn header(&self, name: impl http::header::AsHeaderName) -> Option<&str> {
-        self.headers.get(name).and_then(|value| value.to_str().ok())
-    }
-}
-
-impl From<HttpResponse> for StreamingResponse {
-    fn from(response: HttpResponse) -> Self {
-        StreamingResponse {
-            status: response.status,
-            headers: response.headers,
-            url: response.url,
-            body: ResponseBody::from_bytes(response.body),
-        }
-    }
-}
-
 /// A source of body chunks, such as a socket.
 #[async_trait]
 pub trait BodyStream: Send {
@@ -86,7 +59,7 @@ enum BodySource {
     Stream(Box<dyn BodyStream>),
 }
 
-/// The body of a [`StreamingResponse`], read on demand.
+/// The body of an [`HttpResponse`], read on demand.
 pub struct ResponseBody {
     source: BodySource,
     /// The exact length, when known (`Content-Length` of a body that is not decompressed).
@@ -161,11 +134,42 @@ impl ResponseBody {
     }
 }
 
-/// A response whose body has not been read yet: the status and headers arrived, and the body is
-/// read on demand ([`bytes`](Self::bytes)). Dropping it without reading the body aborts the
-/// download.
+impl Default for ResponseBody {
+    /// An empty body.
+    fn default() -> Self {
+        ResponseBody::from_bytes(Bytes::new())
+    }
+}
+
+impl From<Bytes> for ResponseBody {
+    fn from(bytes: Bytes) -> Self {
+        ResponseBody::from_bytes(bytes)
+    }
+}
+
+impl From<Vec<u8>> for ResponseBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        ResponseBody::from_bytes(bytes.into())
+    }
+}
+
+impl From<String> for ResponseBody {
+    fn from(text: String) -> Self {
+        ResponseBody::from_bytes(text.into())
+    }
+}
+
+impl From<&'static str> for ResponseBody {
+    fn from(text: &'static str) -> Self {
+        ResponseBody::from_bytes(Bytes::from_static(text.as_bytes()))
+    }
+}
+
+/// A response whose body has not been read yet (a `fetch` `Response`): the status and headers
+/// arrived, and the body is read on demand ([`bytes`](Self::bytes), [`text`](Self::text),
+/// [`json`](Self::json)). Dropping it without reading the body aborts the download.
 #[derive(Debug)]
-pub struct StreamingResponse {
+pub struct HttpResponse {
     pub status: StatusCode,
     pub headers: HeaderMap,
     /// The URL the response came from, after redirects.
@@ -173,20 +177,35 @@ pub struct StreamingResponse {
     pub body: ResponseBody,
 }
 
-impl StreamingResponse {
+impl HttpResponse {
+    /// A response with a body that is already in memory.
+    pub fn from_bytes(status: StatusCode, headers: HeaderMap, url: Url, body: impl Into<Bytes>) -> Self {
+        HttpResponse { status, headers, url, body: body.into().into() }
+    }
+
     pub fn header(&self, name: impl http::header::AsHeaderName) -> Option<&str> {
         self.headers.get(name).and_then(|value| value.to_str().ok())
     }
 
-    /// Reads the body.
+    /// Reads the body (`arrayBuffer()`).
     pub async fn bytes(self) -> Result<Bytes, HttpClientError> {
         self.body.bytes().await
     }
 
-    /// Reads the body into an [`HttpResponse`].
-    pub async fn into_response(self) -> Result<HttpResponse, HttpClientError> {
-        let StreamingResponse { status, headers, url, body } = self;
-        Ok(HttpResponse { status, headers, url, body: body.bytes().await? })
+    /// Reads the body as UTF-8 text, invalid sequences replaced and a byte order mark dropped,
+    /// as `text()` of a `fetch` `Response` decodes it whatever the `Content-Type` says.
+    pub async fn text(self) -> Result<String, HttpClientError> {
+        let bytes = self.bytes().await?;
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        Ok(String::from_utf8_lossy(bytes).into_owned())
+    }
+
+    /// Reads the body as JSON into `T` (`json()`). A body that is not valid JSON for `T` fails
+    /// with [`HttpClientError::Json`].
+    pub async fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, HttpClientError> {
+        let bytes = self.bytes().await?;
+        let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+        serde_json::from_slice(bytes).map_err(|err| HttpClientError::Json(err.to_string()))
     }
 }
 
@@ -259,6 +278,9 @@ pub enum HttpClientError {
     Proxy(String),
     #[error("Connection error: {0}")]
     Connect(String),
+    /// [`HttpResponse::json`] of a body that is not valid JSON of the expected shape.
+    #[error("Invalid JSON in the response body: {0}")]
+    Json(String),
     #[error("{0}")]
     Other(String),
 }
@@ -270,21 +292,12 @@ impl HttpClientError {
     }
 }
 
-/// An HTTP client usable by crawlers.
+/// An HTTP client usable by crawlers (`BaseHttpClient` of Crawlee for JS).
 #[async_trait]
 pub trait HttpClient: Send + Sync {
+    /// Sends `request` and returns once the response headers arrived (`sendRequest`); the body is
+    /// read from the response, within the same timeout.
     async fn send_request(&self, request: HttpRequest, options: &SendOptions) -> Result<HttpResponse, HttpClientError>;
-
-    /// Like [`send_request`](Self::send_request), but returns once the headers arrived; the body
-    /// is read from the response, within the same timeout and size limit. The default reads the
-    /// whole response with `send_request` first.
-    async fn send_request_streaming(
-        &self,
-        request: HttpRequest,
-        options: &SendOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
-        Ok(self.send_request(request, options).await?.into())
-    }
 
     /// Nothing sends through this proxy anymore (the attempt that had it as its own ended): what
     /// is kept for it, such as its clients and connections, can go. Clients that keep nothing per
@@ -292,20 +305,12 @@ pub trait HttpClient: Send + Sync {
     fn release_proxy(&self, _proxy_url: &Url) {}
 }
 
-/// A single request/response exchange, without following redirects or handling cookies.
+/// A single request/response exchange, without following redirects or handling cookies (`fetch`
+/// of a JS client).
 #[async_trait]
 pub trait Transport: Send + Sync {
+    /// Sends `request` and returns once the response headers arrived, with the body unread.
     async fn fetch(&self, request: HttpRequest, options: &TransportOptions) -> Result<HttpResponse, HttpClientError>;
-
-    /// Like [`fetch`](Self::fetch), but returns once the headers arrived, with the body unread.
-    /// The default reads the whole response with `fetch` first.
-    async fn fetch_streaming(
-        &self,
-        request: HttpRequest,
-        options: &TransportOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
-        Ok(self.fetch(request, options).await?.into())
-    }
 
     /// See [`HttpClient::release_proxy`].
     fn release_proxy(&self, _proxy_url: &Url) {}
@@ -326,11 +331,7 @@ impl<T: Transport> RedirectingClient<T> {
         &self.transport
     }
 
-    async fn send_inner(
-        &self,
-        initial: HttpRequest,
-        options: &SendOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
+    async fn send_inner(&self, initial: HttpRequest, options: &SendOptions) -> Result<HttpResponse, HttpClientError> {
         let jar: Arc<dyn CookieJar> = options.cookie_jar.clone().unwrap_or_else(|| Arc::new(MemoryCookieJar::new()));
         let transport_options = TransportOptions {
             proxy_url: options.proxy_url.clone(),
@@ -350,7 +351,7 @@ impl<T: Transport> RedirectingClient<T> {
             let mut hop = current.clone();
             apply_cookies(&mut hop, jar.as_ref()).await;
 
-            let response = self.transport.fetch_streaming(hop, &transport_options).await?;
+            let response = self.transport.fetch(hop, &transport_options).await?;
             set_cookies(&response.headers, &response.url, jar.as_ref()).await;
 
             let location =
@@ -454,14 +455,6 @@ async fn set_cookies(headers: &HeaderMap, url: &Url, jar: &dyn CookieJar) {
 #[async_trait]
 impl<T: Transport> HttpClient for RedirectingClient<T> {
     async fn send_request(&self, request: HttpRequest, options: &SendOptions) -> Result<HttpResponse, HttpClientError> {
-        self.send_request_streaming(request, options).await?.into_response().await
-    }
-
-    async fn send_request_streaming(
-        &self,
-        request: HttpRequest,
-        options: &SendOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
         let Some(timeout) = options.timeout else {
             return self.send_inner(request, options).await;
         };
@@ -483,14 +476,6 @@ impl<T: Transport> HttpClient for RedirectingClient<T> {
 impl<C: HttpClient + ?Sized> HttpClient for Arc<C> {
     async fn send_request(&self, request: HttpRequest, options: &SendOptions) -> Result<HttpResponse, HttpClientError> {
         (**self).send_request(request, options).await
-    }
-
-    async fn send_request_streaming(
-        &self,
-        request: HttpRequest,
-        options: &SendOptions,
-    ) -> Result<StreamingResponse, HttpClientError> {
-        (**self).send_request_streaming(request, options).await
     }
 
     fn release_proxy(&self, proxy_url: &Url) {
@@ -528,7 +513,7 @@ mod tests {
             }
             let url = request.url.clone();
             self.seen.lock().push(request);
-            Ok(HttpResponse { status: StatusCode::from_u16(status).unwrap(), headers: map, url, body: Bytes::new() })
+            Ok(HttpResponse::from_bytes(StatusCode::from_u16(status).unwrap(), map, url, Bytes::new()))
         }
     }
 
@@ -608,6 +593,18 @@ mod tests {
         assert_eq!(body.chunk().await.unwrap().unwrap(), "abc");
         assert_eq!(body.chunk().await.unwrap().unwrap(), "def");
         assert!(matches!(body.chunk().await, Err(HttpClientError::Timeout(t)) if t == timeout));
+    }
+
+    #[tokio::test]
+    async fn bodies_read_as_text_or_json() {
+        let response = |body: &'static [u8]| {
+            HttpResponse::from_bytes(StatusCode::OK, HeaderMap::new(), Url::parse("https://a.test/").unwrap(), body)
+        };
+        assert_eq!(response(b"\xEF\xBB\xBFh\xFFi").text().await.unwrap(), "h\u{FFFD}i", "as `text()` decodes");
+        let value: serde_json::Value = response(b"{\"a\": [1]}").json().await.unwrap();
+        assert_eq!(value, serde_json::json!({ "a": [1] }));
+        let err = response(b"<html>").json::<serde_json::Value>().await.unwrap_err();
+        assert!(matches!(err, HttpClientError::Json(_)), "{err}");
     }
 
     #[tokio::test]

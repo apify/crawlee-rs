@@ -182,7 +182,6 @@ the parity checklist.
 
 | Area | Crawlee for JS | crawlee-rs now | Fix |
 |---|---|---|---|
-| `sendRequest` responses | A fetch `Response`, whose body the caller reads or streams | `send_request` returns the whole body (`HttpResponse`); `HttpClient::send_request_streaming` returns a `StreamingResponse` whose body streams, under one deadline with its headers, as JS's signal also covers the body | h27: One `send_request` returning a streaming response with async `bytes()`/`text()`/`json()`. |
 | Error grouping in statistics | By error code, name, stack path and message placeholders | By first message line with digits masked; the tracker is internal (no `ErrorTracker` export), its groups are read from the statistics (`snapshot()`) | h30: Port JS's placeholder merge and stack → code → name → message tree. |
 | Error groups in saved statistics | `errors` / `retryErrors` hold the nested `ErrorTracker` tree | A flat map of groups to the leaves of that tree, `{ count, firstErrorHtmlUrl }`; the plain counts of earlier versions are read too | h30: Save the nested tree. |
 | Extra `FinalStatistics` fields | — | Besides JS's ten fields: retries, min/max durations, status codes, errors and retry errors with their snapshots | h31: JS's ten fields from `run()`, a `StatisticState` for snapshots. |

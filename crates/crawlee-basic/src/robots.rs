@@ -110,13 +110,11 @@ impl RobotsTxtFile {
         options: &SendOptions,
     ) -> Result<RobotsTxt, RobotsTxtError> {
         let robots_url = Self::url_for(url)?;
-        let response = client
-            .send_request(HttpRequest::get(robots_url.clone()), options)
-            .await
-            .map_err(|source| RobotsTxtError::Fetch { url: robots_url.to_string(), source: Box::new(source) })?;
+        let fetch_error = |source| RobotsTxtError::Fetch { url: robots_url.to_string(), source: Box::new(source) };
+        let response = client.send_request(HttpRequest::get(robots_url.clone()), options).await.map_err(fetch_error)?;
         let status = response.status.as_u16();
         match status {
-            200..=299 => Ok(RobotsTxt::parse(robots_url.as_str(), &String::from_utf8_lossy(&response.body))),
+            200..=299 => Ok(RobotsTxt::parse(robots_url.as_str(), &response.text().await.map_err(fetch_error)?)),
             400..=499 => Ok(RobotsTxt::allow_all(robots_url.as_str())),
             500..=599 => Ok(RobotsTxt::disallow_all(robots_url.as_str())),
             _ => Err(RobotsTxtError::Status { url: robots_url.to_string(), status }),

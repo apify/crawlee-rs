@@ -806,7 +806,7 @@ impl crawlee_http_client::HttpClient for SendRecorder {
             status: http::StatusCode::OK,
             headers: http::HeaderMap::new(),
             url,
-            body: bytes::Bytes::new(),
+            body: Default::default(),
         })
     }
 }

@@ -275,12 +275,7 @@ impl HttpClient for Recording {
         self.0.lock().push(options.clone());
         let mut headers = http::HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
-        Ok(HttpResponse {
-            status: StatusCode::OK,
-            headers,
-            url: request.url,
-            body: Bytes::from_static(b"<title>t</title>"),
-        })
+        Ok(HttpResponse { status: StatusCode::OK, headers, url: request.url, body: "<title>t</title>".into() })
     }
 }
 
@@ -529,15 +524,11 @@ async fn post_navigation_hooks_can_replace_the_response() {
         let body = "<title>replaced</title>";
         let mut headers = http::HeaderMap::new();
         headers.insert(header::CONTENT_TYPE, "text/html".parse().unwrap());
-        let response = HttpResponse {
-            status: StatusCode::OK,
-            headers,
-            url: ctx.response.url.clone(),
-            body: Bytes::from_static(body.as_bytes()),
-        };
+        let response =
+            HttpResponse { status: StatusCode::OK, headers, url: ctx.response.url.clone(), body: body.into() };
         // Refetched "after solving a challenge".
         tokio::time::sleep(Duration::from_millis(20)).await;
-        ctx.response = response.into();
+        ctx.response = response;
         Ok(ctx)
     });
     let (titles, errors) = titles(options, &["/forbidden"]).await;

@@ -19,6 +19,7 @@ chrono.workspace = true
 cookie_store.workspace = true
 http.workspace = true
 parking_lot.workspace = true
+serde.workspace = true
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }

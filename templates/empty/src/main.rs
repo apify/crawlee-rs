@@ -24,12 +24,14 @@ async fn main() -> anyhow::Result<()> {
         .request_handler(|ctx: BasicContext| async move {
             let url: Url = ctx.request().url.parse()?;
             let response = ctx.send_request(HttpRequest::get(url)).await?;
-            tracing::info!("{} -> {} ({} bytes)", ctx.request().url, response.status, response.body.len());
+            let status = response.status;
+            let body = response.bytes().await?;
+            tracing::info!("{} -> {} ({} bytes)", ctx.request().url, status, body.len());
 
             ctx.push_data(&serde_json::json!({
                 "url": ctx.request().url,
-                "status": response.status.as_u16(),
-                "bytes": response.body.len(),
+                "status": status.as_u16(),
+                "bytes": body.len(),
             }))
             .await?;
             Ok(())

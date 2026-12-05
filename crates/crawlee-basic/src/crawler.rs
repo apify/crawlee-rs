@@ -2600,7 +2600,7 @@ impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
             ..Default::default()
         };
         let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
-        Ok(self.0.send_request(request, &options).await?.body.to_vec())
+        Ok(self.0.send_request(request, &options).await?.bytes().await?.to_vec())
     }
 }
 

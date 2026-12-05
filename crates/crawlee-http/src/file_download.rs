@@ -16,7 +16,7 @@ use url::Url;
 
 use crawlee_basic::send_request::SendRequestOptions;
 use crawlee_basic::{BasicContext, BasicCrawlerBuilder, CrawlingContext, Middleware};
-use crawlee_http_client::{HttpClientError, ResponseBody, SendOptions, StreamingResponse};
+use crawlee_http_client::{HttpClientError, HttpResponse, ResponseBody, SendOptions};
 
 use crate::http::ContentType;
 
@@ -125,8 +125,8 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
             fingerprint: ctx.session().and_then(|session| session.fingerprint()),
             ..SendOptions::default()
         };
-        let StreamingResponse { status, headers, url, body, .. } =
-            ctx.http_client().send_request_streaming(request, &send_options).await?;
+        let HttpResponse { status, headers, url, body, .. } =
+            ctx.http_client().send_request(request, &send_options).await?;
         let content_type = ContentType::from_response(&headers, &url);
         // As in JS, the request takes the URL the response came from.
         ctx.request_mut().url = url.to_string();
