@@ -2061,6 +2061,7 @@ dependencies = [
  "ego-tree",
  "getopts",
  "html5ever",
+ "indexmap",
  "precomputed-hash",
  "selectors 0.38.0",
  "tendril",

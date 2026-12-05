@@ -50,7 +50,7 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-platform-verifier = ">=0.6, <0.8"
 cssparser = "0.37"
 ego-tree = "0.11"
-scraper = { version = "0.27", features = ["atomic"] }
+scraper = { version = "0.27", features = ["atomic", "deterministic"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 selectors = "0.38"
@@ -64,7 +64,7 @@ tracing = "0.1"
 url = "2"
 web_atoms = "0.2"
 uuid = { version = "1", features = ["v4"] }
-# The XML parser of html5ever, building the same `scraper` DOM; keep its version with scraper's html5ever.
+# The XML tokenizer of html5ever, which `crawlee-http` builds `scraper` DOMs from; keep its version with scraper's html5ever.
 xml5ever = "0.39"
 
 # dev
