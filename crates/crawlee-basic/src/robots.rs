@@ -73,7 +73,13 @@ impl RobotsTxtFile {
         let FindRobotsTxtOptions { proxy_url, timeout, session } = options;
         let proxy = session.and_then(Session::proxy_info);
         let options = SendOptions {
-            proxy_url: proxy_url.or(proxy.map(|proxy| &proxy.url)).cloned(),
+            proxy_url: match proxy_url {
+                Some(url) => Some(url.clone()),
+                None => proxy
+                    .map(crate::proxy::ProxyInfo::proxy_url)
+                    .transpose()
+                    .map_err(|source| RobotsTxtError::Fetch { url: url.to_owned(), source: Box::new(source) })?,
+            },
             cookie_jar: session.map(|session| session.cookie_jar().clone()),
             timeout,
             ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),

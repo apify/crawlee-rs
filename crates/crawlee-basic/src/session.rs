@@ -137,21 +137,28 @@ fn iso(time: DateTime<Utc>) -> String {
 /// The proxy as JS saves it, without its password: saved state must not leak proxy
 /// credentials, and the proxy source restores them.
 fn proxy_info_json(proxy: &ProxyInfo) -> Value {
-    let mut url = proxy.url.clone();
     let mut json = json!({
         "hostname": proxy.hostname,
         // A string, `''` for the scheme's default port, as JS saves `new URL().port`.
         "port": proxy.port.map(|port| port.to_string()).unwrap_or_default(),
         "username": proxy.username,
     });
-    match proxy.password.as_deref() {
-        Some("") => json["password"] = "".into(),
-        Some(_) => {
-            let _ = url.set_password(None);
+    // As JS: a password is left out, and the URL saved without it, as `new URL().href` writes it.
+    let url = match proxy.password.as_deref() {
+        Some("") => {
+            json["password"] = "".into();
+            proxy.url.clone()
         }
-        None => {}
-    }
-    json["url"] = url.as_str().into();
+        Some(_) => match Url::parse(&proxy.url) {
+            Ok(mut url) => {
+                let _ = url.set_password(None);
+                url.into()
+            }
+            Err(_) => proxy.url.clone(),
+        },
+        None => proxy.url.clone(),
+    };
+    json["url"] = url.into();
     if proxy.ignore_tls_errors {
         json["ignoreTlsErrors"] = true.into();
     }
@@ -168,8 +175,11 @@ impl Session {
                 .and_then(|max_age| created_at.checked_add_signed(max_age))
                 .map_or_else(latest_expiry, |expires_at| expires_at.min(latest_expiry()))
         });
-        let state =
-            SessionState { error_score: options.error_score, usage_count: options.usage_count, retired: options.retired };
+        let state = SessionState {
+            error_score: options.error_score,
+            usage_count: options.usage_count,
+            retired: options.retired,
+        };
         Session {
             id,
             cookie_jar: options.cookie_jar.take().unwrap_or_default(),
@@ -1418,7 +1428,8 @@ mod tests {
         let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
         restored.restore(record.clone()).unwrap();
         let proxy = |id: &str| restored.get_session_by_id(id).unwrap().proxy_info().cloned().unwrap();
-        assert_eq!(proxy("listed").url.as_str(), "http://user:secret@p1:8000/");
+        // The entry of the list, as it was configured.
+        assert_eq!(proxy("listed").url, "http://user:secret@p1:8000");
         assert_eq!(proxy("listed").password.as_deref(), Some("secret"));
         assert_eq!(proxy("unlisted").hostname, "p1", "a new proxy: the old one's password is gone");
         assert_eq!(proxy("open").hostname, "p3");

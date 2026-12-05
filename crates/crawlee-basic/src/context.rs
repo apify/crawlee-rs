@@ -603,7 +603,7 @@ impl BasicContext {
     /// Sends an HTTP request with this request's session (cookies, proxy and fingerprint).
     pub async fn send_request(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
         let options = SendOptions {
-            proxy_url: self.session_proxy().map(|proxy| proxy.url.clone()),
+            proxy_url: self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
             cookie_jar: self.session().map(|session| session.cookie_jar().clone()),
             timeout: Some(SEND_REQUEST_TIMEOUT),
             ignore_tls_errors: self.session_proxy().is_some_and(|proxy| proxy.ignore_tls_errors),
@@ -619,7 +619,10 @@ impl BasicContext {
     pub async fn send_request_with(&self, options: SendRequestOptions) -> anyhow::Result<HttpResponse> {
         let request = options.build_request(self.request())?;
         let send_options = SendOptions {
-            proxy_url: options.proxy_url.clone().or_else(|| self.session_proxy().map(|proxy| proxy.url.clone())),
+            proxy_url: match options.proxy_url.clone() {
+                Some(url) => Some(url),
+                None => self.session_proxy().map(ProxyInfo::proxy_url).transpose()?,
+            },
             cookie_jar: options
                 .cookie_jar
                 .clone()

@@ -26,10 +26,10 @@ use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionErro
 use crawlee_http_client::{HttpClientError, HttpRequest, SendOptions, StreamingResponse};
 use crawlee_utils::{extract_charset_from_html_bytes, matches_enqueue_strategy};
 
-use crate::inspect;
 use crate::body::Body;
 use crate::charset::Charset;
 use crate::html::{Document, Element, Selection};
+use crate::inspect;
 
 type HookFuture<T> = Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send>>;
 
@@ -606,7 +606,8 @@ impl HttpPipeline {
     /// The pipeline. An `additional_mime_types` entry that is not a valid type fails the
     /// crawler's `build()`, as the JS constructor throws; [`try_new`](Self::try_new) fails at once.
     pub fn new(options: HttpCrawlerOptions) -> Self {
-        let mut supported = MimeTypes([MIME_HTML, MIME_TEXT_XML, MIME_XHTML, MIME_XML, MIME_JSON].map(str::to_owned).into());
+        let mut supported =
+            MimeTypes([MIME_HTML, MIME_TEXT_XML, MIME_XHTML, MIME_XML, MIME_JSON].map(str::to_owned).into());
         let mut invalid = None;
         for mime_type in &options.additional_mime_types {
             if mime_type == "*/*" {
@@ -869,7 +870,11 @@ impl Middleware<BasicContext> for HttpPipeline {
             }
         });
         let send_options = SendOptions {
-            proxy_url: ctx.proxy_info().map(|proxy| proxy.url.clone()),
+            proxy_url: ctx
+                .proxy_info()
+                .map(crawlee_basic::ProxyInfo::proxy_url)
+                .transpose()
+                .map_err(|err| self.map_client_error(err))?,
             cookie_jar,
             timeout: Some(self.remaining(&window)?),
             // A man-in-the-middle proxy can only turn verification off.
