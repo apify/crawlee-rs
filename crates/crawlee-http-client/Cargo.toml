@@ -12,6 +12,7 @@ default = ["reqwest"]
 reqwest = ["dep:reqwest", "dep:rustls", "dep:rustls-platform-verifier"]
 
 [dependencies]
+anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true

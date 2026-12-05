@@ -40,8 +40,8 @@ pub use crawlee_core::global_storages::dataset;
 pub use crawlee_core::global_storages::key_value_store;
 
 pub use crawlee_basic::{
-    AddRequestsBatchedResult, BasicContext, BasicCrawler, CrawlerOptions, CrawlingContext, EnqueueLinksOptions,
-    FinalStatistics, ProxyConfiguration, Router, SessionPoolOptions,
+    AddRequestsBatchedResult, BasicContext, BasicCrawler, CrawlerOptions, CrawlerSession, CrawlingContext,
+    EnqueueLinksOptions, FinalStatistics, ProxyConfiguration, Router, SessionPoolOptions,
 };
 pub use crawlee_core::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError,

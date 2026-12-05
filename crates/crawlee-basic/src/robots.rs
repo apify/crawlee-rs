@@ -11,7 +11,7 @@ use url::Url;
 use crawlee_http_client::{HttpClient, HttpRequest, SendOptions};
 use crawlee_utils::RobotsTxt;
 
-use crate::session::{Session, SessionSource};
+use crate::session::{CrawlerSession, SessionSource};
 use crate::sitemap::{Sitemap, SitemapOptions};
 
 /// How many origins' robots.txt files a crawler keeps (`LruCache({ maxLength: 1000 })` in JS).
@@ -45,7 +45,7 @@ pub struct FindRobotsTxtOptions<'a> {
     /// Fetch the way a page request of this session is made: with its proxy, cookies and
     /// browser fingerprint (`session`). Sites with bot protection answer a bare request with a
     /// 4xx or 5xx, which would then decide alone whether everything is allowed.
-    pub session: Option<&'a Session>,
+    pub session: Option<&'a dyn CrawlerSession>,
 }
 
 /// Loads robots.txt files.
@@ -71,7 +71,7 @@ impl RobotsTxtFile {
         options: FindRobotsTxtOptions<'_>,
     ) -> Result<RobotsTxt, RobotsTxtError> {
         let FindRobotsTxtOptions { proxy_url, timeout, session } = options;
-        let proxy = session.and_then(Session::proxy_info);
+        let proxy = session.and_then(|session| session.proxy_info());
         let options = SendOptions {
             proxy_url: match proxy_url {
                 Some(url) => Some(url.clone()),
@@ -83,7 +83,7 @@ impl RobotsTxtFile {
             cookie_jar: session.map(|session| session.cookie_jar().clone()),
             timeout,
             ignore_tls_errors: proxy.is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: session.and_then(|session| session.fingerprint_handle()),
+            fingerprint: session.and_then(|session| session.fingerprint()),
             ..SendOptions::default()
         };
         Self::find_with_options(url, client, &options).await
@@ -262,10 +262,15 @@ mod tests {
 
     struct Mitm;
 
+    #[async_trait::async_trait]
+
     impl crate::proxy::ProxySource for Mitm {
-        fn new_proxy_info(&self, _: Option<crate::proxy::ProxyInfo>) -> Option<crate::proxy::ProxyInfo> {
+        async fn new_proxy_info(
+            &self,
+            _: Option<crate::proxy::ProxyInfo>,
+        ) -> anyhow::Result<Option<crate::proxy::ProxyInfo>> {
             let url = Url::parse("http://mitm.test:8000").unwrap();
-            Some(crate::proxy::ProxyInfo { ignore_tls_errors: true, ..crate::proxy::ProxyInfo::from_url(url) })
+            Ok(Some(crate::proxy::ProxyInfo { ignore_tls_errors: true, ..crate::proxy::ProxyInfo::from_url(url) }))
         }
     }
 
@@ -273,7 +278,10 @@ mod tests {
     /// (crawlee#4218).
     #[tokio::test]
     async fn robots_txt_is_fetched_with_a_session() {
-        let pool = Arc::new(crate::session::SessionPool::new(Default::default(), Some(Arc::new(Mitm))));
+        let pool = Arc::new(crate::session::SessionPool::new(crate::session::SessionPoolOptions {
+            create_session_function: Some(crate::session::proxied_session_function(Arc::new(Mitm))),
+            ..Default::default()
+        }));
         let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone() as Arc<dyn SessionSource>);
         let client = Recording::default();
         assert!(cache.get("https://a.test/page", &client).await.is_some());

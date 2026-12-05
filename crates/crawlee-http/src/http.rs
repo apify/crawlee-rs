@@ -853,13 +853,13 @@ impl Middleware<BasicContext> for HttpPipeline {
         }
         let http_request = self.build_request(&ctx)?;
 
-        let cookie_jar = ctx.session().map(|session| {
-            if self.options.save_response_cookies {
-                session.cookie_jar().clone()
-            } else {
-                Arc::new((**session.cookie_jar()).clone())
-            }
-        });
+        // Without saving response cookies, the request gets a copy of the session's jar, which its
+        // response's cookies leave the session's alone.
+        let cookie_jar = match ctx.session() {
+            Some(session) if self.options.save_response_cookies => Some(session.cookie_jar().clone()),
+            Some(session) => Some(session.cookie_jar().clone_jar().await?),
+            None => None,
+        };
         let send_options = SendOptions {
             proxy_url: ctx
                 .proxy_info()
@@ -872,7 +872,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             // Following the session's proxy, as JS's client reads `session.proxyInfo`.
             ignore_tls_errors: self.options.ignore_tls_errors
                 || ctx.session().and_then(|session| session.proxy_info()).is_some_and(|proxy| proxy.ignore_tls_errors),
-            fingerprint: ctx.session().and_then(|session| session.fingerprint_handle()),
+            fingerprint: ctx.session().and_then(|session| session.fingerprint()),
             ..SendOptions::default()
         };
 

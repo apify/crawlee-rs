@@ -18,12 +18,12 @@ use serde_json::{Map, Value, json};
 use url::Url;
 
 use crawlee_core::Services;
-use crawlee_core::errors::StorageResult;
+use crawlee_core::errors::{StateValidationError, StorageError, StorageResult};
 use crawlee_core::recoverable_state::{BoxError, PersistedState, RecoverableState, WeakState};
 use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_http_client::{
     CookieJar, FingerprintBrowser as Browser, FingerprintDevice as Device, FingerprintPlatform as Platform,
-    SessionFingerprint,
+    MemoryCookieJar, SessionFingerprint,
 };
 
 use crate::proxy::{ProxyInfo, ProxySource};
@@ -45,8 +45,9 @@ pub struct SessionOptions {
     pub fingerprint: Option<SessionFingerprint>,
     /// The session's `user_data`; empty by default.
     pub user_data: Option<Map<String, Value>>,
-    /// The session's cookies; a new jar by default. Shared by every session made with it.
-    pub cookie_jar: Option<Arc<CookieJar>>,
+    /// The session's cookies; a new [`MemoryCookieJar`] by default. Shared by every session made
+    /// with it.
+    pub cookie_jar: Option<Arc<dyn CookieJar>>,
     /// When the session was made; now by default.
     pub created_at: Option<DateTime<Utc>>,
     /// When the session expires; `created_at` plus `max_age` by default.
@@ -110,11 +111,57 @@ struct SessionState {
 /// The status codes that mean the session is blocked, by default (`BLOCKED_STATUS_CODES`).
 pub const BLOCKED_STATUS_CODES: [u16; 3] = [401, 403, 429];
 
+/// What the crawler uses of a session (`ISession`): its identity (an id, a proxy, cookies and a
+/// fingerprint) and its health. [`Session`] is the one a [`SessionPool`] makes; a
+/// [`SessionSource`] of one's own may hand out sessions of its own type, which handlers get back
+/// with `downcast` or `downcast_ref` of `dyn CrawlerSession`.
+pub trait CrawlerSession: std::any::Any + std::fmt::Debug + Send + Sync {
+    fn id(&self) -> &str;
+
+    /// The session's cookies (`cookieJar`).
+    fn cookie_jar(&self) -> &Arc<dyn CookieJar>;
+
+    /// The session's proxy (`proxyInfo`); `None` to connect directly.
+    fn proxy_info(&self) -> Option<&ProxyInfo>;
+
+    /// The browser-like profile the session impersonates (`fingerprint`). HTTP clients that derive
+    /// state from it (such as the impit browser version) keep that state per `Arc`, so per session.
+    fn fingerprint(&self) -> Option<Arc<SessionFingerprint>>;
+
+    /// Whether the session may be used for another request (`isUsable`).
+    fn is_usable(&self) -> bool;
+
+    /// Whether the session got blocked (`isBlocked`).
+    fn is_blocked(&self) -> bool;
+
+    /// A request with the session succeeded (`markGood`).
+    fn mark_good(&self);
+
+    /// A request with the session failed (`markBad`).
+    fn mark_bad(&self);
+
+    /// Takes the session out of rotation for good (`retire`).
+    fn retire(&self);
+}
+
+impl dyn CrawlerSession {
+    /// The session as its concrete type, such as [`Session`].
+    pub fn downcast<T: CrawlerSession>(self: Arc<Self>) -> Result<Arc<T>, Arc<Self>> {
+        let any: Arc<dyn std::any::Any + Send + Sync> = self.clone();
+        any.downcast().map_err(|_| self)
+    }
+
+    /// A reference to the session as its concrete type, such as [`Session`].
+    pub fn downcast_ref<T: CrawlerSession>(&self) -> Option<&T> {
+        (self as &dyn std::any::Any).downcast_ref()
+    }
+}
+
 /// One identity: an id, a proxy, a cookie jar and a health score.
 #[derive(Debug)]
 pub struct Session {
     id: String,
-    cookie_jar: Arc<CookieJar>,
+    cookie_jar: Arc<dyn CookieJar>,
     proxy_info: Option<ProxyInfo>,
     fingerprint: Mutex<Option<Arc<SessionFingerprint>>>,
     created_at: DateTime<Utc>,
@@ -165,6 +212,55 @@ fn proxy_info_json(proxy: &ProxyInfo) -> Value {
     json
 }
 
+/// What a saved session is recreated from (`{ ...sessionState, createdAt, expiresAt }` in JS): the
+/// pool's session options, overridden by the saved state of the session.
+fn restored_session(record: &Value, mut options: SessionOptions) -> Result<CreateSessionOptions, BoxError> {
+    let time = |field: &str| -> Result<DateTime<Utc>, BoxError> {
+        let text = record[field].as_str().ok_or_else(|| format!("the session has no `{field}`"))?;
+        Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))
+    };
+    // A missing id gets a new one, as the `Session` constructor gives it in JS.
+    let id = match record["id"].as_str() {
+        Some(id) => id.to_owned(),
+        None => new_session_id(),
+    };
+    // A saved password (older records have one) is kept; a left-out one stays to be restored.
+    let saved = &record["proxyInfo"];
+    let proxy_info = saved["url"].as_str().map(Url::parse).transpose()?.map(|url| {
+        let proxy = ProxyInfo::from_url(url);
+        ProxyInfo {
+            ignore_tls_errors: saved["ignoreTlsErrors"].as_bool().unwrap_or(false),
+            password: saved["password"].as_str().map(|_| proxy.password.clone().unwrap_or_default()),
+            ..proxy
+        }
+    });
+    if let Some(value) = record["maxErrorScore"].as_f64() {
+        options.max_error_score = value;
+    }
+    if let Some(value) = record["errorScoreDecrement"].as_f64() {
+        options.error_score_decrement = value;
+    }
+    if let Some(value) = record["maxUsageCount"].as_u64() {
+        options.max_usage_count = u32::try_from(value).unwrap_or(u32::MAX);
+    }
+    options.created_at = Some(time("createdAt")?);
+    options.expires_at = Some(time("expiresAt")?);
+    options.cookie_jar = Some(Arc::new(MemoryCookieJar::from_json(&record["cookieJar"])));
+    if let Some(fingerprint) = SessionFingerprint::from_json(&record["fingerprint"]) {
+        options.fingerprint = Some(fingerprint);
+    }
+    options.user_data = Some(record["userData"].as_object().cloned().unwrap_or_default());
+    options.error_score = record["errorScore"].as_f64().unwrap_or(0.0);
+    options.usage_count = record["usageCount"].as_u64().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
+    options.retired = record["retired"].as_bool().unwrap_or(false);
+    Ok(CreateSessionOptions { id, proxy_info, session_options: options })
+}
+
+/// A new session id: `session_` and 10 random characters.
+fn new_session_id() -> String {
+    format!("session_{}", crawlee_core::request::crypto_random_object_id(10))
+}
+
 impl Session {
     pub fn new(id: String, proxy_info: Option<ProxyInfo>, mut options: SessionOptions) -> Self {
         let created_at = options.created_at.unwrap_or_else(Utc::now);
@@ -182,7 +278,7 @@ impl Session {
         };
         Session {
             id,
-            cookie_jar: options.cookie_jar.take().unwrap_or_default(),
+            cookie_jar: options.cookie_jar.take().unwrap_or_else(|| Arc::new(MemoryCookieJar::new())),
             proxy_info,
             fingerprint: Mutex::new(options.fingerprint.map(Arc::new)),
             created_at,
@@ -211,65 +307,10 @@ impl Session {
             "retired": state.retired,
         });
         // Left out without one, as `JSON.stringify` leaves out `undefined`.
-        if let Some(fingerprint) = self.fingerprint() {
+        if let Some(fingerprint) = self.fingerprint.lock().as_deref() {
             record["fingerprint"] = fingerprint.to_json();
         }
         record
-    }
-
-    /// A session from [`to_state`](Self::to_state) (or a session saved by Crawlee for JS).
-    /// Limits missing from the record, and the fingerprint, come from `options`.
-    pub fn from_state(record: &Value, options: &SessionOptions) -> Result<Self, BoxError> {
-        let time = |field: &str| -> Result<DateTime<Utc>, BoxError> {
-            let text = record[field].as_str().ok_or_else(|| format!("the session has no `{field}`"))?;
-            Ok(DateTime::parse_from_rfc3339(text)?.with_timezone(&Utc))
-        };
-        // A missing id gets a new one, as the `Session` constructor gives it in JS.
-        let id = match record["id"].as_str() {
-            Some(id) => id.to_owned(),
-            None => format!("session_{}", crawlee_core::request::crypto_random_object_id(10)),
-        };
-        // A saved password (older records have one) is kept; a left-out one stays to be restored.
-        let saved = &record["proxyInfo"];
-        let proxy_info = saved["url"].as_str().map(Url::parse).transpose()?.map(|url| {
-            let proxy = ProxyInfo::from_url(url);
-            ProxyInfo {
-                ignore_tls_errors: saved["ignoreTlsErrors"].as_bool().unwrap_or(false),
-                password: saved["password"].as_str().map(|_| proxy.password.clone().unwrap_or_default()),
-                ..proxy
-            }
-        });
-        let mut options = options.clone();
-        if let Some(value) = record["maxErrorScore"].as_f64() {
-            options.max_error_score = value;
-        }
-        if let Some(value) = record["errorScoreDecrement"].as_f64() {
-            options.error_score_decrement = value;
-        }
-        if let Some(value) = record["maxUsageCount"].as_u64() {
-            options.max_usage_count = u32::try_from(value).unwrap_or(u32::MAX);
-        }
-        let (created_at, expires_at) = (time("createdAt")?, time("expiresAt")?);
-        if let Ok(age) = (expires_at - created_at).to_std() {
-            options.max_age = age;
-        }
-        Ok(Session {
-            id,
-            cookie_jar: Arc::new(CookieJar::from_json(&record["cookieJar"])),
-            proxy_info,
-            fingerprint: Mutex::new(
-                SessionFingerprint::from_json(&record["fingerprint"]).or(options.fingerprint).map(Arc::new),
-            ),
-            created_at,
-            expires_at,
-            options,
-            user_data: Mutex::new(record["userData"].as_object().cloned().unwrap_or_default()),
-            state: Mutex::new(SessionState {
-                error_score: record["errorScore"].as_f64().unwrap_or(0.0),
-                usage_count: record["usageCount"].as_u64().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX)),
-                retired: record["retired"].as_bool().unwrap_or(false),
-            }),
-        })
     }
 
     /// Custom data kept with the session (and saved with it).
@@ -277,33 +318,10 @@ impl Session {
         self.user_data.lock()
     }
 
-    pub fn id(&self) -> &str {
-        &self.id
-    }
-
-    pub fn cookie_jar(&self) -> &Arc<CookieJar> {
-        &self.cookie_jar
-    }
-
-    pub fn proxy_info(&self) -> Option<&ProxyInfo> {
-        self.proxy_info.as_ref()
-    }
-
-    /// The browser-like profile the session impersonates.
-    pub fn fingerprint(&self) -> Option<SessionFingerprint> {
-        self.fingerprint.lock().as_deref().copied()
-    }
-
     /// Replaces the fingerprint (`session.fingerprint = ...`); it is saved with the session. The
     /// requests sent from then on use it.
     pub fn set_fingerprint(&self, fingerprint: Option<SessionFingerprint>) {
         *self.fingerprint.lock() = fingerprint.map(Arc::new);
-    }
-
-    /// The fingerprint as HTTP clients receive it: clients that derive state from it (such as the
-    /// impit browser version) keep that state per fingerprint, so per session.
-    pub fn fingerprint_handle(&self) -> Option<Arc<SessionFingerprint>> {
-        self.fingerprint.lock().clone()
     }
 
     pub fn error_score(&self) -> f64 {
@@ -345,15 +363,15 @@ impl Session {
 
     /// The cookies of the session for `url`, as a `Cookie` header value (`getCookieString`);
     /// empty when none applies.
-    pub fn get_cookie_string(&self, url: &Url) -> String {
-        self.cookie_jar.cookie_header(url).unwrap_or_default()
+    pub async fn get_cookie_string(&self, url: &Url) -> anyhow::Result<String> {
+        self.cookie_jar.get_cookie_string(url).await
     }
 
     /// Stores a cookie given in `Set-Cookie` syntax, as if `url` had set it (`setCookie`). A
     /// cookie that cannot be stored is logged, as in JS.
-    pub fn set_cookie(&self, raw_cookie: &str, url: &Url) {
-        if !self.cookie_jar.set_cookie(raw_cookie, url) {
-            tracing::warn!(url = %url, "Could not set cookie.");
+    pub async fn set_cookie(&self, raw_cookie: &str, url: &Url) {
+        if let Err(error) = self.cookie_jar.set_cookie(raw_cookie, url).await {
+            tracing::warn!(url = %url, error = %error, "Could not set cookie.");
         }
     }
 
@@ -361,17 +379,8 @@ impl Session {
         Utc::now() >= self.expires_at
     }
 
-    pub fn is_blocked(&self) -> bool {
-        self.state.lock().error_score >= self.options.max_error_score
-    }
-
     pub fn is_max_usage_reached(&self) -> bool {
         self.state.lock().usage_count >= self.options.max_usage_count
-    }
-
-    /// Whether the pool may hand this session out.
-    pub fn is_usable(&self) -> bool {
-        self.usable(&self.state.lock())
     }
 
     fn usable(&self, state: &SessionState) -> bool {
@@ -381,9 +390,44 @@ impl Session {
             && Utc::now() < self.expires_at
     }
 
+    /// Makes an unusable session's state terminal. Unlike `retire`, the error score is left alone,
+    /// so that `is_blocked` keeps telling a burned identity from one that ran out of uses.
+    fn maybe_self_retire(&self, state: &mut SessionState) {
+        if !self.usable(state) {
+            state.retired = true;
+        }
+    }
+}
+
+impl CrawlerSession for Session {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn cookie_jar(&self) -> &Arc<dyn CookieJar> {
+        &self.cookie_jar
+    }
+
+    fn proxy_info(&self) -> Option<&ProxyInfo> {
+        self.proxy_info.as_ref()
+    }
+
+    fn fingerprint(&self) -> Option<Arc<SessionFingerprint>> {
+        self.fingerprint.lock().clone()
+    }
+
+    /// Whether the pool may hand this session out: not retired, blocked, used up or expired.
+    fn is_usable(&self) -> bool {
+        self.usable(&self.state.lock())
+    }
+
+    fn is_blocked(&self) -> bool {
+        self.state.lock().error_score >= self.options.max_error_score
+    }
+
     /// The request succeeded: count the use and lower the error score. Retires the session when
     /// it is no longer usable (used up or expired). Does nothing to a retired session.
-    pub fn mark_good(&self) {
+    fn mark_good(&self) {
         let mut state = self.state.lock();
         if state.retired {
             return;
@@ -397,7 +441,7 @@ impl Session {
 
     /// The request failed: count the use and raise the error score. Retires the session when it
     /// is no longer usable.
-    pub fn mark_bad(&self) {
+    fn mark_bad(&self) {
         let mut state = self.state.lock();
         state.error_score += 1.0;
         state.usage_count += 1;
@@ -406,7 +450,7 @@ impl Session {
 
     /// Takes the session out of rotation for good: adds the maximum error score and counts a use.
     /// Retiring a session that is already retired and blocked does nothing.
-    pub fn retire(&self) {
+    fn retire(&self) {
         let mut state = self.state.lock();
         if state.retired && state.error_score >= self.options.max_error_score {
             return;
@@ -414,14 +458,6 @@ impl Session {
         state.error_score += self.options.max_error_score;
         state.usage_count += 1;
         state.retired = true;
-    }
-
-    /// Makes an unusable session's state terminal. Unlike `retire`, the error score is left alone,
-    /// so that `is_blocked` keeps telling a burned identity from one that ran out of uses.
-    fn maybe_self_retire(&self, state: &mut SessionState) {
-        if !self.usable(state) {
-            state.retired = true;
-        }
     }
 }
 
@@ -440,11 +476,14 @@ pub enum SessionReuseStrategy {
 /// What a [`CreateSessionFunction`] makes a session from (`{ sessionOptions }` in JS).
 #[derive(Clone, Debug)]
 pub struct CreateSessionOptions {
-    /// A new id, `session_` and 10 random characters.
+    /// The [`NewSessionOptions::id`], the id of a restored session, or a new one: `session_` and
+    /// 10 random characters.
     pub id: String,
-    /// The proxy the pool's proxy source gave for the id.
+    /// The [`NewSessionOptions::proxy_info`], or the proxy of a restored session, saved without
+    /// its password.
     pub proxy_info: Option<ProxyInfo>,
-    /// The pool's session options, with the fingerprint for this session set.
+    /// The pool's session options (or [`NewSessionOptions::session_options`]), with the
+    /// fingerprint for this session set; for a restored session, with its saved state.
     pub session_options: SessionOptions,
 }
 
@@ -453,15 +492,17 @@ pub struct CreateSessionOptions {
 pub struct NewSessionOptions {
     /// The session's id; `None`: `session_` and 10 random characters.
     pub id: Option<String>,
-    /// The session's proxy; `None`: the one the pool's proxy source gives for the id.
+    /// The session's proxy; `None`: no proxy, unless the [`CreateSessionFunction`] gives it one
+    /// (a crawler's own pool takes them from its proxy configuration).
     pub proxy_info: Option<ProxyInfo>,
     /// The session's limits; `None`: the pool's.
     pub session_options: Option<SessionOptions>,
 }
 
-/// Makes the pool's new sessions instead of [`Session::new`] (`createSessionFunction`), possibly
-/// asynchronously; an error fails the request the session was for. Sessions restored from the
-/// saved state of the pool are recreated from their record instead. Make one from a closure with
+/// Makes the pool's sessions instead of [`Session::new`] (`createSessionFunction`), possibly
+/// asynchronously: new ones, and those restored from the saved state of the pool. An error fails
+/// the request the session was for, or, restoring, the pool's
+/// [`initialize`](SessionPool::initialize). Make one from a closure with
 /// [`create_session_function`].
 pub type CreateSessionFunction =
     Arc<dyn Fn(CreateSessionOptions) -> futures::future::BoxFuture<'static, anyhow::Result<Session>> + Send + Sync>;
@@ -484,6 +525,18 @@ where
     Fut: std::future::Future<Output = anyhow::Result<Session>> + Send + 'static,
 {
     Arc::new(move |options| Box::pin(create(options)))
+}
+
+/// The [`CreateSessionFunction`] of a crawler's own pool: a [`Session`] whose proxy `proxies`
+/// gives, for the proxy the session was given or saved with (`newProxyInfo(proxyInfo)`).
+pub(crate) fn proxied_session_function(proxies: Arc<dyn ProxySource>) -> CreateSessionFunction {
+    create_session_function(move |options: CreateSessionOptions| {
+        let proxies = proxies.clone();
+        async move {
+            let proxy_info = proxies.new_proxy_info(options.proxy_info).await?;
+            Ok(Session::new(options.id, proxy_info, options.session_options))
+        }
+    })
 }
 
 /// Pool options, with the defaults of Crawlee for JS.
@@ -544,10 +597,9 @@ pub enum SessionPoolError {
 struct PoolState {
     sessions: Vec<Arc<Session>>,
     round_robin_index: usize,
-    /// Restored sessions, in their saved order, while some of them wait for the proxy source's
-    /// async [`new_proxy_info_async`](ProxySource::new_proxy_info_async) to give their proxy back
-    /// its password; [`SessionPool::initialize`] finishes them.
-    restored: Option<Vec<Session>>,
+    /// The saved sessions, in their saved order, waiting for [`SessionPool::initialize`] to
+    /// recreate them through the [`CreateSessionFunction`], which may be async.
+    restored: Option<Vec<CreateSessionOptions>>,
 }
 
 impl PoolState {
@@ -563,26 +615,40 @@ impl PoolState {
 }
 
 /// Hands out the sessions of a crawler (`ISessionPool`): a [`SessionPool`], or an implementation
-/// of one's own. One that creates a new [`Session`] for every request, and keeps none, is how a
-/// crawler goes without a session pool.
+/// of one's own, whose sessions may be of a type of its own. One that creates a new session for
+/// every request, and keeps none, is how a crawler goes without a session pool.
 ///
 /// A `SessionPool` has its state saved and restored by the crawler, whoever built it (only one the
 /// crawler built is reset when it runs again). Any other source manages its own state.
 #[async_trait::async_trait]
-pub trait SessionSource: Send + Sync + 'static {
+pub trait SessionSource: std::any::Any + Send + Sync {
     /// A usable session: the one with `session_id`, if the source still has it and it is usable,
     /// or, without an id, one the source picks or creates. `None` fails the request with
     /// [`MissingSessionError`](crate::MissingSessionError), which is retried.
-    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<Session>>>;
+    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<dyn CrawlerSession>>>;
+}
+
+impl dyn SessionSource {
+    /// The source as its concrete type, such as [`SessionPool`].
+    pub fn downcast<T: SessionSource>(self: Arc<Self>) -> Result<Arc<T>, Arc<Self>> {
+        let any: Arc<dyn std::any::Any + Send + Sync> = self.clone();
+        any.downcast().map_err(|_| self)
+    }
+
+    /// A reference to the source as its concrete type, such as [`SessionPool`].
+    pub fn downcast_ref<T: SessionSource>(&self) -> Option<&T> {
+        (self as &dyn std::any::Any).downcast_ref()
+    }
 }
 
 #[async_trait::async_trait]
 impl SessionSource for SessionPool {
-    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<Session>>> {
-        match session_id {
-            Some(id) => Ok(self.get_session_by_id(id)),
-            None => SessionPool::get_session(self).await.map(Some),
-        }
+    async fn get_session(&self, session_id: Option<&str>) -> anyhow::Result<Option<Arc<dyn CrawlerSession>>> {
+        let session = match session_id {
+            Some(id) => self.get_session_by_id(id),
+            None => Some(SessionPool::get_session(self).await?),
+        };
+        Ok(session.map(|session| session as Arc<dyn CrawlerSession>))
     }
 }
 
@@ -591,7 +657,6 @@ impl SessionSource for SessionPool {
 pub struct SessionPool {
     id: String,
     options: SessionPoolOptions,
-    proxies: Option<Arc<dyn ProxySource>>,
     state: Mutex<PoolState>,
     /// Hands out one session at a time, so that sessions being created count against the
     /// maximum pool size (the `AsyncQueue` of `getSession` in JS).
@@ -608,16 +673,15 @@ impl std::fmt::Debug for SessionPool {
 
 impl SessionPool {
     /// A pool with the next process-wide id: `"0"` for the first pool, as in JS.
-    pub fn new(options: SessionPoolOptions, proxies: Option<Arc<dyn ProxySource>>) -> Self {
+    pub fn new(options: SessionPoolOptions) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        Self::with_id(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string(), options, proxies)
+        Self::with_id(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string(), options)
     }
 
-    pub fn with_id(id: impl Into<String>, options: SessionPoolOptions, proxies: Option<Arc<dyn ProxySource>>) -> Self {
+    pub fn with_id(id: impl Into<String>, options: SessionPoolOptions) -> Self {
         SessionPool {
             id: id.into(),
             options,
-            proxies,
             state: Mutex::default(),
             queue: tokio::sync::Mutex::new(()),
             persistence: Mutex::new(None),
@@ -628,12 +692,8 @@ impl SessionPool {
     /// from the start: what using a `SessionPool` of Crawlee for JS does, which is set up on its
     /// first use. A pool made with [`new`](Self::new) is kept in memory only until it is
     /// [`initialize`](Self::initialize)d (a crawler does that), as there are no global services.
-    pub async fn open(
-        options: SessionPoolOptions,
-        proxies: Option<Arc<dyn ProxySource>>,
-        services: &Services,
-    ) -> StorageResult<Arc<Self>> {
-        let pool = Arc::new(Self::new(options, proxies));
+    pub async fn open(options: SessionPoolOptions, services: &Services) -> StorageResult<Arc<Self>> {
+        let pool = Arc::new(Self::new(options));
         pool.initialize(services).await?;
         Ok(pool)
     }
@@ -642,6 +702,10 @@ impl SessionPool {
     /// restored the first time, and the pool is then saved on every `PersistState` event until
     /// [`teardown`](Self::teardown). However many crawlers use the pool, it is set up once, so a
     /// crawler that starts later does not restore the record over the sessions in use.
+    ///
+    /// The saved sessions are recreated by the [`CreateSessionFunction`]; when it fails, the pool
+    /// starts empty and this fails with [`StorageError::StateValidation`], as a record that cannot
+    /// be read does.
     pub async fn initialize(self: &Arc<Self>, services: &Services) -> StorageResult<()> {
         let state = self
             .persistence
@@ -657,38 +721,32 @@ impl SessionPool {
             })
             .clone();
         state.initialize().await?;
-        self.finish_restore().await;
-        Ok(())
+        self.finish_restore().await.map_err(|source| {
+            StorageError::StateValidation(StateValidationError {
+                persist_state_key: self.persist_state_key(),
+                source: source.into(),
+            })
+        })
     }
 
-    /// Asks the proxy source again, asynchronously, for the restored proxies whose password it
-    /// could not give back synchronously (an async `newUrlFunction`), as JS's `createSessionFunction`
-    /// awaits `newProxyInfo`. A session whose proxy still has no password is dropped.
-    async fn finish_restore(&self) {
+    /// Recreates the restored sessions through the [`CreateSessionFunction`] (the decoding of the
+    /// pool's state in JS), keeping those that are usable and have a proxy that can authenticate.
+    async fn finish_restore(&self) -> anyhow::Result<()> {
         let Some(restored) = self.state.lock().restored.take() else {
-            return;
+            return Ok(());
         };
-        let mut usable = Vec::with_capacity(restored.len());
-        for mut session in restored {
-            if let Some(proxies) = &self.proxies
-                && lost_proxy_password(&session)
-            {
-                match proxies.new_proxy_info_async(session.proxy_info.take()).await {
-                    Ok(proxy_info) => session.proxy_info = proxy_info,
-                    Err(error) => {
-                        tracing::warn!("Dropping restored session {}: no proxy for it: {error:#}", session.id());
-                        continue;
-                    }
-                }
-                if lost_proxy_password(&session) {
-                    continue;
-                }
+        let mut sessions = Vec::with_capacity(restored.len());
+        for options in restored {
+            let session = self.make_session(options).await?;
+            // A proxy password left out of the saved state that the create function did not give
+            // back would fail the proxy's authentication.
+            if session.is_usable() && !lost_proxy_password(&session) {
+                sessions.push(Arc::new(session));
             }
-            usable.push(Arc::new(session));
         }
-        tracing::debug!("{} active sessions loaded from the key-value store", usable.len());
-        let mut state = self.state.lock();
-        state.sessions.splice(0..0, usable);
+        tracing::debug!("{} active sessions loaded from the key-value store", sessions.len());
+        self.state.lock().sessions.splice(0..0, sessions);
+        Ok(())
     }
 
     /// Stops saving the pool on events and saves it one last time (`teardown`). For whoever owns
@@ -768,25 +826,24 @@ impl SessionPool {
         self.create_session_with(NewSessionOptions::default()).await
     }
 
-    /// A new session made by the pool's [`CreateSessionFunction`], with `overrides` applied. Its
-    /// proxy comes from the pool's proxy source, which may be asynchronous.
+    /// A new session made by the pool's [`CreateSessionFunction`], with `overrides` applied.
     async fn create_session_with(&self, overrides: NewSessionOptions) -> anyhow::Result<Arc<Session>> {
-        let id =
-            overrides.id.unwrap_or_else(|| format!("session_{}", crawlee_core::request::crypto_random_object_id(10)));
-        let proxy_info = match (overrides.proxy_info, &self.proxies) {
-            (Some(proxy_info), _) => Some(proxy_info),
-            (None, Some(proxies)) => proxies.new_proxy_info_async(None).await?,
-            (None, None) => None,
-        };
+        let id = overrides.id.unwrap_or_else(new_session_id);
         let mut session_options = overrides.session_options.unwrap_or_else(|| self.options.session_options.clone());
         session_options.fingerprint =
             session_options.fingerprint.or_else(|| Some(create_default_session_fingerprint()));
-        let session = match &self.options.create_session_function {
-            Some(create) => create(CreateSessionOptions { id, proxy_info, session_options }).await?,
-            None => Session::new(id, proxy_info, session_options),
-        };
+        let options = CreateSessionOptions { id, proxy_info: overrides.proxy_info, session_options };
+        let session = self.make_session(options).await?;
         tracing::debug!("Created new Session - {}", session.id());
         Ok(Arc::new(session))
+    }
+
+    /// A session from the [`CreateSessionFunction`], or [`Session::new`] without one.
+    async fn make_session(&self, options: CreateSessionOptions) -> anyhow::Result<Session> {
+        match &self.options.create_session_function {
+            Some(create) => create(options).await,
+            None => Ok(Session::new(options.id, options.proxy_info, options.session_options)),
+        }
     }
 
     fn has_space_for_session(&self, state: &PoolState) -> bool {
@@ -918,36 +975,17 @@ impl PersistedState for SessionPool {
         })
     }
 
-    /// Recreates the saved sessions, keeping only the usable ones.
+    /// Reads the saved sessions; [`initialize`](SessionPool::initialize) then recreates them,
+    /// keeping only the usable ones.
     fn restore(&self, record: Value) -> Result<(), BoxError> {
         let saved = record["sessions"].as_array().ok_or("the record has no `sessions`")?;
         // A session saved without a fingerprint gets the default one, as a new session would.
-        let mut sessions = saved
-            .iter()
-            .map(|state| Session::from_state(state, &self.session_options()))
-            .collect::<Result<Vec<_>, _>>()?;
-        if let Some(proxies) = &self.proxies {
-            // As `createSessionFunction` does in JS: the proxy source decides what a restored proxy becomes.
-            for session in &mut sessions {
-                session.proxy_info = proxies.new_proxy_info(session.proxy_info.take());
-            }
-        }
-        sessions.retain(Session::is_usable);
+        let restored =
+            saved.iter().map(|state| restored_session(state, self.session_options())).collect::<Result<Vec<_>, _>>()?;
         let mut state = self.state.lock();
+        state.sessions = Vec::new();
         state.round_robin_index = 0;
-        if self.proxies.is_some() && sessions.iter().any(lost_proxy_password) {
-            // The rest waits for `initialize`, which can await the proxy source.
-            state.sessions = Vec::new();
-            state.restored = Some(sessions);
-        } else {
-            // A proxy password left out of the saved state, without a proxy source to restore it,
-            // would fail the proxy's authentication.
-            let usable: Vec<Arc<Session>> =
-                sessions.into_iter().filter(|session| !lost_proxy_password(session)).map(Arc::new).collect();
-            tracing::debug!("{} active sessions loaded from the key-value store", usable.len());
-            state.sessions = usable;
-            state.restored = None;
-        }
+        state.restored = Some(restored);
         Ok(())
     }
 
@@ -965,11 +1003,28 @@ fn lost_proxy_password(session: &Session) -> bool {
 mod tests {
     use super::*;
 
+    /// Restores `record` into `pool`, as its `initialize` does.
+    async fn restore(pool: &SessionPool, record: Value) {
+        pool.restore(record).unwrap();
+        pool.finish_restore().await.unwrap();
+    }
+
+    /// A session recreated from its saved state, with `options` as the pool's session options.
+    fn from_state(record: &Value, options: &SessionOptions) -> Session {
+        let options = restored_session(record, options.clone()).unwrap();
+        Session::new(options.id, options.proxy_info, options.session_options)
+    }
+
+    /// `options` making sessions with proxies from `proxies`, as a crawler's own pool does.
+    fn with_proxies(options: SessionPoolOptions, proxies: impl ProxySource + 'static) -> SessionPoolOptions {
+        SessionPoolOptions { create_session_function: Some(proxied_session_function(Arc::new(proxies))), ..options }
+    }
+
     #[tokio::test]
     async fn an_opened_pool_is_saved_from_the_start() {
         let services = Services::in_memory();
         let options = SessionPoolOptions { persist_state_key: Some("POOL".into()), ..Default::default() };
-        let pool = SessionPool::open(options, None, &services).await.unwrap();
+        let pool = SessionPool::open(options, &services).await.unwrap();
         let session = pool.get_session().await.unwrap();
         pool.persist_state().await;
         let store = services.open_key_value_store(&crawlee_core::StorageIdentifier::Default).await.unwrap();
@@ -978,20 +1033,20 @@ mod tests {
         pool.teardown().await;
     }
 
-    #[test]
-    fn a_session_tells_its_limits_and_cookies() {
+    #[tokio::test]
+    async fn a_session_tells_its_limits_and_cookies() {
         let options = SessionOptions { max_usage_count: 7, max_error_score: 2.0, ..SessionOptions::default() };
         let session = Session::new("s".into(), None, options);
         assert_eq!((session.max_usage_count(), session.max_error_score()), (7, 2.0));
         assert!(session.created_at() < session.expires_at());
 
         let url = Url::parse("https://a.test/page").unwrap();
-        assert_eq!(session.get_cookie_string(&url), "");
-        session.set_cookie("sid=1; Path=/", &url);
-        session.set_cookie("theme=dark", &url);
-        assert_eq!(session.get_cookie_string(&url), "sid=1; theme=dark");
-        session.set_cookie("not a cookie", &url);
-        assert_eq!(session.get_cookie_string(&url), "sid=1; theme=dark");
+        assert_eq!(session.get_cookie_string(&url).await.unwrap(), "");
+        session.set_cookie("sid=1; Path=/", &url).await;
+        session.set_cookie("theme=dark", &url).await;
+        assert_eq!(session.get_cookie_string(&url).await.unwrap(), "sid=1; theme=dark");
+        session.set_cookie("not a cookie", &url).await;
+        assert_eq!(session.get_cookie_string(&url).await.unwrap(), "sid=1; theme=dark");
     }
 
     #[test]
@@ -1025,7 +1080,7 @@ mod tests {
 
     #[tokio::test]
     async fn pool_fills_then_reuses_and_replaces() {
-        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 2, ..Default::default() }, None);
+        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 2, ..Default::default() });
         let a = pool.get_session().await.unwrap();
         let b = pool.get_session().await.unwrap();
         assert_ne!(a.id(), b.id());
@@ -1044,7 +1099,7 @@ mod tests {
     #[tokio::test]
     async fn new_session_overrides_the_options_and_goes_beyond_the_max_pool_size() {
         let options = SessionPoolOptions { max_pool_size: 1, ..Default::default() };
-        let pool = SessionPool::with_id("p", options, None);
+        let pool = SessionPool::with_id("p", options);
         pool.get_session().await.unwrap();
 
         let limits = SessionOptions { max_usage_count: 7, ..Default::default() };
@@ -1087,7 +1142,7 @@ mod tests {
             }
         });
         let options = SessionPoolOptions { max_pool_size: 2, ..Default::default() };
-        let pool = SessionPool::with_id("p", options, Some(Arc::new(proxies)));
+        let pool = SessionPool::with_id("p", with_proxies(options, proxies));
         let first = pool.get_session().await.unwrap();
         assert_eq!(first.proxy_info().unwrap().hostname, "p0");
         assert_eq!(pool.get_session().await.unwrap_err().to_string(), "no proxy available");
@@ -1111,7 +1166,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let pool = Arc::new(SessionPool::with_id("p", options, None));
+        let pool = Arc::new(SessionPool::with_id("p", options));
         let tasks: Vec<_> = (0..10)
             .map(|_| {
                 let pool = pool.clone();
@@ -1132,7 +1187,7 @@ mod tests {
             })),
             ..Default::default()
         };
-        let pool = SessionPool::with_id("p", options, None);
+        let pool = SessionPool::with_id("p", options);
         assert_eq!(pool.get_session().await.unwrap_err().to_string(), "cannot log in");
     }
 
@@ -1144,14 +1199,14 @@ mod tests {
             })),
             ..Default::default()
         };
-        let pool = SessionPool::with_id("p", options, None);
+        let pool = SessionPool::with_id("p", options);
         let session = pool.new_session(NewSessionOptions { id: Some("x".into()), ..Default::default() }).await.unwrap();
         assert_eq!(session.id(), "made_x");
     }
 
     #[test]
     fn the_persist_state_key_and_store_default_to_those_of_crawlee() {
-        let pool = SessionPool::with_id("7", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("7", SessionPoolOptions::default());
         assert_eq!(pool.persist_state_key(), "CRAWLEE_SESSION_POOL_STATE_7");
         assert_eq!(pool.persist_state_store(), StorageIdentifier::Default);
         let options = SessionPoolOptions {
@@ -1159,14 +1214,14 @@ mod tests {
             persist_state_key_value_store_id: Some("store".into()),
             ..Default::default()
         };
-        let pool = SessionPool::with_id("7", options, None);
+        let pool = SessionPool::with_id("7", options);
         assert_eq!(pool.persist_state_key(), "KEY");
         assert_eq!(pool.persist_state_store(), StorageIdentifier::id("store"));
     }
 
     #[test]
     fn add_session_replaces_an_unusable_session_with_the_same_id() {
-        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 1, ..Default::default() }, None);
+        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 1, ..Default::default() });
         let pinned = pool.add_session(Session::new("pinned".into(), None, SessionOptions::default())).unwrap();
         let duplicate = Session::new("pinned".into(), None, SessionOptions::default());
         assert!(matches!(pool.add_session(duplicate), Err(SessionPoolError::AlreadyExists(id)) if id == "pinned"));
@@ -1181,7 +1236,7 @@ mod tests {
     /// A full pool makes room by dropping its retired sessions first (`removeRetiredSessions`).
     #[tokio::test]
     async fn add_session_to_a_full_pool_removes_retired_sessions() {
-        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 2, ..Default::default() }, None);
+        let pool = SessionPool::new(SessionPoolOptions { max_pool_size: 2, ..Default::default() });
         pool.get_session().await.unwrap().retire();
         let kept = pool.get_session().await.unwrap();
         pool.add_session(Session::new("added".into(), None, SessionOptions::default())).unwrap();
@@ -1209,8 +1264,8 @@ mod tests {
         assert_eq!((used_up.error_score(), used_up.usage_count()), (3.0, 2));
     }
 
-    #[test]
-    fn marking_retires_a_session_that_is_no_longer_usable() {
+    #[tokio::test]
+    async fn marking_retires_a_session_that_is_no_longer_usable() {
         // Self-retirement leaves the score alone, so that blocked and used up stay apart.
         let blocked = Session::new("b".into(), None, SessionOptions::default());
         for _ in 0..3 {
@@ -1229,21 +1284,18 @@ mod tests {
         let record = Session::new("d".into(), None, SessionOptions::default()).to_state();
         let mut record = record;
         record["errorScore"] = json!(0.2);
-        let healed = Session::from_state(&record, &SessionOptions::default()).unwrap();
+        let healed = from_state(&record, &SessionOptions::default());
         healed.mark_good();
         assert!((healed.error_score() - -0.3).abs() < 1e-9);
     }
 
     #[tokio::test]
     async fn round_robin_cycles_through_the_full_pool_in_order() {
-        let pool = SessionPool::new(
-            SessionPoolOptions {
-                max_pool_size: 3,
-                session_reuse_strategy: SessionReuseStrategy::RoundRobin,
-                ..Default::default()
-            },
-            None,
-        );
+        let pool = SessionPool::new(SessionPoolOptions {
+            max_pool_size: 3,
+            session_reuse_strategy: SessionReuseStrategy::RoundRobin,
+            ..Default::default()
+        });
         let mut created = Vec::new();
         for _ in 0..3 {
             created.push(pool.get_session().await.unwrap().id().to_owned());
@@ -1257,10 +1309,10 @@ mod tests {
 
     #[tokio::test]
     async fn use_until_failure_keeps_one_session_until_it_is_retired() {
-        let pool = SessionPool::new(
-            SessionPoolOptions { session_reuse_strategy: SessionReuseStrategy::UseUntilFailure, ..Default::default() },
-            None,
-        );
+        let pool = SessionPool::new(SessionPoolOptions {
+            session_reuse_strategy: SessionReuseStrategy::UseUntilFailure,
+            ..Default::default()
+        });
         let first = pool.get_session().await.unwrap();
         for _ in 0..5 {
             assert!(Arc::ptr_eq(&pool.get_session().await.unwrap(), &first));
@@ -1271,10 +1323,10 @@ mod tests {
         assert!(Arc::ptr_eq(&pool.get_session().await.unwrap(), &second));
     }
 
-    #[test]
-    fn session_options_can_set_the_state_of_a_session() {
+    #[tokio::test]
+    async fn session_options_can_set_the_state_of_a_session() {
         let created_at = Utc::now() - chrono::Duration::seconds(100);
-        let jar = Arc::new(CookieJar::new());
+        let jar: Arc<dyn CookieJar> = Arc::new(MemoryCookieJar::new());
         let session = Session::new(
             "s".into(),
             None,
@@ -1302,7 +1354,7 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_are_added_with_options_and_the_pool_reset() {
-        let pool = SessionPool::with_id("add", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("add", SessionPoolOptions::default());
         let options = |id: &str| NewSessionOptions { id: Some(id.into()), ..NewSessionOptions::default() };
         let added = pool.add_session_with(options("mine")).await.unwrap();
         assert_eq!(added.id(), "mine");
@@ -1320,77 +1372,72 @@ mod tests {
 
     #[tokio::test]
     async fn sessions_get_a_default_fingerprint_that_is_saved() {
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
         let session = pool.get_session().await.unwrap();
-        let fingerprint = session.fingerprint().expect("the pool gives every session a fingerprint");
+        let fingerprint = *session.fingerprint().expect("the pool gives every session a fingerprint");
         assert!(PROFILES.contains(&fingerprint));
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
-        restored.restore(pool.to_record()).unwrap();
-        assert_eq!(restored.get_session_by_id(session.id()).unwrap().fingerprint(), Some(fingerprint));
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        restore(&restored, pool.to_record()).await;
+        assert_eq!(restored.get_session_by_id(session.id()).unwrap().fingerprint().as_deref(), Some(&fingerprint));
 
         // A pool-wide fingerprint replaces the random default.
         let fixed = SessionFingerprint { browser: Some(Browser::Firefox), ..Default::default() };
-        let pool = SessionPool::new(
-            SessionPoolOptions {
-                session_options: SessionOptions { fingerprint: Some(fixed), ..Default::default() },
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(pool.get_session().await.unwrap().fingerprint(), Some(fixed));
+        let pool = SessionPool::new(SessionPoolOptions {
+            session_options: SessionOptions { fingerprint: Some(fixed), ..Default::default() },
+            ..Default::default()
+        });
+        assert_eq!(pool.get_session().await.unwrap().fingerprint().as_deref(), Some(&fixed));
         let plain = Session::new("plain".into(), None, SessionOptions::default());
         assert!(plain.to_state().get("fingerprint").is_none());
 
         // Set later, it is saved too.
         plain.set_fingerprint(Some(fixed));
-        assert_eq!(plain.fingerprint(), Some(fixed));
+        assert_eq!(plain.fingerprint().as_deref(), Some(&fixed));
         assert_eq!(SessionFingerprint::from_json(&plain.to_state()["fingerprint"]), Some(fixed));
     }
 
     #[tokio::test]
     async fn create_session_function_makes_the_sessions() {
-        let pool = SessionPool::new(
-            SessionPoolOptions {
-                create_session_function: Some(create_session_function(|options: CreateSessionOptions| async move {
-                    let session =
-                        Session::new(format!("custom_{}", options.id), options.proxy_info, options.session_options);
-                    session.user_data().insert("custom".into(), json!(true));
-                    Ok(session)
-                })),
-                ..Default::default()
-            },
-            None,
-        );
+        let pool = SessionPool::new(SessionPoolOptions {
+            create_session_function: Some(create_session_function(|options: CreateSessionOptions| async move {
+                let session =
+                    Session::new(format!("custom_{}", options.id), options.proxy_info, options.session_options);
+                session.user_data().insert("custom".into(), json!(true));
+                Ok(session)
+            })),
+            ..Default::default()
+        });
         let session = pool.get_session().await.unwrap();
         assert!(session.id().starts_with("custom_session_"));
         assert_eq!(session.user_data()["custom"], true);
         assert!(session.fingerprint().is_some(), "the options carry the default fingerprint");
     }
 
-    #[test]
-    fn a_mitm_proxy_is_saved_with_the_session() {
+    #[tokio::test]
+    async fn a_mitm_proxy_is_saved_with_the_session() {
         let proxy = ProxyInfo { ignore_tls_errors: true, ..ProxyInfo::from_url(Url::parse("http://mitm:1").unwrap()) };
         let record = Session::new("s".into(), Some(proxy), SessionOptions::default()).to_state();
         assert_eq!(record["proxyInfo"]["ignoreTlsErrors"], true);
-        let restored = Session::from_state(&record, &SessionOptions::default()).unwrap();
+        let restored = from_state(&record, &SessionOptions::default());
         assert!(restored.proxy_info().unwrap().ignore_tls_errors);
     }
 
-    #[test]
-    fn restored_sessions_get_their_proxy_refreshed() {
+    #[tokio::test]
+    async fn restored_sessions_get_their_proxy_refreshed() {
         struct Refresh;
+        #[async_trait::async_trait]
         impl ProxySource for Refresh {
-            fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
-                Some(match restored {
+            async fn new_proxy_info(&self, restored: Option<ProxyInfo>) -> anyhow::Result<Option<ProxyInfo>> {
+                Ok(Some(match restored {
                     Some(restored) => {
                         ProxyInfo::from_url(Url::parse(&restored.url.as_str().replace("old", "new")).unwrap())
                     }
                     None => ProxyInfo::from_url(Url::parse("http://fresh:1").unwrap()),
-                })
+                }))
             }
         }
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
         pool.add_session(Session::new(
             "s".into(),
             Some(ProxyInfo::from_url(Url::parse("http://old:1").unwrap())),
@@ -1399,20 +1446,20 @@ mod tests {
         .unwrap();
         let record = pool.to_record();
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(Refresh)));
-        restored.restore(record).unwrap();
+        let restored = SessionPool::with_id("0", with_proxies(SessionPoolOptions::default(), Refresh));
+        restore(&restored, record).await;
         assert_eq!(restored.get_session_by_id("s").unwrap().proxy_info().unwrap().hostname, "new");
     }
 
     /// Saved state leaves the proxy password out; the proxy configuration restores it from the
     /// matching entry, or gives a new proxy, and a session whose password nobody restores is
     /// dropped.
-    #[test]
-    fn proxy_passwords_are_not_saved() {
+    #[tokio::test]
+    async fn proxy_passwords_are_not_saved() {
         let proxied = |id: &str, url: &str| {
             Session::new(id.into(), Some(ProxyInfo::from_url(Url::parse(url).unwrap())), SessionOptions::default())
         };
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
         pool.add_session(proxied("listed", "http://user:secret@p1:8000")).unwrap();
         pool.add_session(proxied("unlisted", "http://user:gone@old:8000")).unwrap();
         pool.add_session(proxied("open", "http://p3:8000")).unwrap();
@@ -1425,8 +1472,8 @@ mod tests {
         assert_eq!(record["sessions"][2]["proxyInfo"]["password"], "", "an empty password is kept");
 
         let proxies = crate::ProxyConfiguration::new(["http://user:secret@p1:8000", "http://p2:8000"]).unwrap();
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
-        restored.restore(record.clone()).unwrap();
+        let restored = SessionPool::with_id("0", with_proxies(SessionPoolOptions::default(), proxies));
+        restore(&restored, record.clone()).await;
         let proxy = |id: &str| restored.get_session_by_id(id).unwrap().proxy_info().cloned().unwrap();
         // The entry of the list, as it was configured.
         assert_eq!(proxy("listed").url, "http://user:secret@p1:8000");
@@ -1435,8 +1482,8 @@ mod tests {
         assert_eq!(proxy("open").hostname, "p3");
 
         // Without a proxy source, the sessions with a password are dropped.
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
-        restored.restore(record).unwrap();
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        restore(&restored, record).await;
         assert!(restored.get_session_by_id("listed").is_none());
         assert!(restored.get_session_by_id("open").is_some());
     }
@@ -1446,7 +1493,7 @@ mod tests {
         let proxied = |id: &str, url: &str| {
             Session::new(id.into(), Some(ProxyInfo::from_url(Url::parse(url).unwrap())), SessionOptions::default())
         };
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
         pool.add_session(proxied("first", "http://user:gone@old:8000")).unwrap();
         pool.add_session(proxied("open", "http://p3:8000")).unwrap();
         pool.add_session(proxied("last", "http://user:gone@old:8001")).unwrap();
@@ -1455,9 +1502,8 @@ mod tests {
         let proxies = crate::ProxyConfiguration::with_async_new_url_function(|| async {
             Ok(Some("http://user:fresh@new:8000".to_owned()))
         });
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), Some(Arc::new(proxies)));
-        restored.restore(record).unwrap();
-        restored.finish_restore().await;
+        let restored = SessionPool::with_id("0", with_proxies(SessionPoolOptions::default(), proxies));
+        restore(&restored, record).await;
         let sessions = restored.state.lock().sessions.clone();
         assert_eq!(sessions.iter().map(|session| session.id()).collect::<Vec<_>>(), ["first", "open", "last"]);
         assert_eq!(sessions[0].proxy_info().unwrap().password.as_deref(), Some("fresh"));
@@ -1466,11 +1512,11 @@ mod tests {
 
     #[tokio::test]
     async fn pool_record_round_trips_usable_sessions() {
-        let pool = SessionPool::with_id("0", SessionPoolOptions { max_pool_size: 2, ..Default::default() }, None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions { max_pool_size: 2, ..Default::default() });
         let kept = pool.get_session().await.unwrap();
         kept.mark_bad();
         kept.user_data().insert("token".into(), json!("t"));
-        kept.cookie_jar().set_cookie("sid=1; Path=/", &Url::parse("https://a.test/").unwrap());
+        kept.cookie_jar().set_cookie("sid=1; Path=/", &Url::parse("https://a.test/").unwrap()).await.unwrap();
         pool.get_session().await.unwrap().retire();
 
         let record = pool.to_record();
@@ -1481,28 +1527,25 @@ mod tests {
             assert!(saved.get(field).is_some(), "{field}");
         }
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
-        restored.restore(record).unwrap();
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        restore(&restored, record).await;
         assert_eq!(restored.usable_count(), 1, "retired sessions are dropped");
         let session = restored.get_session_by_id(kept.id()).unwrap();
         assert_eq!(session.error_score(), 1.0);
         assert_eq!(session.usage_count(), 1);
         assert_eq!(session.user_data()["token"], "t");
-        assert_eq!(
-            session.cookie_jar().cookie_header(&Url::parse("https://a.test/x").unwrap()).as_deref(),
-            Some("sid=1")
-        );
+        assert_eq!(session.get_cookie_string(&Url::parse("https://a.test/x").unwrap()).await.unwrap(), "sid=1");
     }
 
-    #[test]
-    fn a_session_with_a_huge_max_age_does_not_expire() {
+    #[tokio::test]
+    async fn a_session_with_a_huge_max_age_does_not_expire() {
         let options = SessionOptions { max_age: Duration::MAX, ..SessionOptions::default() };
         let session = Session::new("s".into(), None, options.clone());
         assert!(session.is_usable());
         assert!(!session.is_expired());
 
         // Saved with an expiry that reads back.
-        let restored = Session::from_state(&session.to_state(), &options).unwrap();
+        let restored = from_state(&session.to_state(), &options);
         assert!(restored.is_usable());
     }
 
@@ -1518,7 +1561,7 @@ mod tests {
 
     #[tokio::test]
     async fn restoring_a_pool_drops_expired_sessions() {
-        let pool = SessionPool::with_id("0", SessionPoolOptions { max_pool_size: 2, ..Default::default() }, None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions { max_pool_size: 2, ..Default::default() });
         let expired = pool.get_session().await.unwrap();
         let kept = pool.get_session().await.unwrap();
         let mut record = pool.to_record();
@@ -1527,8 +1570,8 @@ mod tests {
         saved[index]["createdAt"] = json!("2020-01-01T00:00:00.000Z");
         saved[index]["expiresAt"] = json!("2020-01-01T00:50:00.000Z");
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
-        restored.restore(record).unwrap();
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        restore(&restored, record).await;
         assert_eq!(restored.usable_count(), 1);
         assert!(restored.get_session_by_id(expired.id()).is_none());
         assert!(restored.get_session_by_id(kept.id()).is_some());
@@ -1536,13 +1579,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_saved_session_without_an_id_gets_a_new_one() {
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default(), None);
+        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
         pool.get_session().await.unwrap();
         let mut record = pool.to_record();
         record["sessions"][0].as_object_mut().unwrap().remove("id");
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default(), None);
-        restored.restore(record).unwrap();
+        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        restore(&restored, record).await;
         assert_eq!(restored.usable_count(), 1);
         assert!(restored.get_session().await.unwrap().id().starts_with("session_"));
     }

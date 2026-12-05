@@ -470,10 +470,10 @@ async fn typed_json_legacy_charsets_and_cookies() {
     let crawler = HtmlCrawler::builder()
         .services(Services::in_memory())
         // One session, so the cookie set by /login is sent to /private.
-        .session_pool(Arc::new(crawlee_basic::SessionPool::new(
-            SessionPoolOptions { max_pool_size: 1, ..Default::default() },
-            None,
-        )))
+        .session_pool(Arc::new(crawlee_basic::SessionPool::new(SessionPoolOptions {
+            max_pool_size: 1,
+            ..Default::default()
+        })))
         .max_concurrency(1)
         .max_request_retries(0)
         .request_handler(|ctx: HtmlContext| async move {

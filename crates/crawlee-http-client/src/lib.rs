@@ -23,7 +23,7 @@ use http::header::{AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION, SET_COO
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use url::Url;
 
-pub use crate::cookies::{CookieJar, cookies_from_response, merge_cookies};
+pub use crate::cookies::{CookieJar, MemoryCookieJar, cookies_from_response, merge_cookies, set_cookie_string};
 pub use crate::fingerprint::{FingerprintBrowser, FingerprintDevice, FingerprintPlatform, SessionFingerprint};
 #[cfg(feature = "reqwest")]
 pub use crate::reqwest_transport::ReqwestTransport;
@@ -209,8 +209,8 @@ pub struct SendOptions {
     pub redirect: RedirectMode,
     pub proxy_url: Option<Url>,
     /// Cookies are read from and written to this jar. Without one, cookies still flow across
-    /// redirects within the request.
-    pub cookie_jar: Option<Arc<CookieJar>>,
+    /// redirects within the request, in a fresh [`MemoryCookieJar`].
+    pub cookie_jar: Option<Arc<dyn CookieJar>>,
     /// Timeout for the whole request, redirects and body included.
     pub timeout: Option<Duration>,
     /// The caller ends the exchange itself, by dropping it when a deadline of its own passes (an
@@ -228,6 +228,11 @@ pub struct SendOptions {
 pub struct TransportOptions {
     pub proxy_url: Option<Url>,
     pub ignore_tls_errors: bool,
+    /// The jar the request's cookies come from and its response's cookies go to: the
+    /// [`SendOptions::cookie_jar`], or the fresh one used without it. [`RedirectingClient`] has
+    /// already set the `Cookie` header from it and stores the `Set-Cookie` headers into it; a
+    /// transport may use it for more (the `cookieJar` that `fetch` of a JS client gets).
+    pub cookie_jar: Option<Arc<dyn CookieJar>>,
     /// See [`SendOptions::fingerprint`].
     pub fingerprint: Option<Arc<SessionFingerprint>>,
     /// Whether the exchange has a deadline (a [`SendOptions::timeout`], or
@@ -326,10 +331,11 @@ impl<T: Transport> RedirectingClient<T> {
         initial: HttpRequest,
         options: &SendOptions,
     ) -> Result<StreamingResponse, HttpClientError> {
-        let jar = options.cookie_jar.clone().unwrap_or_else(|| Arc::new(CookieJar::new()));
+        let jar: Arc<dyn CookieJar> = options.cookie_jar.clone().unwrap_or_else(|| Arc::new(MemoryCookieJar::new()));
         let transport_options = TransportOptions {
             proxy_url: options.proxy_url.clone(),
             ignore_tls_errors: options.ignore_tls_errors,
+            cookie_jar: Some(jar.clone()),
             fingerprint: options.fingerprint.clone(),
             has_deadline: options.timeout.is_some() || options.has_deadline,
         };
@@ -342,13 +348,10 @@ impl<T: Transport> RedirectingClient<T> {
                 return Err(HttpClientError::UnsupportedScheme(current.url));
             }
             let mut hop = current.clone();
-            apply_cookies(&mut hop, &jar);
+            apply_cookies(&mut hop, jar.as_ref()).await;
 
             let response = self.transport.fetch_streaming(hop, &transport_options).await?;
-            jar.store_response_cookies(
-                response.headers.get_all(SET_COOKIE).iter().filter_map(|v| v.to_str().ok()),
-                &response.url,
-            );
+            set_cookies(&response.headers, &response.url, jar.as_ref()).await;
 
             let location =
                 response.status.is_redirection().then(|| response.header(LOCATION).map(str::to_owned)).flatten();
@@ -411,15 +414,40 @@ async fn drain_redirect_body(mut body: ResponseBody) {
     }
 }
 
-/// Sets the `Cookie` header from the jar, merged with any explicit `Cookie` header of the request.
-fn apply_cookies(request: &mut HttpRequest, jar: &CookieJar) {
-    let explicit = request.headers.get(COOKIE).and_then(|v| v.to_str().ok()).map(str::to_owned);
-    let header = match explicit {
-        Some(explicit) if !explicit.is_empty() => jar.merged_cookie_header(&request.url, &explicit),
-        _ => jar.cookie_header(&request.url),
-    };
-    if let Some(header) = header.and_then(|h| HeaderValue::from_str(&h).ok()) {
-        request.headers.insert(COOKIE, header);
+/// Sets the `Cookie` header from the jar, merged with any explicit `Cookie` header of the request,
+/// whose cookies win on name clashes without being stored in the jar (`#applyCookies`).
+async fn apply_cookies(request: &mut HttpRequest, jar: &dyn CookieJar) {
+    let explicit = request.headers.get(COOKIE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    let header = async {
+        if explicit.is_empty() {
+            return jar.get_cookie_string(&request.url).await;
+        }
+        // A copy, so that the header's cookies are not kept in the session.
+        let merged = jar.clone_jar().await?;
+        for pair in cookies::split_cookie_header(&explicit) {
+            merged.set_cookie(pair, &request.url).await?;
+        }
+        merged.get_cookie_string(&request.url).await
+    }
+    .await;
+    match header {
+        Ok(header) if !header.is_empty() => {
+            if let Ok(header) = HeaderValue::from_str(&header) {
+                request.headers.insert(COOKIE, header);
+            }
+        }
+        Ok(_) => {}
+        Err(error) => tracing::warn!("Failed to get cookies for URL \"{}\": {error}", request.url),
+    }
+}
+
+/// Stores the `Set-Cookie` headers of a response in the jar (`#setCookies`).
+async fn set_cookies(headers: &HeaderMap, url: &Url, jar: &dyn CookieJar) {
+    for header in headers.get_all(SET_COOKIE) {
+        let Ok(header) = header.to_str() else { continue };
+        if let Err(error) = jar.set_cookie(header, url).await {
+            tracing::warn!("Failed to set cookie for URL \"{url}\": {error}");
+        }
     }
 }
 
@@ -519,7 +547,7 @@ mod tests {
         request.body = Some(Bytes::from_static(b"q=1"));
         request.headers.insert(AUTHORIZATION, HeaderValue::from_static("secret"));
 
-        let jar = Arc::new(CookieJar::new());
+        let jar = Arc::new(MemoryCookieJar::new());
         let response = client
             .send_request(request, &SendOptions { cookie_jar: Some(jar.clone()), ..Default::default() })
             .await

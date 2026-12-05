@@ -286,10 +286,12 @@ impl HttpClient for Recording {
 
 struct MitmProxy;
 
+#[async_trait::async_trait]
+
 impl ProxySource for MitmProxy {
-    fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
+    async fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> anyhow::Result<Option<ProxyInfo>> {
         let url = url::Url::parse("http://mitm.example:8000").unwrap();
-        Some(ProxyInfo { ignore_tls_errors: true, ..ProxyInfo::from_url(url) })
+        Ok(Some(ProxyInfo { ignore_tls_errors: true, ..ProxyInfo::from_url(url) }))
     }
 }
 
@@ -362,10 +364,12 @@ struct DeadProxy {
     proxies: std::sync::atomic::AtomicUsize,
 }
 
+#[async_trait::async_trait]
+
 impl ProxySource for DeadProxy {
-    fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> Option<ProxyInfo> {
+    async fn new_proxy_info(&self, _restored: Option<ProxyInfo>) -> anyhow::Result<Option<ProxyInfo>> {
         self.proxies.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Some(ProxyInfo::from_url(self.url.clone()))
+        Ok(Some(ProxyInfo::from_url(self.url.clone())))
     }
 }
 

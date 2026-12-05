@@ -1,6 +1,9 @@
-//! A thread-safe cookie jar, one per session.
+//! Cookie jars: the [`CookieJar`] contract (`CookieJar` of `@crawlee/types`) and its default,
+//! in-memory implementation, [`MemoryCookieJar`] (tough-cookie's `CookieJar` over a
+//! `MemoryCookieStore`).
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use cookie_store::{CookieDomain, CookieExpiration, CookieStore, RawCookie};
@@ -43,7 +46,7 @@ impl Inner {
 
     /// Matching cookies ordered like tough-cookie (and RFC 6265 section 5.4): longer paths first,
     /// then earlier creation.
-    fn ordered_matches(&self, url: &Url) -> Vec<(&str, &str)> {
+    fn ordered_matches(&self, url: &Url) -> Vec<&cookie_store::Cookie<'static>> {
         let mut matches: Vec<(usize, u64, &cookie_store::Cookie<'static>)> = self
             .store
             .matches(url)
@@ -54,23 +57,87 @@ impl Inner {
             })
             .collect();
         matches.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        matches.into_iter().map(|(_, _, cookie)| cookie.name_value()).collect()
+        matches.into_iter().map(|(_, _, cookie)| cookie).collect()
     }
 }
 
-/// Cookies of one session. Shared between concurrent requests of that session.
+/// The cookies of a session (`CookieJar` of `@crawlee/types`), shared between its concurrent
+/// requests. [`MemoryCookieJar`] is the default; implement it to keep cookies elsewhere.
+///
+/// The methods are tough-cookie's, without their options: they behave as with the defaults.
+#[async_trait::async_trait]
+pub trait CookieJar: std::any::Any + std::fmt::Debug + Send + Sync {
+    /// Stores a cookie given in `Set-Cookie` syntax, as if `url` had set it (`setCookie`). Fails
+    /// for what is not a cookie, or a cookie `url` may not set.
+    async fn set_cookie(&self, cookie: &str, url: &Url) -> anyhow::Result<Option<RawCookie<'static>>>;
+
+    /// The cookies to send to `url`, in `Cookie` header order (`getCookies`).
+    async fn get_cookies(&self, url: &Url) -> anyhow::Result<Vec<RawCookie<'static>>>;
+
+    /// The `Cookie` header value for `url`, empty without cookies (`getCookieString`).
+    async fn get_cookie_string(&self, url: &Url) -> anyhow::Result<String> {
+        let cookies = self.get_cookies(url).await?;
+        Ok(cookies.iter().map(|cookie| format!("{}={}", cookie.name(), cookie.value())).collect::<Vec<_>>().join("; "))
+    }
+
+    /// The cookies to send to `url` in `Set-Cookie` syntax (`getSetCookieStrings`), written by
+    /// [`set_cookie_string`].
+    async fn get_set_cookie_strings(&self, url: &Url) -> anyhow::Result<Vec<String>> {
+        Ok(self.get_cookies(url).await?.iter().map(set_cookie_string).collect())
+    }
+
+    /// The jar as JSON (`serialize`), in the format of tough-cookie's `CookieJar.toJSON()`, which
+    /// sessions are saved in.
+    async fn serialize(&self) -> anyhow::Result<Value>;
+
+    /// [`serialize`](Self::serialize), synchronously (`toJSON`); `None` for a jar that cannot.
+    fn to_json(&self) -> Option<Value>;
+
+    /// A copy of the jar, whose changes leave this one alone (`clone`).
+    async fn clone_jar(&self) -> anyhow::Result<Arc<dyn CookieJar>>;
+}
+
+/// The default [`CookieJar`]: cookies in memory, as tough-cookie's `CookieJar` keeps them with a
+/// `MemoryCookieStore`.
 #[derive(Debug, Default)]
-pub struct CookieJar {
+pub struct MemoryCookieJar {
     inner: Mutex<Inner>,
 }
 
-impl Clone for CookieJar {
+impl Clone for MemoryCookieJar {
     fn clone(&self) -> Self {
-        CookieJar { inner: Mutex::new(self.inner.lock().clone()) }
+        MemoryCookieJar { inner: Mutex::new(self.inner.lock().clone()) }
     }
 }
 
-impl CookieJar {
+#[async_trait::async_trait]
+impl CookieJar for MemoryCookieJar {
+    async fn set_cookie(&self, cookie: &str, url: &Url) -> anyhow::Result<Option<RawCookie<'static>>> {
+        let parsed = parse_cookie(cookie.to_owned()).ok_or_else(|| anyhow::anyhow!("Cookie failed to parse"))?;
+        let mut inner = self.inner.lock();
+        inner.store.parse(cookie, url).map_err(|error| anyhow::anyhow!("{error}"))?;
+        inner.record_new_cookies();
+        Ok(Some(parsed))
+    }
+
+    async fn get_cookies(&self, url: &Url) -> anyhow::Result<Vec<RawCookie<'static>>> {
+        Ok(self.inner.lock().ordered_matches(url).into_iter().map(stored_cookie).collect())
+    }
+
+    async fn serialize(&self) -> anyhow::Result<Value> {
+        Ok(self.to_json_value())
+    }
+
+    fn to_json(&self) -> Option<Value> {
+        Some(self.to_json_value())
+    }
+
+    async fn clone_jar(&self) -> anyhow::Result<Arc<dyn CookieJar>> {
+        Ok(Arc::new(self.clone()))
+    }
+}
+
+impl MemoryCookieJar {
     pub fn new() -> Self {
         Self::default()
     }
@@ -79,7 +146,7 @@ impl CookieJar {
     pub fn cookie_header(&self, url: &Url) -> Option<String> {
         let inner = self.inner.lock();
         let mut header = String::new();
-        for (name, value) in inner.ordered_matches(url) {
+        for (name, value) in inner.ordered_matches(url).into_iter().map(|cookie| cookie.name_value()) {
             if !header.is_empty() {
                 header.push_str("; ");
             }
@@ -90,8 +157,9 @@ impl CookieJar {
         (!header.is_empty()).then_some(header)
     }
 
-    /// Stores a cookie given in `Set-Cookie` syntax, as if `url` had set it.
-    pub fn set_cookie(&self, cookie: &str, url: &Url) -> bool {
+    /// Stores a cookie given in `Set-Cookie` syntax, as if `url` had set it; `false` when it was
+    /// not stored. The synchronous form of [`CookieJar::set_cookie`].
+    pub fn store_cookie(&self, cookie: &str, url: &Url) -> bool {
         let mut inner = self.inner.lock();
         let stored = inner.store.parse(cookie, url).is_ok();
         inner.record_new_cookies();
@@ -118,7 +186,7 @@ impl CookieJar {
             .lock()
             .ordered_matches(url)
             .into_iter()
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .map(|cookie| (cookie.name().to_owned(), cookie.value().to_owned()))
             .collect()
     }
 
@@ -127,16 +195,54 @@ impl CookieJar {
         inner.store.clear();
         inner.created.clear();
     }
+}
 
-    /// Merges the jar with cookies from an explicit `Cookie` header (which win on name clashes)
-    /// without persisting the header's cookies into the jar, as Crawlee for JS does.
-    pub fn merged_cookie_header(&self, url: &Url, request_cookie_header: &str) -> Option<String> {
-        let merged = self.clone();
-        for pair in split_cookie_header(request_cookie_header) {
-            merged.set_cookie(pair, url);
-        }
-        merged.cookie_header(url)
+/// A stored cookie with the attributes the store settled on: its path, its domain unless it is
+/// host-only, and its expiry (`Max-Age` turned into `Expires`).
+fn stored_cookie(cookie: &cookie_store::Cookie<'static>) -> RawCookie<'static> {
+    let mut out = RawCookie::new(cookie.name().to_owned(), cookie.value().to_owned());
+    out.set_path(String::from(&cookie.path));
+    if let CookieDomain::Suffix(domain) = &cookie.domain {
+        out.set_domain(domain.clone());
     }
+    if let CookieExpiration::AtUtc(at) = &cookie.expires {
+        out.set_expires(*at);
+    }
+    out.set_secure(cookie.secure());
+    out.set_http_only(cookie.http_only());
+    out.set_same_site(cookie.same_site());
+    out
+}
+
+/// A cookie in `Set-Cookie` syntax, written as tough-cookie's `Cookie.toString()` writes it:
+/// `Expires`, `Max-Age`, `Domain`, `Path`, `Secure`, `HttpOnly`, `SameSite`, in that order.
+pub fn set_cookie_string(cookie: &RawCookie<'_>) -> String {
+    let mut out = format!("{}={}", cookie.name(), cookie.value());
+    if let Some(expires) = cookie.expires_datetime()
+        && let Some(expires) = DateTime::from_timestamp(expires.unix_timestamp(), 0)
+    {
+        out.push_str(&format!("; Expires={}", expires.format("%a, %d %b %Y %H:%M:%S GMT")));
+    }
+    if let Some(max_age) = cookie.max_age() {
+        out.push_str(&format!("; Max-Age={}", max_age.whole_seconds()));
+    }
+    if let Some(domain) = cookie.domain() {
+        out.push_str(&format!("; Domain={domain}"));
+    }
+    if let Some(path) = cookie.path() {
+        out.push_str(&format!("; Path={path}"));
+    }
+    if cookie.secure() == Some(true) {
+        out.push_str("; Secure");
+    }
+    if cookie.http_only() == Some(true) {
+        out.push_str("; HttpOnly");
+    }
+    // tough-cookie leaves out `SameSite=None`.
+    if let Some(same_site) = cookie.same_site().filter(|same_site| !same_site.is_none()) {
+        out.push_str(&format!("; SameSite={same_site}"));
+    }
+    out
 }
 
 /// The cookies of a response's `Set-Cookie` headers (`getCookiesFromResponse` of Crawlee for
@@ -157,7 +263,7 @@ fn parse_cookie(text: String) -> Option<RawCookie<'static>> {
 /// the same name win, names are compared case-sensitively, and a warning is logged (once) for
 /// two names that differ only in case, and for each fragment that isn't a cookie.
 pub fn merge_cookies(url: &Url, source_cookies: &[&str]) -> String {
-    let jar = CookieJar::new();
+    let jar = MemoryCookieJar::new();
     for source in source_cookies.iter().filter(|source| !source.is_empty()) {
         for fragment in split_cookie_header(source) {
             let Some(cookie) = parse_cookie(fragment.to_owned()) else {
@@ -175,14 +281,14 @@ pub fn merge_cookies(url: &Url, source_cookies: &[&str]) -> String {
                     cookie.name()
                 ));
             }
-            jar.set_cookie(fragment, url);
+            jar.store_cookie(fragment, url);
         }
     }
     jar.cookie_header(url).unwrap_or_default()
 }
 
 /// `header.split(/ *; */)` without the empty pieces.
-fn split_cookie_header(header: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn split_cookie_header(header: &str) -> impl Iterator<Item = &str> {
     header.split(';').map(|piece| piece.trim_matches(' ')).filter(|piece| !piece.is_empty())
 }
 
@@ -198,10 +304,10 @@ fn iso(time: DateTime<Utc>) -> String {
     time.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-impl CookieJar {
+impl MemoryCookieJar {
     /// The jar in the JSON format of tough-cookie's `CookieJar.toJSON()`, which Crawlee for JS
     /// persists sessions in. Expired cookies are left out.
-    pub fn to_json(&self) -> Value {
+    fn to_json_value(&self) -> Value {
         let inner = self.inner.lock();
         let mut cookies: Vec<(u64, Value)> = inner
             .store
@@ -255,7 +361,7 @@ impl CookieJar {
     /// A jar from the output of [`to_json`](Self::to_json) or tough-cookie's
     /// `CookieJar.toJSON()`. Cookies that cannot be read or have expired are skipped.
     pub fn from_json(value: &Value) -> Self {
-        let jar = CookieJar::new();
+        let jar = MemoryCookieJar::new();
         let mut cookies: Vec<&Value> = value["cookies"].as_array().map(|c| c.iter().collect()).unwrap_or_default();
         // Oldest first, so the creation order survives.
         cookies.sort_by_key(|cookie| cookie["creation"].as_str().unwrap_or_default().to_owned());
@@ -337,23 +443,29 @@ mod tests {
         assert_eq!(pairs, [("a", "1"), ("b", "\"q\"")]);
     }
 
-    #[test]
-    fn stores_and_sends_cookies() {
-        let jar = CookieJar::new();
+    #[tokio::test]
+    async fn stores_and_sends_cookies() {
+        let jar = MemoryCookieJar::new();
         let url = Url::parse("https://example.com/a").unwrap();
         jar.store_response_cookies(["sid=1; Path=/", "theme=dark"].into_iter(), &url);
         assert_eq!(jar.cookie_header(&url).as_deref(), Some("sid=1; theme=dark"));
         assert_eq!(jar.cookie_header(&Url::parse("https://other.com/").unwrap()), None);
 
-        let merged = jar.merged_cookie_header(&url, "sid=override; extra=x").unwrap();
-        assert!(merged.contains("sid=override") && merged.contains("extra=x") && merged.contains("theme=dark"));
-        // The header's cookies were not persisted.
-        assert_eq!(jar.cookie_header(&url).as_deref(), Some("sid=1; theme=dark"));
+        let jar: Arc<dyn CookieJar> = Arc::new(jar);
+        assert_eq!(jar.get_cookie_string(&url).await.unwrap(), "sid=1; theme=dark");
+        assert_eq!(jar.get_set_cookie_strings(&url).await.unwrap(), ["sid=1; Path=/", "theme=dark; Path=/"]);
+        let copy = jar.clone_jar().await.unwrap();
+        copy.set_cookie("sid=override", &url).await.unwrap();
+        assert_eq!(copy.get_cookie_string(&url).await.unwrap(), "sid=override; theme=dark");
+        // The copy's cookies are its own.
+        assert_eq!(jar.get_cookie_string(&url).await.unwrap(), "sid=1; theme=dark");
+        assert!(jar.set_cookie("foo", &url).await.is_err());
+        assert!(jar.set_cookie("x=1; Domain=other.com", &url).await.is_err());
     }
 
     #[test]
     fn header_order_follows_rfc6265() {
-        let jar = CookieJar::new();
+        let jar = MemoryCookieJar::new();
         let url = Url::parse("https://example.com/shop/cart").unwrap();
         for header in ["z=1; Path=/", "a=2; Path=/", "deep=3; Path=/shop", "m=4; Path=/"] {
             jar.store_response_cookies(std::iter::once(header), &url);
@@ -368,7 +480,7 @@ mod tests {
 
     #[test]
     fn tough_cookie_json_round_trip() {
-        let jar = CookieJar::new();
+        let jar = MemoryCookieJar::new();
         let url = Url::parse("https://shop.example.com/cart").unwrap();
         for header in [
             "b=2; Path=/",
@@ -378,7 +490,7 @@ mod tests {
             jar.store_response_cookies(std::iter::once(header), &url);
         }
 
-        let json = jar.to_json();
+        let json = jar.to_json().unwrap();
         let cookies = json["cookies"].as_array().unwrap();
         assert_eq!(cookies.len(), 2, "expired cookies are not saved");
         assert_eq!(cookies[0]["key"], "b");
@@ -390,7 +502,7 @@ mod tests {
         assert_eq!(cookies[1]["sameSite"], "lax");
         assert!(cookies[1]["expires"].is_string());
 
-        let restored = CookieJar::from_json(&json);
+        let restored = MemoryCookieJar::from_json(&json);
         assert_eq!(restored.cookie_header(&url).as_deref(), Some("b=2; a=1"));
         // The domain cookie applies to the whole domain; the host-only one does not.
         let other = Url::parse("https://www.example.com/").unwrap();
@@ -415,7 +527,7 @@ mod tests {
                   "hostOnly": true, "creation": "2020-01-01T00:00:00.000Z" }
             ]
         });
-        let jar = CookieJar::from_json(&json);
+        let jar = MemoryCookieJar::from_json(&json);
         assert_eq!(jar.cookie_header(&Url::parse("https://example.com/x").unwrap()).as_deref(), Some("sid=abc; a=1"));
         let sub = Url::parse("https://www.example.com/").unwrap();
         assert_eq!(jar.cookie_header(&sub).as_deref(), Some("a=1"));

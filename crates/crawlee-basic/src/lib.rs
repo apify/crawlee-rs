@@ -42,7 +42,7 @@ pub use crate::robots::{FindRobotsTxtOptions, RobotsTxtFile};
 pub use crate::router::Router;
 pub use crate::send_request::{SearchParams, SendRequestOptions};
 pub use crate::session::{
-    BLOCKED_STATUS_CODES, NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError,
+    BLOCKED_STATUS_CODES, CrawlerSession, NewSessionOptions, Session, SessionOptions, SessionPool, SessionPoolError,
     SessionPoolOptions, SessionSource,
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
