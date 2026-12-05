@@ -38,13 +38,31 @@ enum Repr {
 }
 
 /// A character encoding of response bodies.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Charset(Repr);
+///
+/// The second field is whether its label is one of Node's `Buffer` encodings, which Crawlee for
+/// JS reads a body in as it is, where it transcodes the others to UTF-8.
+#[derive(Clone, Copy)]
+pub struct Charset(Repr, bool);
+
+impl PartialEq for Charset {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl Eq for Charset {}
+
+/// `Buffer.isEncoding(label)` for the labels that name a character encoding.
+fn is_buffer_encoding(label: &str) -> bool {
+    ["utf8", "utf-8", "ascii", "latin1", "binary", "ucs2", "ucs-2", "utf16le", "utf-16le"]
+        .iter()
+        .any(|encoding| label.eq_ignore_ascii_case(encoding))
+}
 
 impl Charset {
     /// UTF-8.
     pub fn utf_8() -> Self {
-        Charset(Repr::Whatwg(UTF_8))
+        Charset(Repr::Whatwg(UTF_8), true)
     }
 
     /// The encoding of a `charset` label: as the WHATWG Encoding Standard resolves it (browsers),
@@ -52,8 +70,9 @@ impl Charset {
     /// UTF-7, which browsers do not decode.
     pub fn for_label(label: &str) -> Option<Self> {
         let label = label.trim();
+        let buffer_encoding = is_buffer_encoding(label);
         if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
-            return Some(Charset(Repr::Whatwg(encoding)));
+            return Some(Charset(Repr::Whatwg(encoding), buffer_encoding));
         }
         // `iconv._canonicalizeEncoding`: lowercase, without a `:1234` suffix, alphanumerics only.
         let lower = label.to_ascii_lowercase();
@@ -63,14 +82,17 @@ impl Charset {
         };
         let key: String = without_year.chars().filter(char::is_ascii_alphanumeric).collect();
         let index = tables::LABELS.binary_search_by(|(label, _)| label.cmp(&key.as_str())).ok()?;
-        Some(Charset(match tables::LABELS[index].1 {
-            Codec::Whatwg(name) => Repr::Whatwg(Encoding::for_label(name.as_bytes())?),
-            Codec::SingleByte(table) => Repr::SingleByte(table),
-            Codec::Utf32Le => Repr::Utf32 { big_endian: Some(false) },
-            Codec::Utf32Be => Repr::Utf32 { big_endian: Some(true) },
-            Codec::Utf32 => Repr::Utf32 { big_endian: None },
-            Codec::Cesu8 => Repr::Cesu8,
-        }))
+        Some(Charset(
+            match tables::LABELS[index].1 {
+                Codec::Whatwg(name) => Repr::Whatwg(Encoding::for_label(name.as_bytes())?),
+                Codec::SingleByte(table) => Repr::SingleByte(table),
+                Codec::Utf32Le => Repr::Utf32 { big_endian: Some(false) },
+                Codec::Utf32Be => Repr::Utf32 { big_endian: Some(true) },
+                Codec::Utf32 => Repr::Utf32 { big_endian: None },
+                Codec::Cesu8 => Repr::Cesu8,
+            },
+            buffer_encoding,
+        ))
     }
 
     /// The name of the encoding: the WHATWG one, or the one `iconv-lite` gives it.
@@ -91,6 +113,13 @@ impl Charset {
             Repr::Whatwg(encoding) => Some(encoding),
             _ => None,
         }
+    }
+
+    /// Whether Crawlee for JS reads a body in this encoding as it is: its label is one of Node's
+    /// `Buffer` encodings (`utf8`, `latin1`, `ascii`, `utf16le`, …). Bodies in the others are
+    /// transcoded to UTF-8.
+    pub fn is_buffer_encoding(&self) -> bool {
+        self.1
     }
 
     pub fn is_utf_8(&self) -> bool {
@@ -120,7 +149,7 @@ impl Default for Charset {
 
 impl From<&'static Encoding> for Charset {
     fn from(encoding: &'static Encoding) -> Self {
-        Charset(Repr::Whatwg(encoding))
+        Charset(Repr::Whatwg(encoding), encoding == UTF_8 || encoding == encoding_rs::UTF_16LE)
     }
 }
 
