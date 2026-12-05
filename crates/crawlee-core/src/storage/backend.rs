@@ -370,8 +370,10 @@ pub trait StorageBackend: Send + Sync {
     async fn teardown(&self) -> StorageResult<()> {
         Ok(())
     }
-    /// Number of rate-limit errors the backend has hit, for the storage load signal.
-    fn rate_limit_errors(&self) -> u64 {
-        0
+    /// The rate-limit errors the backend has hit, by the attempt on which they came: index `i`
+    /// counts the requests that hit one on their attempt `i + 1` (`stats.rateLimitErrors`). The
+    /// storage load signal reads index 2.
+    fn rate_limit_errors(&self) -> Vec<u64> {
+        Vec::new()
     }
 }

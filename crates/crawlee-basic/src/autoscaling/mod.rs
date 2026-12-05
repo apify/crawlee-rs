@@ -34,9 +34,10 @@ use tokio::task::JoinHandle;
 use crawlee_core::Services;
 
 pub use self::signals::{
-    CpuLoadSignal, CpuLoadSignalOptions, EventLoopLoadSignal, EventLoopLoadSignalOptions, LoadSignal, LoadSignalInfo,
-    LoadSignalStartContext, LoadSnapshot, MemoryLoadSignal, MemoryLoadSignalOptions, SnapshotStore,
-    StorageBackendLoadSignal, StorageBackendLoadSignalOptions, evaluate_sample,
+    CpuLoadSignal, CpuLoadSignalOptions, CpuSnapshot, EventLoopLoadSignal, EventLoopLoadSignalOptions,
+    EventLoopSnapshot, LoadSignal, LoadSignalInfo, LoadSignalStartContext, LoadSnapshot, MemoryLoadSignal,
+    MemoryLoadSignalOptions, MemorySnapshot, Snapshot, SnapshotStore, StorageBackendLoadSignal,
+    StorageBackendLoadSignalOptions, StorageBackendSnapshot, evaluate_sample,
 };
 
 /// The built-in load signals (`None` switches one off) and custom ones.
@@ -117,7 +118,61 @@ impl Default for ConcurrencyOptions {
     }
 }
 
+/// The check of the concurrency setters (`z.number().int().gte(1)`).
+fn check_concurrency(value: usize) -> Result<(), ConcurrencyError> {
+    if value == 0 {
+        return Err(ConcurrencyError::InvalidOptions("Too small: expected number to be >=1, got `0`".to_owned()));
+    }
+    Ok(())
+}
+
 impl ConcurrencyOptions {
+    /// Checks the options as JS's `concurrencySystemOptionsSchema` does, in its order.
+    fn validate(&self) -> Result<(), ConcurrencyError> {
+        let number = crawlee_utils::js::number_to_string;
+        let mut issues = Vec::new();
+        let mut issue = |message: &str, path: &str, value: f64| {
+            issues.push(format!("{message} at `{path}`, got `{}` in `ConcurrencySystemOptions`", number(value)));
+        };
+        let at_least_one = "Too small: expected number to be >=1";
+        let ratio = |issue: &mut dyn FnMut(&str, &str, f64), path: &str, value: f64| {
+            if value.is_nan() || value <= 0.0 {
+                issue("Too small: expected number to be >0", path, value);
+            } else if value >= 1.0 {
+                issue("Too big: expected number to be <1", path, value);
+            }
+        };
+        let positive = "Expected a number greater than 0";
+        if self.max_concurrency == 0 {
+            issue(at_least_one, "maxConcurrency", 0.0);
+        }
+        if self.min_concurrency == 0 {
+            issue(at_least_one, "minConcurrency", 0.0);
+        }
+        if self.desired_concurrency == Some(0) {
+            issue(at_least_one, "desiredConcurrency", 0.0);
+        }
+        ratio(&mut issue, "desiredConcurrencyRatio", self.desired_concurrency_ratio);
+        ratio(&mut issue, "scaleUpStepRatio", self.scale_up_step_ratio);
+        ratio(&mut issue, "scaleDownStepRatio", self.scale_down_step_ratio);
+        if self.logging_interval.is_some_and(|interval| interval.is_zero()) {
+            issue(positive, "loggingIntervalSecs", 0.0);
+        }
+        if self.autoscale_interval.is_zero() {
+            issue(positive, "autoscaleIntervalSecs", 0.0);
+        }
+        if self.snapshot_history.is_zero() {
+            issue(positive, "snapshotHistorySecs", 0.0);
+        }
+        if self.current_history.is_zero() {
+            issue(positive, "currentHistorySecs", 0.0);
+        }
+        if self.max_tasks_per_minute == Some(0) {
+            issue(at_least_one, "maxTasksPerMinute", 0.0);
+        }
+        if issues.is_empty() { Ok(()) } else { Err(ConcurrencyError::InvalidOptions(issues.join("\n"))) }
+    }
+
     /// The defaults of HTTP crawlers (`HTTP_OPTIMIZED_CONCURRENCY_SYSTEM_OPTIONS`): start at 10,
     /// and tolerate a busier runtime, since parsing responses keeps it busy by design.
     pub fn http_optimized() -> Self {
@@ -219,8 +274,9 @@ impl SystemStatus {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConcurrencyError {
-    #[error("min_concurrency and max_concurrency must be at least 1")]
-    InvalidBounds,
+    /// Options out of their range, one line each, with the texts of JS's validation.
+    #[error("{0}")]
+    InvalidOptions(String),
     #[error("duplicate load signal name {0:?}; switch the built-in signal off to replace it, or rename yours")]
     DuplicateSignal(String),
 }
@@ -318,9 +374,7 @@ impl std::fmt::Debug for ConcurrencySystem {
 impl ConcurrencySystem {
     pub fn new(options: ConcurrencyOptions) -> Result<Self, ConcurrencyError> {
         // min > max is allowed: the desired concurrency is clamped to the max (concurrency_system.ts).
-        if options.min_concurrency == 0 || options.max_concurrency == 0 {
-            return Err(ConcurrencyError::InvalidBounds);
-        }
+        options.validate()?;
         let signal_options = &options.load_signals;
         let mut signals: Vec<Arc<dyn LoadSignal>> = Vec::new();
         if let Some(memory) = signal_options.memory {
@@ -374,16 +428,22 @@ impl ConcurrencySystem {
         self.state.lock().max
     }
 
-    pub fn set_min_concurrency(&self, min: usize) {
+    /// Sets the minimum concurrency; 0 is refused, as in JS.
+    pub fn set_min_concurrency(&self, min: usize) -> Result<(), ConcurrencyError> {
+        check_concurrency(min)?;
         let mut state = self.state.lock();
-        state.min = min.max(1);
+        state.min = min;
         state.clamp_desired();
+        Ok(())
     }
 
-    pub fn set_max_concurrency(&self, max: usize) {
+    /// Sets the maximum concurrency, pulling the desired one down to it; 0 is refused, as in JS.
+    pub fn set_max_concurrency(&self, max: usize) -> Result<(), ConcurrencyError> {
+        check_concurrency(max)?;
         let mut state = self.state.lock();
-        state.max = max.max(1);
+        state.max = max;
         state.clamp_desired();
+        Ok(())
     }
 
     #[cfg(test)]
@@ -411,6 +471,8 @@ impl ConcurrencySystem {
             state.tasks_per_minute = VecDeque::from(vec![0; 60]);
             state.last_logged = None;
         }
+        // A restarted system warns again when queried after its next stop, as in JS.
+        self.warned_not_running.store(false, Ordering::Relaxed);
         let context = LoadSignalStartContext { services, max_sample_window: self.status.max_sample_window() };
         for (started, signal) in self.signals.iter().enumerate() {
             if let Err(err) = signal.start(&context) {
@@ -690,8 +752,8 @@ mod tests {
         assert_eq!(system.desired_concurrency(), 2, "kept at the minimum");
 
         // `desiredConcurrency = maxConcurrency = n` in JS, after the concurrency was lowered
-        system.set_max_concurrency(3);
-        system.set_max_concurrency(12);
+        system.set_max_concurrency(3).unwrap();
+        system.set_max_concurrency(12).unwrap();
         system.set_desired_concurrency(12);
         assert_eq!(system.desired_concurrency(), 12);
     }
@@ -839,10 +901,28 @@ mod tests {
 
     #[test]
     fn bounds_and_duplicate_names_are_rejected() {
-        assert!(matches!(
-            ConcurrencySystem::new(ConcurrencyOptions { max_concurrency: 0, ..Default::default() }),
-            Err(ConcurrencyError::InvalidBounds)
-        ));
+        let error = |options: ConcurrencyOptions| ConcurrencySystem::new(options).unwrap_err().to_string();
+        // The texts of JS's validation, every issue in the schema's order.
+        assert_eq!(
+            error(ConcurrencyOptions { max_concurrency: 0, desired_concurrency_ratio: 1.5, ..Default::default() }),
+            "Too small: expected number to be >=1 at `maxConcurrency`, got `0` in `ConcurrencySystemOptions`\n\
+             Too big: expected number to be <1 at `desiredConcurrencyRatio`, got `1.5` in `ConcurrencySystemOptions`"
+        );
+        assert_eq!(
+            error(ConcurrencyOptions { logging_interval: Some(Duration::ZERO), ..Default::default() }),
+            "Expected a number greater than 0 at `loggingIntervalSecs`, got `0` in `ConcurrencySystemOptions`"
+        );
+        assert_eq!(
+            error(ConcurrencyOptions { max_tasks_per_minute: Some(0), scale_up_step_ratio: 0.0, ..Default::default() }),
+            "Too small: expected number to be >0 at `scaleUpStepRatio`, got `0` in `ConcurrencySystemOptions`\n\
+             Too small: expected number to be >=1 at `maxTasksPerMinute`, got `0` in `ConcurrencySystemOptions`"
+        );
+        let system = ConcurrencySystem::new(ConcurrencyOptions::default()).unwrap();
+        assert_eq!(
+            system.set_min_concurrency(0).unwrap_err().to_string(),
+            "Too small: expected number to be >=1, got `0`"
+        );
+        assert_eq!(system.min_concurrency(), 1);
         let a: Arc<dyn LoadSignal> = Arc::new(Switch::default());
         let b: Arc<dyn LoadSignal> = Arc::new(Switch::default());
         let options = ConcurrencyOptions {
