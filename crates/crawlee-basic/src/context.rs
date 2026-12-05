@@ -18,7 +18,7 @@ use crawlee_core::request::crypto_random_object_id;
 use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, SerdeState, Services, StorageRef,
+    Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, Services, StorageRef,
     StorageTransaction,
 };
 use crawlee_http_client::{HttpClient, HttpClientError, HttpRequest, HttpResponse, RedirectMode, SendOptions};
@@ -590,7 +590,7 @@ impl BasicContext {
     pub async fn use_state<T>(
         &self,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> anyhow::Result<Arc<SerdeState<T>>>
+    ) -> anyhow::Result<Arc<crawlee_core::AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {

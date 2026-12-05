@@ -49,6 +49,8 @@ pub use crate::session::{
 };
 pub use crate::sitemap::{Sitemap, SitemapOptions};
 pub use crate::sitemap_loader::{SitemapRequestLoader, SitemapRequestLoaderOptions};
-pub use crate::statistics::{CalculatedStatistics, FinalStatistics, StatisticState, Statistics, StatisticsRecorder};
+pub use crate::statistics::{
+    CalculatedStatistics, FinalStatistics, StateExtensionOptions, StatisticState, Statistics, StatisticsRecorder,
+};
 pub use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;

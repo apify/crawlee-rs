@@ -42,7 +42,7 @@ use serde_json::Value;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
-use crawlee_core::recoverable_state::{BoxError, PersistedState};
+use crawlee_core::recoverable_state::{BoxError, RecoverableStateOptions};
 use crawlee_core::storage::backend::RequestQueueOperationInfo;
 use crawlee_core::{
     RecoverableState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, Services,
@@ -180,7 +180,7 @@ struct Shared {
     concurrency: usize,
 }
 
-impl PersistedState for Shared {
+impl Shared {
     fn to_record(&self) -> Value {
         let state = self.state.lock();
         let record = Record {
@@ -341,7 +341,7 @@ pub struct SitemapRequestLoader {
     /// Where [`to_tandem`](Self::to_tandem) opens the default request queue.
     services: Services,
     shared: Arc<Shared>,
-    persistence: RecoverableState<Shared>,
+    persistence: RecoverableState<()>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -364,11 +364,13 @@ impl SitemapRequestLoader {
         shared.reset();
 
         services.purge_on_start().await?;
+        let (saving, restoring) = (shared.clone(), shared.clone());
         let persistence = RecoverableState::new(
             services,
-            options.persist_state_key.clone(),
-            shared.clone(),
-            options.persistence_enabled,
+            RecoverableStateOptions::new(options.persist_state_key.clone(), || ())
+                .persistence_enabled(options.persistence_enabled)
+                .serialize(move |_| Ok(saving.to_record()))
+                .deserialize(move |record| restoring.restore(record)),
         );
         persistence.initialize().await?;
 

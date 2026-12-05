@@ -222,6 +222,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_robots_txt_allows_all_and_unreachable_one_disallows_all() {
+        crate::session::memory_globals();
         let page = "https://a.test/some/page.html";
         for status in [401, 403, 404, 410] {
             let robots = RobotsTxtFile::find(page, &Status(status), Default::default()).await.unwrap();
@@ -276,6 +277,7 @@ mod tests {
     /// (crawlee#4218).
     #[tokio::test]
     async fn robots_txt_is_fetched_with_a_session() {
+        crate::session::memory_globals();
         let pool = Arc::new(crate::session::SessionPool::new(crate::session::SessionPoolOptions {
             create_session_function: Some(crate::session::proxied_session_function(Arc::new(Mitm))),
             ..Default::default()
@@ -283,13 +285,15 @@ mod tests {
         let cache = RobotsCache::new("bot".into()).with_sessions(pool.clone() as Arc<dyn SessionSource>);
         let client = Recording::default();
         assert!(cache.get("https://a.test/page", &client).await.is_some());
-        let sent = client.0.lock();
-        assert_eq!(sent[0].proxy_url.as_ref().unwrap().host_str(), Some("mitm.test"));
-        assert!(sent[0].ignore_tls_errors);
-        assert!(sent[0].fingerprint.is_some());
-        assert!(sent[0].cookie_jar.is_some());
-        assert_eq!(sent[0].timeout, Some(FETCH_TIMEOUT));
-        assert_eq!(pool.usable_count(), 1, "a pooled session");
+        {
+            let sent = client.0.lock();
+            assert_eq!(sent[0].proxy_url.as_ref().unwrap().host_str(), Some("mitm.test"));
+            assert!(sent[0].ignore_tls_errors);
+            assert!(sent[0].fingerprint.is_some());
+            assert!(sent[0].cookie_jar.is_some());
+            assert_eq!(sent[0].timeout, Some(FETCH_TIMEOUT));
+        }
+        assert_eq!(pool.usable_count().await.unwrap(), 1, "a pooled session");
     }
 
     /// Serves a robots.txt listing two sitemaps, one on another host, and a sitemap.
@@ -319,6 +323,7 @@ mod tests {
     /// `parseSitemaps()` loads the sitemaps on the robots.txt's hostname, by default.
     #[tokio::test]
     async fn the_sitemaps_of_a_robots_txt_are_parsed() {
+        crate::session::memory_globals();
         let robots = RobotsTxtFile::find("https://a.test/x", &Site, Default::default()).await.unwrap();
         let options = SitemapOptions::default();
         let urls = RobotsTxtFile::parse_urls_from_sitemaps(&robots, &Site, &options).await;

@@ -53,9 +53,9 @@ pub mod key_value_store {
 
     use crate::Services;
     use crate::errors::StorageResult;
-    use crate::recoverable_state::SerdeState;
     use crate::storage::backend::StorageRef;
     use crate::storage::backend::{KeyValueStoreRecord, StorageIdentifier};
+    use crate::storage::key_value_store::AutoSavedValue;
     use crate::storage::key_value_store::KeyValueStore;
 
     /// Opens a key-value store of the global services (`KeyValueStore.open()`).
@@ -94,7 +94,7 @@ pub mod key_value_store {
     pub async fn get_auto_saved_value<T>(
         key: &str,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> StorageResult<Arc<SerdeState<T>>>
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {

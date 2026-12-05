@@ -1,8 +1,8 @@
 //! Crawl statistics. Field names of [`FinalStatistics`] follow `FinalStatistics` of Crawlee for JS.
 //!
-//! [`Statistics`] is a [`PersistedState`]: the crawler saves it under
-//! `CRAWLEE_CRAWLER_STATISTICS_{id}` in the default key-value store, in the record format of
-//! Crawlee for JS, and picks it up again when a crawl resumes.
+//! The crawler saves [`Statistics`] under `CRAWLEE_CRAWLER_STATISTICS_{id}` in the default
+//! key-value store, in the record format of Crawlee for JS, and picks them up again when a crawl
+//! resumes.
 
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use crawlee_core::KeyValueStore;
 use crawlee_core::Services;
 use crawlee_core::errors::StorageResult;
-use crawlee_core::recoverable_state::{BoxError, PersistedState, RecoverableState, WeakState};
-use crawlee_core::storage::backend::StorageIdentifier;
+use crawlee_core::recoverable_state::{BoxError, RecoverableState, RecoverableStateOptions};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -35,7 +35,7 @@ pub struct Statistics {
     log_interval: Duration,
     log_message: String,
     persistence_enabled: bool,
-    key_value_store: StorageIdentifier,
+    key_value_store: Option<KeyValueStore>,
     /// Custom fields (`stateExtension`).
     extension: Option<Box<dyn ExtensionState>>,
     /// The errors of requests that failed for good (`errorTracker`).
@@ -54,7 +54,7 @@ pub struct Statistics {
     max_millis: AtomicU64,
     detail: Mutex<Detail>,
     /// Saves and restores the statistics, from the first [`start_capturing`](Self::start_capturing).
-    persistence: Mutex<Option<RecoverableState<WeakState<Statistics>>>>,
+    persistence: Mutex<Option<RecoverableState<()>>>,
     /// Between [`start_capturing`](Self::start_capturing) and
     /// [`stop_capturing`](Self::stop_capturing).
     capturing: AtomicBool,
@@ -104,10 +104,61 @@ impl std::fmt::Debug for Statistics {
     }
 }
 
+/// Converts the custom fields to those of the record.
+pub type ExtensionSerializer<T> = Arc<dyn Fn(&T) -> Result<Map<String, Value>, BoxError> + Send + Sync>;
+/// Converts a whole saved record to the custom fields.
+pub type ExtensionDeserializer<T> = Arc<dyn Fn(Value) -> Result<T, BoxError> + Send + Sync>;
+
+/// The custom fields of the statistics (`stateExtension`): their default values, and how they
+/// are saved and restored. Each conversion not given is serde's.
+pub struct StateExtensionOptions<T> {
+    /// The fields of new or reset statistics (`defaultState`). Without it, what `deserialize`
+    /// makes of an empty record, as in JS: give every field a default (`#[serde(default)]`).
+    pub default_state: Option<Arc<dyn Fn() -> T + Send + Sync>>,
+    /// The fields as they go into the record (`serialize`). A failure fails the save.
+    pub serialize: Option<ExtensionSerializer<T>>,
+    /// The fields from the whole saved record, validated (`deserialize`). A failure costs only
+    /// the custom fields their saved values: they start from the default, with a warning.
+    pub deserialize: Option<ExtensionDeserializer<T>>,
+}
+
+impl<T> Default for StateExtensionOptions<T> {
+    fn default() -> Self {
+        StateExtensionOptions { default_state: None, serialize: None, deserialize: None }
+    }
+}
+
+impl<T> StateExtensionOptions<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// See [`default_state`](Self::default_state).
+    pub fn default_state(mut self, default_state: impl Fn() -> T + Send + Sync + 'static) -> Self {
+        self.default_state = Some(Arc::new(default_state));
+        self
+    }
+
+    /// See [`serialize`](Self::serialize).
+    pub fn serialize(
+        mut self,
+        serialize: impl Fn(&T) -> Result<Map<String, Value>, BoxError> + Send + Sync + 'static,
+    ) -> Self {
+        self.serialize = Some(Arc::new(serialize));
+        self
+    }
+
+    /// See [`deserialize`](Self::deserialize).
+    pub fn deserialize(mut self, deserialize: impl Fn(Value) -> Result<T, BoxError> + Send + Sync + 'static) -> Self {
+        self.deserialize = Some(Arc::new(deserialize));
+        self
+    }
+}
+
 /// The custom fields of [`Statistics::with_state_extension`], whatever their type.
 trait ExtensionState: Send + Sync {
     /// The fields, as they go into the record.
-    fn fields(&self) -> Map<String, Value>;
+    fn fields(&self) -> Result<Map<String, Value>, BoxError>;
     /// Restores the fields from the whole record.
     fn restore(&self, record: &Value) -> Result<(), BoxError>;
     fn reset(&self);
@@ -116,19 +167,18 @@ trait ExtensionState: Send + Sync {
 
 struct Extension<T> {
     value: Mutex<T>,
-    default: Box<dyn Fn() -> T + Send + Sync>,
+    default: Arc<dyn Fn() -> T + Send + Sync>,
+    serialize: ExtensionSerializer<T>,
+    deserialize: ExtensionDeserializer<T>,
 }
 
-impl<T: Serialize + DeserializeOwned + Send + 'static> ExtensionState for Extension<T> {
-    fn fields(&self) -> Map<String, Value> {
-        match serde_json::to_value(&*self.value.lock()) {
-            Ok(Value::Object(fields)) => fields,
-            _ => Map::new(),
-        }
+impl<T: Send + 'static> ExtensionState for Extension<T> {
+    fn fields(&self) -> Result<Map<String, Value>, BoxError> {
+        (self.serialize)(&self.value.lock())
     }
 
     fn restore(&self, record: &Value) -> Result<(), BoxError> {
-        *self.value.lock() = T::deserialize(record)?;
+        *self.value.lock() = (self.deserialize)(record.clone())?;
         Ok(())
     }
 
@@ -196,7 +246,7 @@ impl Statistics {
             log_interval: DEFAULT_LOG_INTERVAL,
             log_message: "Statistics".to_owned(),
             persistence_enabled: true,
-            key_value_store: StorageIdentifier::Default,
+            key_value_store: None,
             extension: None,
             error_tracker: ErrorTracker::default(),
             error_tracker_retry: ErrorTracker::default(),
@@ -225,19 +275,7 @@ impl Statistics {
         if self.capturing.swap(true, Ordering::AcqRel) {
             anyhow::bail!("Statistics::start_capturing() was already called - this instance is already capturing.");
         }
-        let state = self
-            .persistence
-            .lock()
-            .get_or_insert_with(|| {
-                RecoverableState::in_store(
-                    services,
-                    self.key_value_store.clone(),
-                    self.persist_state_key(),
-                    Arc::new(WeakState::new(self)),
-                    self.persistence_enabled,
-                )
-            })
-            .clone();
+        let state = self.persistence.lock().get_or_insert_with(|| self.recoverable_state(services)).clone();
         if let Err(err) = state.initialize().await {
             self.capturing.store(false, Ordering::Release);
             return Err(err.into());
@@ -246,6 +284,26 @@ impl Statistics {
         self.start();
         *self.logger.lock() = Some(self.spawn_logger());
         Ok(())
+    }
+
+    /// The statistics as saved. The conversions refer to the statistics weakly, so that the
+    /// statistics and their state do not keep each other alive: once they are gone, there is
+    /// nothing to save or restore.
+    fn recoverable_state(self: &Arc<Self>, services: &Services) -> RecoverableState<()> {
+        let (saving, restoring) = (Arc::downgrade(self), Arc::downgrade(self));
+        let mut options = RecoverableStateOptions::new(self.persist_state_key(), || ())
+            .persistence_enabled(self.persistence_enabled)
+            .serialize(move |_| saving.upgrade().map_or(Ok(Value::Null), |statistics| statistics.to_record()))
+            .deserialize(move |record| {
+                if let Some(statistics) = restoring.upgrade() {
+                    statistics.restore(record);
+                }
+                Ok(())
+            });
+        if let Some(store) = &self.key_value_store {
+            options = options.key_value_store(store.clone());
+        }
+        RecoverableState::new(services, options)
     }
 
     /// Logs the statistics every [`log_interval`](Self::log_interval), with the
@@ -297,7 +355,7 @@ impl Statistics {
     pub async fn persist_state(&self) -> StorageResult<()> {
         let state = self.persistence.lock().clone();
         match state {
-            Some(state) => state.persist().await,
+            Some(state) => state.persist_state().await,
             None => Ok(()),
         }
     }
@@ -376,27 +434,24 @@ impl Statistics {
         self.persistence_enabled
     }
 
-    /// The key-value store the statistics are saved to (`keyValueStore`), the default one unless
-    /// set.
-    pub fn with_key_value_store(mut self, store: StorageIdentifier) -> Self {
-        self.key_value_store = store;
+    /// The key-value store the statistics are saved to (`keyValueStore`), the default one of the
+    /// crawler's services unless set.
+    pub fn with_key_value_store(mut self, store: KeyValueStore) -> Self {
+        self.key_value_store = Some(store);
         self
     }
 
-    pub fn key_value_store(&self) -> &StorageIdentifier {
-        &self.key_value_store
+    pub fn key_value_store(&self) -> Option<&KeyValueStore> {
+        self.key_value_store.as_ref()
     }
 
     /// Tracks custom fields alongside the built-in ones (`stateExtension`): the fields of `T`,
-    /// starting from `default()`. They are saved in the same record, restored with the rest
-    /// (from the whole record, so add `#[serde(default)]` for fields a record may lack) and reset
-    /// with the rest. Read and change them with [`state_extension`](Self::state_extension).
-    ///
-    /// A record whose fields do not deserialize into `T` costs only the custom fields their
-    /// saved values: they start from `default()`, with a warning.
+    /// starting from their default (see [`StateExtensionOptions`]). They are saved in the same
+    /// record, restored with the rest (from the whole record) and reset with the rest. Read and
+    /// change them with [`state_extension`](Self::state_extension).
     ///
     /// ```
-    /// use crawlee_basic::statistics::Statistics;
+    /// use crawlee_basic::statistics::{StateExtensionOptions, Statistics};
     /// use serde::{Deserialize, Serialize};
     ///
     /// #[derive(Default, Serialize, Deserialize)]
@@ -405,23 +460,41 @@ impl Statistics {
     ///     products_found: u64,
     /// }
     ///
-    /// let statistics = Statistics::with_id("shop").with_state_extension(Products::default);
+    /// let statistics = Statistics::with_id("shop").with_state_extension(StateExtensionOptions::<Products>::new());
     /// statistics.state_extension::<Products>().unwrap().products_found += 1;
     /// ```
     ///
     /// # Panics
     ///
-    /// If `T` does not serialize to an object, or one of its fields has the name of a built-in
-    /// one, as Crawlee for JS throws.
-    pub fn with_state_extension<T>(mut self, default: impl Fn() -> T + Send + Sync + 'static) -> Self
+    /// If the default fields cannot be derived or serialized to an object, or one of them has the
+    /// name of a built-in one, as Crawlee for JS throws.
+    pub fn with_state_extension<T>(mut self, options: StateExtensionOptions<T>) -> Self
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
+        let serialize = options.serialize.unwrap_or_else(|| {
+            Arc::new(|value: &T| match serde_json::to_value(value)? {
+                Value::Object(fields) => Ok(fields),
+                _ => Err("The custom statistics fields must serialize to an object".into()),
+            })
+        });
+        let deserialize =
+            options.deserialize.unwrap_or_else(|| Arc::new(|record: Value| Ok(serde_json::from_value(record)?)));
+        let default = options.default_state.unwrap_or_else(|| {
+            let deserialize = deserialize.clone();
+            Arc::new(move || {
+                deserialize(Value::Object(Map::new())).unwrap_or_else(|err| {
+                    panic!(
+                        "Could not derive the default values of the custom statistics fields from \
+                         `stateExtension.deserialize` - give every field a default, or declare \
+                         `stateExtension.defaultState` explicitly: {err}"
+                    )
+                })
+            })
+        });
         let value = default();
-        let Ok(Value::Object(fields)) = serde_json::to_value(&value) else {
-            panic!("The custom statistics fields must serialize to an object");
-        };
-        let built_in = self.to_record();
+        let fields = serialize(&value).unwrap_or_else(|err| panic!("{err}"));
+        let built_in = self.built_in_record();
         for key in fields.keys() {
             assert!(
                 built_in.get(key).is_none(),
@@ -429,7 +502,7 @@ impl Statistics {
                  crawler tracks. Rename it in `stateExtension`."
             );
         }
-        self.extension = Some(Box::new(Extension { value: Mutex::new(value), default: Box::new(default) }));
+        self.extension = Some(Box::new(Extension { value: Mutex::new(value), default, serialize, deserialize }));
         self
     }
 
@@ -813,27 +886,38 @@ impl StatisticsRecorder for Statistics {
     }
 }
 
-impl PersistedState for Statistics {
-    fn to_record(&self) -> Value {
-        let mut record = serde_json::to_value(self.record()).unwrap_or_default();
+impl Statistics {
+    /// The statistics as saved (`toJSON`).
+    /// Fails when the custom fields do not serialize (see [`StateExtensionOptions::serialize`]).
+    pub fn to_json(&self) -> Result<Value, BoxError> {
+        self.to_record()
+    }
+
+    fn to_record(&self) -> Result<Value, BoxError> {
+        let mut record = self.built_in_record();
         if let (Some(extension), Value::Object(record)) = (&self.extension, &mut record) {
-            record.extend(extension.fields());
+            record.extend(extension.fields()?);
         }
-        record
+        Ok(record)
+    }
+
+    /// The record of the built-in fields.
+    fn built_in_record(&self) -> Value {
+        serde_json::to_value(self.record()).unwrap_or_default()
     }
 
     /// Restores a record written by crawlee-rs or Crawlee for JS (3 or later). A record missing any
     /// field is discarded whole with a warning, starting from scratch, as statistics are
     /// bookkeeping and not worth failing a crawl over (JS `#deserializeState`). The status codes
     /// and the error groups are not restored, as in JS.
-    fn restore(&self, record: Value) -> Result<(), BoxError> {
+    fn restore(&self, record: Value) {
         if let Err(err) = self.restore_record(record.clone()) {
             tracing::warn!(
                 persist_state_key = %self.persist_state_key(),
                 "Received invalid state from Key-value store, starting the statistics from scratch: {err}"
             );
             self.reset();
-            return Ok(());
+            return;
         }
         if let Some(extension) = &self.extension
             && let Err(err) = extension.restore(&record)
@@ -845,10 +929,11 @@ impl PersistedState for Statistics {
             );
             extension.reset();
         }
-        Ok(())
     }
 
-    fn reset(&self) {
+    /// Back to pristine values (`reset`). The saved record is left alone:
+    /// [`reset_store`](Self::reset_store) deletes it.
+    pub fn reset(&self) {
         for counter in [
             &self.succeeded,
             &self.failed,
@@ -983,7 +1068,7 @@ mod tests {
 
     #[test]
     fn custom_fields_are_saved_restored_and_reset_with_the_rest() {
-        let stats = Statistics::with_id("x").with_state_extension(Products::default);
+        let stats = Statistics::with_id("x").with_state_extension(StateExtensionOptions::<Products>::new());
         stats.record_success(Duration::from_millis(5), 0);
         {
             let mut products = stats.state_extension::<Products>().unwrap();
@@ -991,13 +1076,13 @@ mod tests {
             products.last_category = Some("tea".into());
         }
         assert!(stats.state_extension::<u32>().is_none(), "another type");
-        let record = stats.to_record();
+        let record = stats.to_record().unwrap();
         assert_eq!(record["productsFound"], 3);
         assert_eq!(record["lastCategory"], "tea");
         assert_eq!(record["requestsSucceeded"], 1);
 
-        let restored = Statistics::with_id("x").with_state_extension(Products::default);
-        restored.restore(record.clone()).unwrap();
+        let restored = Statistics::with_id("x").with_state_extension(StateExtensionOptions::<Products>::new());
+        restored.restore(record.clone());
         assert_eq!(restored.requests_succeeded(), 1);
         assert_eq!(
             *restored.state_extension::<Products>().unwrap(),
@@ -1007,9 +1092,10 @@ mod tests {
         // Invalid custom fields cost only themselves.
         let mut corrupt = record;
         corrupt["productsFound"] = serde_json::json!("many");
-        let restored =
-            Statistics::with_id("x").with_state_extension(|| Products { products_found: 7, ..Default::default() });
-        restored.restore(corrupt).unwrap();
+        let restored = Statistics::with_id("x").with_state_extension(
+            StateExtensionOptions::new().default_state(|| Products { products_found: 7, ..Default::default() }),
+        );
+        restored.restore(corrupt);
         assert_eq!(restored.requests_succeeded(), 1);
         assert_eq!(restored.state_extension::<Products>().unwrap().products_found, 7);
 
@@ -1026,7 +1112,8 @@ mod tests {
         struct Clash {
             requests_failed: u64,
         }
-        let _ = Statistics::new().with_state_extension(|| Clash { requests_failed: 0 });
+        let _ = Statistics::new()
+            .with_state_extension(StateExtensionOptions::new().default_state(|| Clash { requests_failed: 0 }));
     }
 
     /// An error created at one place, so that errors of the same message are of the same stack
@@ -1049,7 +1136,7 @@ mod tests {
         stats.error_tracker().set_first_error_snapshot(&group, "file:///snap.html".into());
         stats.error_tracker_retry().add(&error("timeout 5"));
         stats.record_status_code(200);
-        let record = stats.to_record();
+        let record = stats.to_record().unwrap();
         let leaf = group.iter().fold(&record["errors"], |tree, key| &tree[key]);
         assert_eq!(leaf, &json!({ "count": 2, "firstErrorHtmlUrl": "file:///snap.html" }));
         assert_eq!(record["retryErrors"], Value::Object(stats.error_tracker_retry().result()));
@@ -1057,7 +1144,7 @@ mod tests {
         // As in JS, the groups and the status codes start over.
         let restored = Statistics::with_id("x");
         restored.error_tracker().add(&error("before restoring"));
-        restored.restore(record).unwrap();
+        restored.restore(record);
         let state = restored.state();
         assert!(state.errors.is_empty() && state.retry_errors.is_empty());
         assert!(state.requests_with_status_code.is_empty());
@@ -1070,7 +1157,7 @@ mod tests {
         assert_eq!(stats.log_interval(), Duration::from_secs(60));
         assert_eq!(stats.log_message(), "Statistics");
         assert!(stats.persistence_enabled());
-        assert_eq!(stats.key_value_store(), &StorageIdentifier::Default);
+        assert!(stats.key_value_store().is_none(), "the default one of the crawler's services");
     }
 
     #[test]
@@ -1127,7 +1214,7 @@ mod tests {
         stats.record_failure(Duration::from_millis(50), 2);
         stats.record_status_code(200);
 
-        let record = stats.to_record();
+        let record = stats.to_record().unwrap();
         let keys: Vec<&str> = record.as_object().unwrap().keys().map(String::as_str).collect();
         assert_eq!(
             keys,
@@ -1163,7 +1250,7 @@ mod tests {
         assert!(record["crawlerFinishedAt"].is_null());
 
         let restored = Statistics::with_id("7");
-        restored.restore(record).unwrap();
+        restored.restore(record);
         restored.start();
         let state = restored.state();
         // The retried request was not registered as it retried, so its 2 retries are added at the end.
@@ -1174,16 +1261,16 @@ mod tests {
         // Failures alone set no shortest duration: JS saves its `Infinity` as `null`.
         let failed_only = Statistics::new();
         failed_only.record_failure(Duration::from_millis(50), 0);
-        let record = failed_only.to_record();
+        let record = failed_only.to_record().unwrap();
         assert!(record["requestMinDurationMillis"].is_null());
         assert_eq!(record["requestMaxDurationMillis"], 0);
 
         // A record missing a field is not ours: discarded whole, starting from scratch rather than
         // failing the crawl.
-        let mut broken = stats.to_record();
+        let mut broken = stats.to_record().unwrap();
         broken.as_object_mut().unwrap().remove("requestsTotal");
         let fresh = Statistics::new();
-        fresh.restore(broken).unwrap();
+        fresh.restore(broken);
         assert_eq!(fresh.state().requests_succeeded, 0);
     }
 
@@ -1217,7 +1304,7 @@ mod tests {
             "retryErrors": {},
         });
         let stats = Statistics::with_id("0");
-        stats.restore(record).unwrap();
+        stats.restore(record);
         let state = stats.state();
         assert_eq!((state.requests_succeeded, state.requests_failed, state.requests_retries), (0, 0, 0));
     }
@@ -1240,9 +1327,43 @@ mod tests {
         assert!(statistics.runtime_millis() < 1_000);
     }
 
+    /// `stateExtension` with its own conversions, as in JS: here the count is saved as a string,
+    /// and the defaults are what `deserialize` makes of an empty record.
+    #[test]
+    fn state_extension_conversions() {
+        #[derive(Debug, Default, PartialEq, Serialize, Deserialize)]
+        struct Pages {
+            pages: u64,
+        }
+        let options = || {
+            StateExtensionOptions::<Pages>::new()
+                .serialize(|value| {
+                    let mut fields = Map::new();
+                    fields.insert("pages".into(), Value::String(value.pages.to_string()));
+                    Ok(fields)
+                })
+                .deserialize(|record| {
+                    let pages = match record.get("pages") {
+                        Some(pages) => pages.as_str().ok_or("not a string")?.parse()?,
+                        None => 1,
+                    };
+                    Ok(Pages { pages })
+                })
+        };
+        let stats = Statistics::with_id("x").with_state_extension(options());
+        assert_eq!(stats.state_extension::<Pages>().unwrap().pages, 1, "derived from an empty record");
+        stats.state_extension::<Pages>().unwrap().pages = 5;
+        let record = stats.to_json().unwrap();
+        assert_eq!(record["pages"], "5");
+
+        let restored = Statistics::with_id("x").with_state_extension(options());
+        restored.restore(record);
+        assert_eq!(*restored.state_extension::<Pages>().unwrap(), Pages { pages: 5 });
+    }
+
     #[test]
     fn empty_record_uses_nulls_for_infinity() {
-        let record = Statistics::new().to_record();
+        let record = Statistics::new().to_record().unwrap();
         assert!(record["requestMinDurationMillis"].is_null());
         assert!(record["requestAvgSucceededDurationMillis"].is_null());
         assert!(record["crawlerStartedAt"].is_null());
