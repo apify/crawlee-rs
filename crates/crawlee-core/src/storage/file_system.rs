@@ -407,6 +407,7 @@ impl DatasetBackend for FsDataset {
             modified_at: base.modified_at,
             accessed_at: base.accessed_at,
             item_count: metadata.item_count as u64,
+            extra: Default::default(),
         })
     }
 
@@ -480,6 +481,7 @@ impl KeyValueStoreBackend for FsKeyValueStore {
             created_at: base.created_at,
             modified_at: base.modified_at,
             accessed_at: base.accessed_at,
+            extra: Default::default(),
         })
     }
 
@@ -584,6 +586,7 @@ impl RequestQueueBackend for FsRequestQueue {
             total_request_count: metadata.total_request_count as u64,
             handled_request_count: metadata.handled_request_count as u64,
             pending_request_count: metadata.pending_request_count as u64,
+            extra: Default::default(),
         })
     }
 

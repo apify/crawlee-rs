@@ -42,7 +42,7 @@ pub use crate::system_info::SystemInfo;
 pub use crate::transaction::{
     EnqueuedUrl, KeyValueChange, StorageTransaction, StorageTransactionOptions, StorageWriteMode, StorageWritePolicy,
     TransactionDatasetItem, TransactionState, TransactionView, active_storage_transaction, current_storage_transaction,
-    with_direct_storage_access, with_storage_transaction,
+    reject_operation_in_transaction, with_direct_storage_access, with_storage_transaction,
 };
 
 pub use crawlee_utils::EnqueueStrategy;

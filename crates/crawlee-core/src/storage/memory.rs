@@ -217,6 +217,7 @@ impl DatasetBackend for MemoryDataset {
             modified_at: state.timestamps.modified_at,
             accessed_at: state.timestamps.accessed_at,
             item_count: state.items.len() as u64,
+            extra: Default::default(),
         })
     }
 
@@ -314,6 +315,7 @@ impl KeyValueStoreBackend for MemoryKeyValueStore {
             created_at: state.timestamps.created_at,
             modified_at: state.timestamps.modified_at,
             accessed_at: state.timestamps.accessed_at,
+            extra: Default::default(),
         })
     }
 
@@ -533,6 +535,7 @@ impl RequestQueueBackend for MemoryRequestQueue {
             total_request_count: state.requests.len() as u64,
             handled_request_count: state.handled_count,
             pending_request_count: state.pending.len() as u64,
+            extra: Default::default(),
         })
     }
 
