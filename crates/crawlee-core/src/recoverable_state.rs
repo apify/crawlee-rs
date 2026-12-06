@@ -21,6 +21,7 @@ use crate::events::{EventKind, ListenerId};
 use crate::services::Services;
 use crate::storage::backend::StorageIdentifier;
 use crate::storage::key_value_store::KeyValueStore;
+use crate::transaction::with_direct_storage_access;
 
 /// Why a state could not be converted.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
@@ -335,17 +336,17 @@ impl<T: Send + 'static> RecoverableState<T> {
         if !self.inner.loaded.swap(true, Ordering::AcqRel) {
             let record = match &self.inner.codec {
                 // The record is whatever `serialize` wrote; it is handed back as it is.
-                Codec::Bytes(_) => tokio::time::timeout(self.inner.timeout, store.get_record(&self.inner.key))
+                Codec::Bytes(_) => self
+                    .with_timeout(store.get_record(&self.inner.key))
                     .await
                     .map_err(|_| self.timeout_error("Loading"))??
                     .map(|record| Record::Bytes(record.value)),
-                Codec::Json { .. } => {
-                    tokio::time::timeout(self.inner.timeout, store.get_value::<Value>(&self.inner.key))
-                        .await
-                        .map_err(|_| self.timeout_error("Loading"))??
-                        .filter(|record| !record.is_null())
-                        .map(Record::Json)
-                }
+                Codec::Json { .. } => self
+                    .with_timeout(store.get_value::<Value>(&self.inner.key))
+                    .await
+                    .map_err(|_| self.timeout_error("Loading"))??
+                    .filter(|record| !record.is_null())
+                    .map(Record::Json),
             };
             match record {
                 Some(record) => {
@@ -417,9 +418,7 @@ impl<T: Send + 'static> RecoverableState<T> {
             return Ok(());
         }
         let store = self.store().await?;
-        tokio::time::timeout(self.inner.timeout, store.delete_value(&self.inner.key))
-            .await
-            .map_err(|_| self.timeout_error("Clearing"))??;
+        self.with_timeout(store.delete_value(&self.inner.key)).await.map_err(|_| self.timeout_error("Clearing"))??;
         *self.inner.saved.lock().await = None;
         Ok(())
     }
@@ -449,9 +448,18 @@ impl<T: Send + 'static> RecoverableState<T> {
                 (Record::Bytes(_), _) => unreachable!("bytes come from a bytes codec"),
             }
         };
-        tokio::time::timeout(self.inner.timeout, write).await.map_err(|_| self.timeout_error("Persisting"))??;
+        self.with_timeout(write).await.map_err(|_| self.timeout_error("Persisting"))??;
         *saved = Some(record);
         Ok(())
+    }
+
+    /// One load or save of the record, within the time limit and outside any storage transaction,
+    /// so that a state saved from a request handler is written now and not rolled back with it.
+    async fn with_timeout<F: std::future::Future>(
+        &self,
+        operation: F,
+    ) -> Result<F::Output, tokio::time::error::Elapsed> {
+        tokio::time::timeout(self.inner.timeout, with_direct_storage_access(operation)).await
     }
 
     async fn persist_quietly(&self) {
@@ -516,6 +524,35 @@ mod tests {
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 6 }));
         state.reset_store().await.unwrap();
         assert!(!store.record_exists("COUNTER").await.unwrap());
+    }
+
+    /// The state is loaded and saved outside any storage transaction (crawlee #4431): one saved
+    /// from a request handler that is then rolled back is still written.
+    #[tokio::test]
+    async fn saves_outside_a_storage_transaction() {
+        use crate::transaction::{StorageTransactionOptions, with_storage_transaction};
+
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        store.set_value("COUNTER", &Counter { count: 3 }).await.unwrap();
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
+        let in_transaction = state.clone();
+        let failed = with_storage_transaction::<(), _, _>(
+            |_| async move {
+                in_transaction.initialize().await?;
+                assert_eq!(in_transaction.current_value().count, 3, "loaded from the store");
+                in_transaction.current_value().count = 4;
+                in_transaction.teardown().await;
+                anyhow::bail!("the handler fails")
+            },
+            StorageTransactionOptions::default(),
+        )
+        .await;
+        assert!(failed.is_err());
+        assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 4 }));
     }
 
     /// Before `initialize` or `reset` there is no state to save, as in JS: a previous run's record
