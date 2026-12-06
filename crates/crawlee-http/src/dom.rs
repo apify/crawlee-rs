@@ -1,7 +1,7 @@
 //! [`DomCrawler`]: an HTTP crawler with a DOM parser of your choice, as `DOMCrawler` of Crawlee
 //! for JS takes a `DOMParser`. [`HtmlCrawler`](crate::HtmlCrawler) is the crawler for `scraper`'s
 //! DOM, which it parses lazily; a [`DomCrawler`] parses every page with its [`DomParser`] before
-//! the handler runs, on the blocking thread pool.
+//! the handler runs.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -19,25 +19,22 @@ use crawlee_basic::{
 use crawlee_utils::links::DEFAULT_LINK_SELECTOR;
 
 use crate::html::{Document, Element};
-use crate::http::{ContentType, HttpContext, HttpCrawlerOptions, HttpPipeline};
-
-/// What a [`DomParser`] parses: the page's text, where it came from and its type.
-#[derive(Clone, Copy, Debug)]
-pub struct ParseInput<'a> {
-    pub body: &'a str,
-    pub url: &'a Url,
-    pub content_type: &'a ContentType,
-}
+use crate::http::{HttpContext, HttpCrawlerOptions, HttpPipeline};
 
 /// Parses pages and queries them (`DOMParser`).
+#[async_trait]
 pub trait DomParser: Send + Sync + 'static {
     /// The parsed page.
     type Parsed: Send + 'static;
     /// An element of a parsed page, which may borrow from it.
     type Element<'a>;
 
-    /// Parses a page (`parse`). Runs on the blocking thread pool.
-    fn parse(&self, input: ParseInput<'_>) -> anyhow::Result<Self::Parsed>;
+    /// Parses the page of `context` (`parse`): its [`text`](HttpContext::text), or its
+    /// [`body`](HttpContext::body) as received, as [`url`](HttpContext::url) and
+    /// [`content_type`](HttpContext::content_type) say. Parsing is CPU work: one that takes long
+    /// runs on the blocking thread pool (`tokio::task::spawn_blocking`), as [`ScraperParser`]
+    /// does, rather than hold up the other requests.
+    async fn parse(&self, context: &HttpContext) -> anyhow::Result<Self::Parsed>;
 
     /// The links matching `selector`, resolved against `base_url` (`extractLinks`).
     fn extract_links(&self, parsed: &Self::Parsed, selector: &str, base_url: &Url) -> anyhow::Result<Vec<Url>>;
@@ -70,12 +67,14 @@ pub trait DomParser: Send + Sync + 'static {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ScraperParser;
 
+#[async_trait]
 impl DomParser for ScraperParser {
     type Parsed = Document;
     type Element<'a> = Element<'a>;
 
-    fn parse(&self, input: ParseInput<'_>) -> anyhow::Result<Document> {
-        Ok(Document::parse_as(input.body, input.content_type.parses_as_xml()))
+    async fn parse(&self, context: &HttpContext) -> anyhow::Result<Document> {
+        let (body, xml) = (context.body_handle().clone(), context.content_type().parses_as_xml());
+        Ok(tokio::task::spawn_blocking(move || Document::parse_as(body.text(), xml)).await?)
     }
 
     fn extract_links(&self, parsed: &Document, selector: &str, base_url: &Url) -> anyhow::Result<Vec<Url>> {
@@ -274,12 +273,7 @@ impl<P: DomParser> Middleware<HttpContext> for DomLayer<P> {
         if http.is_navigation_skipped() {
             return Ok(DomContext { http, parser: self.parser.clone(), parsed: None });
         }
-        let (parser, body, url, content_type) =
-            (self.parser.clone(), http.body_handle().clone(), http.url().clone(), http.content_type().clone());
-        let parsed = tokio::task::spawn_blocking(move || {
-            parser.parse(ParseInput { body: body.text(), url: &url, content_type: &content_type })
-        })
-        .await??;
+        let parsed = self.parser.parse(&http).await?;
         Ok(DomContext { http, parser: self.parser.clone(), parsed: Some(Arc::new(Mutex::new(parsed))) })
     }
 }

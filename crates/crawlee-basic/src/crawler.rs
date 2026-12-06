@@ -1240,9 +1240,9 @@ where
 
     /// Ends the run in progress now, without waiting for it (`crawler.teardown()` in JS): tears
     /// down a session pool the crawler built, saves every state, then aborts the run. No new
-    /// request starts, and the running ones are cancelled at their next `.await` (JS leaves them
-    /// running). Their requests are not given back to the queue, and requests still in the queue
-    /// are left there. [`run`](Self::run) returns once its own end is done. To let the running
+    /// request starts, and the running ones go on, detached from the run, until they settle: they
+    /// may still write results and mark their requests handled after `run` has returned. Requests
+    /// still in the queue are left there. [`run`](Self::run) returns once its own end is done. To let the running
     /// requests finish instead, use [`stop`](Self::stop). Without a run, the pool is torn down
     /// and the state saved all the same.
     pub async fn teardown(&self) {
@@ -1721,8 +1721,9 @@ where
                 Self::check_task(joined, &mut tasks)?;
             }
             if run.aborted.load(Ordering::Acquire) {
-                // Ends the run without waiting for the running requests.
-                tasks.abort_all();
+                // Ends the run without waiting for the running requests, which go on until they
+                // settle (`AutoscaledPool.abort()`).
+                tasks.detach_all();
                 return Ok(());
             }
 
@@ -2496,7 +2497,7 @@ struct RunState {
     /// Numbers the run's tasks (`taskId` of the bookings).
     next_task_id: AtomicU64,
     stop_requested: std::sync::atomic::AtomicBool,
-    /// Set by a SIGINT: the run ends without waiting for the running requests.
+    /// Set by a SIGINT or `teardown()`: the run ends without waiting for the running requests.
     aborted: std::sync::atomic::AtomicBool,
     /// Wakes the task loop.
     nudge: Notify,

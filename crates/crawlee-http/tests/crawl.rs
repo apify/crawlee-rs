@@ -746,18 +746,20 @@ async fn dom_crawler_with_the_scraper_parser() {
 async fn dom_crawler_with_a_parser_of_its_own() {
     use std::time::{Duration, Instant};
 
-    use crawlee_http::dom::{DomContext, DomCrawler, DomParser, ParseInput};
+    use crawlee_http::HttpContext;
+    use crawlee_http::dom::{DomContext, DomCrawler, DomParser};
 
     struct Lines {
         mutable: bool,
     }
 
+    #[async_trait::async_trait]
     impl DomParser for Lines {
         type Parsed = Vec<String>;
         type Element<'a> = &'a str;
 
-        fn parse(&self, input: ParseInput<'_>) -> anyhow::Result<Vec<String>> {
-            Ok(input.body.split('>').map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect())
+        async fn parse(&self, context: &HttpContext) -> anyhow::Result<Vec<String>> {
+            Ok(context.text().split('>').map(|part| part.trim().to_owned()).filter(|part| !part.is_empty()).collect())
         }
 
         fn extract_links(

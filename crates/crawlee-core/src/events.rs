@@ -304,7 +304,9 @@ impl EventManager {
         };
         {
             let mut task = self.inner.persist_state_task.lock();
-            if task.is_none() {
+            // A task that finished went down with the runtime it ran on: the process-wide manager
+            // outlives a runtime (a test's, say), and the next one starts it again.
+            if task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                 let inner = Arc::downgrade(&self.inner);
                 let interval = self.inner.persist_state_interval;
                 *task = Some(runtime.spawn(emit_persist_state(inner, interval)));
@@ -315,7 +317,7 @@ impl EventManager {
             && self.listener_count(EventKind::SystemInfo) > 0
         {
             let mut task = self.inner.system_info_task.lock();
-            if task.is_none() {
+            if task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                 *task = Some(runtime.spawn(emit_system_info(Arc::downgrade(&self.inner), options)));
             }
         }
