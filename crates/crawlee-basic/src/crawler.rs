@@ -2269,7 +2269,11 @@ where
 
         if kind == ErrorKind::Throttled {
             // Never really attempted: no retry is spent and the session is not blamed.
-            tracing::debug!("Deferring request because its domain is rate-limiting us. {error:#}");
+            tracing::debug!(
+                id = request.id.as_deref().unwrap_or_default(),
+                url = %request.url,
+                "Deferring request because its domain is rate-limiting us. {error:#}"
+            );
             let timeout = self.internal_timeout();
             with_deadline(timeout, &reclaiming_timed_out(request, timeout), async {
                 Ok(manager.reclaim_request(request, true).await?)
@@ -2323,7 +2327,11 @@ where
                     // Retried for the original error: routing this one through the error handler
                     // again would loop forever with a handler that always skips.
                     Err(failed) => {
-                        tracing::warn!("Skipping request {} failed, retrying it instead. {:#}", request.url, failed.1)
+                        tracing::warn!(
+                            error = %format!("{:#}", failed.1),
+                            "Skipping request {} failed, retrying it instead.",
+                            request.url
+                        )
                     }
                 }
             }
@@ -2336,6 +2344,8 @@ where
                 request.retry_count += 1;
                 shared.statistics.register_retry(request.retry_count);
                 tracing::warn!(
+                    id = request.id.as_deref().unwrap_or_default(),
+                    url = %request.url,
                     retry_count = request.retry_count,
                     "Reclaiming failed request back to the list or queue. {message}"
                 );
@@ -2365,7 +2375,13 @@ where
         })
         .await?;
         shared.statistics.record_request_failure(statistics_id(request), request.retry_count);
-        tracing::error!("Request failed and reached maximum retries. {message}");
+        tracing::error!(
+            id = request.id.as_deref().unwrap_or_default(),
+            url = %request.url,
+            method = %request.method,
+            unique_key = %request.unique_key,
+            "Request failed and reached maximum retries. {message}"
+        );
 
         if let Some(handler) = &self.inner.failed_request_handler
             && let Err(handler_error) = self
