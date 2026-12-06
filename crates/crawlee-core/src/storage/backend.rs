@@ -123,6 +123,10 @@ pub struct DatasetInfo {
     pub modified_at: DateTime<Utc>,
     pub accessed_at: DateTime<Utc>,
     pub item_count: u64,
+    /// The backend's other metadata, as it gives it: on the Apify platform, the whole storage
+    /// resource (`hadMultipleClients`, `stats`, ...). Empty for the local backends.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -133,6 +137,10 @@ pub struct KeyValueStoreInfo {
     pub created_at: DateTime<Utc>,
     pub modified_at: DateTime<Utc>,
     pub accessed_at: DateTime<Utc>,
+    /// The backend's other metadata, as it gives it: on the Apify platform, the whole storage
+    /// resource (`hadMultipleClients`, `stats`, ...). Empty for the local backends.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +154,10 @@ pub struct RequestQueueInfo {
     pub total_request_count: u64,
     pub handled_request_count: u64,
     pub pending_request_count: u64,
+    /// The backend's other metadata, as it gives it: on the Apify platform, the whole storage
+    /// resource (`hadMultipleClients`, `stats`, ...). Empty for the local backends.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Options of [`DatasetBackend::get_data`] (`DatasetDataOptions` in JS): offset pagination, and
@@ -375,5 +387,23 @@ pub trait StorageBackend: Send + Sync {
     /// storage load signal reads index 2.
     fn rate_limit_errors(&self) -> Vec<u64> {
         Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn storage_metadata_keeps_the_fields_it_does_not_name() {
+        let resource = serde_json::json!({
+            "id": "q", "name": null, "createdAt": "2026-01-01T00:00:00Z", "modifiedAt": "2026-01-01T00:00:00Z",
+            "accessedAt": "2026-01-01T00:00:00Z", "totalRequestCount": 3, "handledRequestCount": 1,
+            "pendingRequestCount": 2, "hadMultipleClients": true, "stats": { "readCount": 5 },
+        });
+        let info: RequestQueueInfo = serde_json::from_value(resource.clone()).unwrap();
+        assert_eq!(info.extra["hadMultipleClients"], true);
+        assert_eq!(info.extra["stats"]["readCount"], 5);
+        assert_eq!(serde_json::to_value(&info).unwrap(), resource, "written back as read");
     }
 }

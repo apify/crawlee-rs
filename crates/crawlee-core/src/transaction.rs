@@ -534,7 +534,7 @@ pub fn current_storage_transaction() -> Option<Arc<StorageTransaction>> {
 
 /// Fails when the current task has an open transaction (`rejectOperationInTransaction`): for
 /// `operation`s that cannot be rolled back.
-pub(crate) fn reject_operation_in_transaction(operation: &str, reason: Option<&str>) -> StorageResult<()> {
+pub fn reject_operation_in_transaction(operation: &str, reason: Option<&str>) -> StorageResult<()> {
     match active_storage_transaction() {
         None => Ok(()),
         Some(_) => Err(operation_rejected_in_transaction(operation, reason)),
