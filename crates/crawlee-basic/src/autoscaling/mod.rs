@@ -294,7 +294,7 @@ impl State {
 /// [`ConcurrencySystem`], or an implementation of one's own, such as one that shares the
 /// capacity fairly between crawlers. `consumer` is the id of the asking crawler; `task_id` pairs
 /// a task's start with its end, among the tasks that consumer has running.
-pub trait ConcurrencyGovernor: Send + Sync + 'static {
+pub trait ConcurrencyGovernor: std::any::Any + Send + Sync {
     /// How many tasks should run at once; at least 1.
     fn desired_concurrency(&self) -> usize;
     /// How many tasks are booked, by whichever consumer.
@@ -311,6 +311,20 @@ pub trait ConcurrencyGovernor: Send + Sync + 'static {
     fn try_register_task_start(&self, consumer: &str, task_id: &str) -> bool;
     /// Gives a booked task's slot back, once the task is over however it ended.
     fn register_task_end(&self, consumer: &str, task_id: &str);
+}
+
+impl dyn ConcurrencyGovernor {
+    /// The governor as its concrete type, such as [`ConcurrencySystem`] (what JS gets by casting
+    /// `crawler.concurrencySystem`), to change its limits while the crawler runs.
+    pub fn downcast<T: ConcurrencyGovernor>(self: Arc<Self>) -> Result<Arc<T>, Arc<Self>> {
+        let any: Arc<dyn std::any::Any + Send + Sync> = self.clone();
+        any.downcast().map_err(|_| self)
+    }
+
+    /// A reference to the governor as its concrete type, such as [`ConcurrencySystem`].
+    pub fn downcast_ref<T: ConcurrencyGovernor>(&self) -> Option<&T> {
+        (self as &dyn std::any::Any).downcast_ref()
+    }
 }
 
 /// One budget for the whole machine: the consumer and the task id are not used, and whoever asks
@@ -720,6 +734,15 @@ mod tests {
     }
 
     /// Asking a system that is not running for capacity warns once, as in JS.
+    #[test]
+    fn a_governor_downcasts_to_its_concrete_type() {
+        let system = Arc::new(ConcurrencySystem::new(ConcurrencyOptions::default()).unwrap());
+        let governor: Arc<dyn ConcurrencyGovernor> = system.clone();
+        assert!(governor.downcast_ref::<ConcurrencySystem>().is_some());
+        let concrete = governor.downcast::<ConcurrencySystem>().ok().unwrap();
+        assert!(Arc::ptr_eq(&concrete, &system));
+    }
+
     #[test]
     fn capacity_asked_of_a_stopped_system_warns_once() {
         let system = ConcurrencySystem::new(ConcurrencyOptions::default()).unwrap();

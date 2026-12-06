@@ -23,8 +23,8 @@ once per session; Edge and Safari fingerprints get Chrome), as `ImpitHttpClient`
 for JS. `ImpitTransport::with_browser(Browser::Firefox)` impersonates one browser for every
 request instead.
 
-The options of impit's client in `ImpitHttpClient` are builder methods: `with_http3()`,
-`with_ignore_tls_errors(true)`, `with_headers([...])` (sent with every request, under the
+The options of impit's client in `ImpitHttpClient` are builder methods: `with_http3()` (with the
+`http3` feature, see below), `with_ignore_tls_errors(true)`, `with_headers([...])` (sent with every request, under the
 request's own headers), `with_local_address("…")` and `with_vanilla_fallback(…)`.
 
 `ImpitTransport` only does single request/response exchanges. `RedirectingClient` handles
@@ -34,14 +34,15 @@ so connections are reused.
 
 ## Why it is not part of the main workspace
 
-impit only builds with patched `rustls`, `h2`, `tower-http` and `hyper-util` (Apify forks), and
-with `--cfg reqwest_unstable`. Cargo applies `[patch]` sections only in the workspace that
+impit only builds with patched `rustls`, `h2`, `tower-http` and `hyper-util` (Apify forks) and
+`reqwest`. Cargo applies `[patch]` sections only in the workspace that
 declares them. Adding the patches to the main workspace would force every crawlee-rs user onto
 the forks, so this crate is its own workspace, and so is every project that uses it.
 
 ## Using it in your project
 
-The crate is not published yet, so depend on it by git. Your project needs four things.
+The crate is not published yet, so depend on it by git. Your project needs three things, and a
+fourth for HTTP/3.
 
 1. The dependency, in `Cargo.toml`:
 
@@ -56,30 +57,39 @@ The crate is not published yet, so depend on it by git. Your project needs four 
 
    ```toml
    [patch.crates-io]
-   h2 = { git = "https://github.com/apify/h2", rev = "7f393a728a8db07cabb1b78d2094772b33943b9a" }
-   rustls = { git = "https://github.com/apify/rustls", rev = "23b2c17427c095b768e22ccf0dadb97266860cf1" }
-   tower-http = { git = "https://github.com/apify/tower-http", rev = "f9efc0d9193e774d33aedc1022b922efefc22052" }
-   hyper-util = { git = "https://github.com/apify/hyper-util", rev = "9b7795dfd7158fc55e7c84b65bf1dae1d2dea67d" }
+   h2 = { git = "https://github.com/apify/h2", rev = "7d1c54a5e3f9c5c6ae31ce534d75a6d7cd82e22f" }
+   rustls = { git = "https://github.com/apify/rustls", rev = "800ae48131094ddcaf9469d0ba773130b65ece63" }
+   tower-http = { git = "https://github.com/apify/tower-http", rev = "4d96dbd81f86559c38cf76b8ce671089544a26e3" }
+   hyper-util = { git = "https://github.com/apify/hyper-util", rev = "401e6fb99bb6bd4956a0fafca39f4b7b37be8a0a" }
+   reqwest = { git = "https://github.com/seanmonstar/reqwest", rev = "2230ed3945fb2908692b88dad1dcd06db9fb2ca6" }
    ```
 
-3. The cfg flag, in `.cargo/config.toml`:
+3. Versions that match the forks. The `h2` fork is version 0.4.13, and newer `hyper` releases
+   require a newer `h2`. Cargo then resolves `h2` from crates.io and warns that the patch is
+   unused. Pin the versions this crate is tested with (see [`Cargo.lock`](Cargo.lock)):
+
+   ```sh
+   cargo update -p hyper --precise 1.9.0
+   cargo update -p h2 --precise 0.4.13
+   ```
+
+   Then check that `cargo tree -i h2` shows `h2 v0.4.13 (https://github.com/apify/h2...)`.
+
+4. For HTTP/3 only: the `http3` feature, and the cfg flag that reqwest's HTTP/3 support needs, in
+   `.cargo/config.toml`:
+
+   ```toml
+   [dependencies]
+   crawlee-impit = { git = "https://github.com/apify/crawlee-rs", features = ["http3"] }
+   ```
 
    ```toml
    [build]
    rustflags = ["--cfg", "reqwest_unstable"]
    ```
 
-4. Versions that match the forks. The `h2` fork is version 0.4.7, and newer `hyper` releases
-   require a newer `h2`. Cargo then resolves `h2` from crates.io and warns that the patch is
-   unused. Pin the versions this crate is tested with (see [`Cargo.lock`](Cargo.lock)):
-
-   ```sh
-   cargo update -p hyper --precise 1.8.1
-   cargo update -p reqwest@0.13 --precise 0.13.2
-   cargo update -p h2 --precise 0.4.7
-   ```
-
-   Then check that `cargo tree -i h2` shows `h2 v0.4.7 (https://github.com/apify/h2...)`.
+   The feature is off by default, as in impit: with it, every client sets up a QUIC endpoint (a
+   UDP socket and a receive buffer of at least 2 MB), even when HTTP/3 is never used.
 
 ## Tests
 
