@@ -19,7 +19,7 @@ use super::backend::{
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::events::{EventKind, EventManager};
-use crate::recoverable_state::{PersistedState, SerdeState};
+use crate::recoverable_state::BoxError;
 use crate::services::{CacheLink, Services};
 use crate::transaction::{active_storage_transaction, reject_operation_in_transaction, with_direct_storage_access};
 
@@ -60,10 +60,48 @@ struct AutoSavedValues {
 /// The record an auto-saved value last saved, loaded or was set to, shared with its saves.
 type LastSaved = Arc<Mutex<Option<Value>>>;
 
+/// A value saved under a key of a key-value store on every `PersistState` event: what
+/// [`KeyValueStore::get_auto_saved_value`] and `use_state` return. The value is shared by every
+/// caller of the same key.
+pub struct AutoSavedValue<T> {
+    value: Mutex<T>,
+}
+
+impl<T> AutoSavedValue<T> {
+    /// Locks the value for reading or changing it. Keep the guard short-lived; it blocks
+    /// saving the value too.
+    pub fn lock(&self) -> parking_lot::MutexGuard<'_, T> {
+        self.value.lock()
+    }
+}
+
+impl<T> std::fmt::Debug for AutoSavedValue<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AutoSavedValue").finish_non_exhaustive()
+    }
+}
+
+/// An [`AutoSavedValue`], whatever its type.
+trait AutoSave: Send + Sync {
+    fn to_record(&self) -> Value;
+    fn restore(&self, record: Value) -> Result<(), BoxError>;
+}
+
+impl<T: Serialize + DeserializeOwned + Send> AutoSave for AutoSavedValue<T> {
+    fn to_record(&self) -> Value {
+        serde_json::to_value(&*self.value.lock()).unwrap_or(Value::Null)
+    }
+
+    fn restore(&self, record: Value) -> Result<(), BoxError> {
+        *self.value.lock() = serde_json::from_value(record)?;
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 struct AutoSaved {
     value: Arc<dyn Any + Send + Sync>,
-    state: Arc<dyn PersistedState>,
+    state: Arc<dyn AutoSave>,
     /// The record as last saved, loaded or set, or the default without a record: a save writes
     /// only a record that differs.
     saved: LastSaved,
@@ -333,7 +371,7 @@ impl KeyValueStore {
         &self,
         key: &str,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> StorageResult<Arc<SerdeState<T>>>
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
@@ -343,10 +381,7 @@ impl KeyValueStore {
         // Auto-saved values are not transactional: a value a transaction wrote, kept here, would
         // outlive its rollback.
         let loaded: Option<T> = with_direct_storage_access(self.get_value(key)).await?;
-        let state = Arc::new(SerdeState::new(default));
-        if let Some(loaded) = loaded {
-            *state.lock() = loaded;
-        }
+        let state = Arc::new(AutoSavedValue { value: Mutex::new(loaded.unwrap_or_else(default)) });
         // Loaded, or the default a missing record restores to: either is saved already.
         let record = Arc::new(Mutex::new(Some(state.to_record())));
         let saved = {
@@ -365,8 +400,8 @@ impl KeyValueStore {
         self.auto_saved.values.lock().get(key).cloned()
     }
 
-    fn downcast<T: Send + Sync + 'static>(key: &str, saved: AutoSaved) -> StorageResult<Arc<SerdeState<T>>> {
-        saved.value.downcast::<SerdeState<T>>().map_err(|_| {
+    fn downcast<T: Send + Sync + 'static>(key: &str, saved: AutoSaved) -> StorageResult<Arc<AutoSavedValue<T>>> {
+        saved.value.downcast::<AutoSavedValue<T>>().map_err(|_| {
             StorageError::InvalidArgument(format!("the value saved under '{key}' is used with another type"))
         })
     }

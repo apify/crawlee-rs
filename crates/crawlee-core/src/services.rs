@@ -16,9 +16,9 @@ use serde::de::DeserializeOwned;
 use crate::configuration::Configuration;
 use crate::errors::{StorageError, StorageResult};
 use crate::events::EventManager;
-use crate::recoverable_state::SerdeState;
 use crate::storage::backend::{StorageBackend, StorageIdentifier, StorageKind, StorageRef};
 use crate::storage::dataset::Dataset;
+use crate::storage::key_value_store::AutoSavedValue;
 use crate::storage::key_value_store::KeyValueStore;
 use crate::storage::memory::MemoryStorageBackend;
 use crate::storage::request_queue::RequestQueue;
@@ -342,7 +342,7 @@ impl Services {
         &self,
         key: &str,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> StorageResult<Arc<SerdeState<T>>>
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
@@ -357,7 +357,7 @@ impl Services {
         name: Option<&str>,
         store: &StorageIdentifier,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> StorageResult<Arc<SerdeState<T>>>
+    ) -> StorageResult<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {

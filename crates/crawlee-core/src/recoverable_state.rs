@@ -1,19 +1,16 @@
 //! [`RecoverableState`]: state that survives a restart or a migration, saved to a key-value store
 //! on every [`Event::PersistState`](crate::events::Event::PersistState). It is the counterpart
-//! of `RecoverableState` in Crawlee for JS.
+//! of `RecoverableState` in Crawlee for JS, with the same options
+//! ([`RecoverableStateOptions`]).
 //!
 //! Unlike in JS, a record equal to the one last saved (or restored) is not written again.
-//!
-//! The state itself lives in a type implementing [`PersistedState`], which decides what the record
-//! looks like. For plain serde types, [`SerdeState`] does that. The statistics and the session
-//! pool implement it themselves, so their records keep the exact shape Crawlee for JS writes.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
@@ -25,80 +22,137 @@ use crate::services::Services;
 use crate::storage::backend::StorageIdentifier;
 use crate::storage::key_value_store::KeyValueStore;
 
-/// Why a saved record could not be restored.
+/// Why a state could not be converted.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The time limit of one load or save of the state, by default (`persistenceTimeoutMillis`).
 const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// State a [`RecoverableState`] can save and restore. Implementations use interior mutability:
-/// the state is shared between whoever updates it and the persistence listener.
-pub trait PersistedState: Send + Sync + 'static {
-    /// The record to save, as JSON.
-    fn to_record(&self) -> Value;
-    /// Replaces the state with a saved record. An error leaves the state as it was and fails
-    /// [`RecoverableState::initialize`] with a [`StateValidationError`].
-    fn restore(&self, record: Value) -> Result<(), BoxError>;
-    /// Back to the initial state.
-    fn reset(&self);
+/// Converts the state to the JSON record that is saved (`serialize`).
+pub type StateSerializer<T> = Arc<dyn Fn(&T) -> Result<Value, BoxError> + Send + Sync>;
+/// Converts a saved JSON record back to the state, and validates it (`deserialize`). An error
+/// fails [`RecoverableState::initialize`] with a [`StateValidationError`].
+pub type StateDeserializer<T> = Arc<dyn Fn(Value) -> Result<T, BoxError> + Send + Sync>;
 
-    /// The content type of a record that is not JSON (`contentType`): for state too large to be
-    /// serialized as one JSON value, or kept in another format. With one, the record is written
-    /// from [`to_bytes`](Self::to_bytes) and restored with [`restore_bytes`](Self::restore_bytes)
-    /// instead of [`to_record`](Self::to_record) and [`restore`](Self::restore). `None` (the
-    /// default): the record is JSON.
-    fn content_type(&self) -> Option<String> {
-        None
-    }
+/// Converts the state to the bytes of a record that is not JSON.
+pub type StateBytesSerializer<T> = Arc<dyn Fn(&T) -> Result<Bytes, BoxError> + Send + Sync>;
+/// Converts the bytes of a saved record that is not JSON back to the state.
+pub type StateBytesDeserializer<T> = Arc<dyn Fn(Bytes) -> Result<T, BoxError> + Send + Sync>;
 
-    /// The record of a state with a [`content_type`](Self::content_type).
-    fn to_bytes(&self) -> Bytes {
-        Bytes::from(serde_json::to_vec(&self.to_record()).unwrap_or_default())
-    }
+/// The conversions of a state saved as a record that is not JSON (`contentType` with `serialize`
+/// and `deserialize`, which it requires): for state too large to be serialized as one JSON value,
+/// or kept in another format.
+pub struct StateBytesCodec<T> {
+    pub content_type: String,
+    pub serialize: StateBytesSerializer<T>,
+    pub deserialize: StateBytesDeserializer<T>,
+}
 
-    /// Replaces the state with a saved record of a state with a
-    /// [`content_type`](Self::content_type).
-    fn restore_bytes(&self, record: &[u8]) -> Result<(), BoxError> {
-        self.restore(serde_json::from_slice(record)?)
+impl<T> Clone for StateBytesCodec<T> {
+    fn clone(&self) -> Self {
+        StateBytesCodec {
+            content_type: self.content_type.clone(),
+            serialize: self.serialize.clone(),
+            deserialize: self.deserialize.clone(),
+        }
     }
 }
 
-/// The [`PersistedState`] of an object that keeps its own [`RecoverableState`] (a session pool,
-/// statistics): it refers to the object weakly, so that the object and its state do not keep
-/// each other alive. Once the object is gone, there is nothing to save or restore.
-pub struct WeakState<S>(std::sync::Weak<S>);
+/// Options of a [`RecoverableState`] (`RecoverableStateOptions` in JS).
+pub struct RecoverableStateOptions<T> {
+    /// The key the state is saved under (`persistStateKey`).
+    pub persist_state_key: String,
+    /// Whether the state is saved and restored at all (`persistenceEnabled`, default `false`).
+    pub persistence_enabled: bool,
+    /// The store to save into (`keyValueStore`); the default store of the services when `None`.
+    pub key_value_store: Option<KeyValueStore>,
+    /// The time limit of one load or save (`persistenceTimeoutMillis`, 60 s).
+    pub persistence_timeout: Duration,
+    /// The state without a saved record, and the one [`reset`](RecoverableState::reset) restores
+    /// (`defaultState`).
+    pub default_state: Arc<dyn Fn() -> T + Send + Sync>,
+    /// The record of the state (`serialize`); its serde JSON when `None`.
+    pub serialize: Option<StateSerializer<T>>,
+    /// The state of a record (`deserialize`); serde from the JSON when `None`.
+    pub deserialize: Option<StateDeserializer<T>>,
+    /// Saves the state as a record of this content type, with its own conversions, instead of
+    /// JSON (`contentType`).
+    pub content_type: Option<StateBytesCodec<T>>,
+}
 
-impl<S> WeakState<S> {
-    pub fn new(state: &Arc<S>) -> Self {
-        WeakState(Arc::downgrade(state))
+impl<T> Clone for RecoverableStateOptions<T> {
+    fn clone(&self) -> Self {
+        RecoverableStateOptions {
+            persist_state_key: self.persist_state_key.clone(),
+            persistence_enabled: self.persistence_enabled,
+            key_value_store: self.key_value_store.clone(),
+            persistence_timeout: self.persistence_timeout,
+            default_state: self.default_state.clone(),
+            serialize: self.serialize.clone(),
+            deserialize: self.deserialize.clone(),
+            content_type: self.content_type.clone(),
+        }
     }
 }
 
-impl<S: PersistedState> PersistedState for WeakState<S> {
-    fn to_record(&self) -> Value {
-        self.0.upgrade().map(|state| state.to_record()).unwrap_or(Value::Null)
-    }
-
-    fn restore(&self, record: Value) -> Result<(), BoxError> {
-        self.0.upgrade().map_or(Ok(()), |state| state.restore(record))
-    }
-
-    fn reset(&self) {
-        if let Some(state) = self.0.upgrade() {
-            state.reset();
+impl<T> RecoverableStateOptions<T> {
+    /// Options with the defaults of JS: persistence off, the default store, JSON records.
+    pub fn new(persist_state_key: impl Into<String>, default_state: impl Fn() -> T + Send + Sync + 'static) -> Self {
+        RecoverableStateOptions {
+            persist_state_key: persist_state_key.into(),
+            persistence_enabled: false,
+            key_value_store: None,
+            persistence_timeout: PERSISTENCE_TIMEOUT,
+            default_state: Arc::new(default_state),
+            serialize: None,
+            deserialize: None,
+            content_type: None,
         }
     }
 
-    fn content_type(&self) -> Option<String> {
-        self.0.upgrade().and_then(|state| state.content_type())
+    /// See [`persistence_enabled`](Self::persistence_enabled).
+    pub fn persistence_enabled(mut self, enabled: bool) -> Self {
+        self.persistence_enabled = enabled;
+        self
     }
 
-    fn to_bytes(&self) -> Bytes {
-        self.0.upgrade().map(|state| state.to_bytes()).unwrap_or_default()
+    /// See [`key_value_store`](Self::key_value_store).
+    pub fn key_value_store(mut self, store: KeyValueStore) -> Self {
+        self.key_value_store = Some(store);
+        self
     }
 
-    fn restore_bytes(&self, record: &[u8]) -> Result<(), BoxError> {
-        self.0.upgrade().map_or(Ok(()), |state| state.restore_bytes(record))
+    /// See [`persistence_timeout`](Self::persistence_timeout).
+    pub fn persistence_timeout(mut self, timeout: Duration) -> Self {
+        self.persistence_timeout = timeout;
+        self
+    }
+
+    /// See [`serialize`](Self::serialize).
+    pub fn serialize(mut self, serialize: impl Fn(&T) -> Result<Value, BoxError> + Send + Sync + 'static) -> Self {
+        self.serialize = Some(Arc::new(serialize));
+        self
+    }
+
+    /// See [`deserialize`](Self::deserialize).
+    pub fn deserialize(mut self, deserialize: impl Fn(Value) -> Result<T, BoxError> + Send + Sync + 'static) -> Self {
+        self.deserialize = Some(Arc::new(deserialize));
+        self
+    }
+
+    /// See [`content_type`](Self::content_type).
+    pub fn content_type(
+        mut self,
+        content_type: impl Into<String>,
+        serialize: impl Fn(&T) -> Result<Bytes, BoxError> + Send + Sync + 'static,
+        deserialize: impl Fn(Bytes) -> Result<T, BoxError> + Send + Sync + 'static,
+    ) -> Self {
+        self.content_type = Some(StateBytesCodec {
+            content_type: content_type.into(),
+            serialize: Arc::new(serialize),
+            deserialize: Arc::new(deserialize),
+        });
+        self
     }
 }
 
@@ -109,141 +163,168 @@ enum Record {
     Bytes(Bytes),
 }
 
-/// A [`PersistedState`] for any serde type: the record is the value's JSON.
-pub struct SerdeState<T> {
-    value: Mutex<T>,
-    default: Box<dyn Fn() -> T + Send + Sync>,
+/// How the state becomes a record and back.
+enum Codec<T> {
+    Json { serialize: StateSerializer<T>, deserialize: StateDeserializer<T> },
+    Bytes(StateBytesCodec<T>),
 }
 
-impl<T> SerdeState<T> {
-    pub fn new(default: impl Fn() -> T + Send + Sync + 'static) -> Self {
-        SerdeState { value: Mutex::new(default()), default: Box::new(default) }
-    }
-
-    /// Locks the value for reading or changing it. Keep the guard short-lived; it blocks
-    /// persisting the value too.
-    pub fn lock(&self) -> MutexGuard<'_, T> {
-        self.value.lock()
-    }
-}
-
-impl<T: Serialize + DeserializeOwned + Send + 'static> PersistedState for SerdeState<T> {
-    fn to_record(&self) -> Value {
-        serde_json::to_value(&*self.value.lock()).unwrap_or(Value::Null)
-    }
-
-    fn restore(&self, record: Value) -> Result<(), BoxError> {
-        *self.value.lock() = serde_json::from_value(record)?;
-        Ok(())
-    }
-
-    fn reset(&self) {
-        *self.value.lock() = (self.default)();
-    }
-}
-
-struct Inner<S> {
+struct Inner<T> {
     key: String,
     persistence_enabled: bool,
-    state: Arc<S>,
+    /// `None` until [`initialize`](RecoverableState::initialize) or
+    /// [`reset`](RecoverableState::reset) establishes it; before that it is not saved, as in JS.
+    value: Mutex<Option<T>>,
+    default_state: Arc<dyn Fn() -> T + Send + Sync>,
+    codec: Codec<T>,
     services: Services,
-    store_identifier: StorageIdentifier,
     store: OnceCell<KeyValueStore>,
     listener: Mutex<Option<ListenerId>>,
     initialized: AtomicBool,
-    /// Whether [`initialize`](RecoverableState::initialize) or [`reset`](RecoverableState::reset)
-    /// established the state; before that it is not saved, as in JS (where it is `null`).
-    established: AtomicBool,
     loaded: AtomicBool,
     /// The record last saved or restored, which a save leaves alone when the state still gives it.
     /// Its lock also keeps saves from overtaking each other.
     saved: tokio::sync::Mutex<Option<Record>>,
     /// The time limit of one load or save (`persistenceTimeoutMillis`).
-    timeout: Mutex<Duration>,
+    timeout: Duration,
 }
 
-/// State saved under `key` in a key-value store (the default one unless set otherwise).
-pub struct RecoverableState<S> {
-    inner: Arc<Inner<S>>,
+/// State saved under a key in a key-value store, on the `PersistState` events of its services.
+pub struct RecoverableState<T> {
+    inner: Arc<Inner<T>>,
 }
 
-impl<S> Clone for RecoverableState<S> {
+impl<T> Clone for RecoverableState<T> {
     fn clone(&self) -> Self {
         RecoverableState { inner: self.inner.clone() }
     }
 }
 
-impl<S> std::fmt::Debug for RecoverableState<S> {
+impl<T> std::fmt::Debug for RecoverableState<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RecoverableState").field("key", &self.inner.key).finish_non_exhaustive()
     }
 }
 
-impl<S: PersistedState> RecoverableState<S> {
-    /// With `persistence_enabled: false`, the state is never saved or loaded, only kept in memory.
-    pub fn new(services: &Services, key: impl Into<String>, state: Arc<S>, persistence_enabled: bool) -> Self {
-        Self::in_store(services, StorageIdentifier::Default, key, state, persistence_enabled)
+impl<T: Send + 'static> RecoverableState<T> {
+    /// A state saved through `services`: their event manager, and their default key-value store
+    /// unless the options name another. The conversions not given are serde's, to and from JSON.
+    pub fn new(services: &Services, options: RecoverableStateOptions<T>) -> Self
+    where
+        T: Serialize + DeserializeOwned,
+    {
+        let serialize = options.serialize.clone().unwrap_or_else(|| {
+            Arc::new(|state: &T| serde_json::to_value(state).map_err(BoxError::from)) as StateSerializer<T>
+        });
+        let deserialize = options.deserialize.clone().unwrap_or_else(|| {
+            Arc::new(|record: Value| serde_json::from_value(record).map_err(BoxError::from)) as StateDeserializer<T>
+        });
+        Self::with_codec(services, options, serialize, deserialize)
     }
 
-    /// Like [`new`](Self::new), saving to the key-value store `store` instead of the default one.
-    pub fn in_store(
+    /// [`new`](Self::new) for a state without serde: `serialize` and `deserialize` are required,
+    /// unless a [`content_type`](RecoverableStateOptions::content_type) codec replaces them.
+    ///
+    /// # Panics
+    ///
+    /// If neither the JSON conversions nor a content-type codec are given.
+    pub fn with_conversions(services: &Services, options: RecoverableStateOptions<T>) -> Self {
+        let missing = || -> ! {
+            panic!(
+                "The state persisted under key '{}' needs both 'serialize' and 'deserialize', or a 'contentType' \
+                 with its own.",
+                options.persist_state_key
+            )
+        };
+        let (serialize, deserialize) = match (&options.serialize, &options.deserialize, &options.content_type) {
+            (Some(serialize), Some(deserialize), _) => (serialize.clone(), deserialize.clone()),
+            (_, _, Some(_)) => (
+                Arc::new(|_: &T| Ok(Value::Null)) as StateSerializer<T>,
+                Arc::new(|_: Value| Err::<T, BoxError>("unused".into())) as StateDeserializer<T>,
+            ),
+            _ => missing(),
+        };
+        Self::with_codec(services, options, serialize, deserialize)
+    }
+
+    fn with_codec(
         services: &Services,
-        store: StorageIdentifier,
-        key: impl Into<String>,
-        state: Arc<S>,
-        persistence_enabled: bool,
+        options: RecoverableStateOptions<T>,
+        serialize: StateSerializer<T>,
+        deserialize: StateDeserializer<T>,
     ) -> Self {
+        let codec = match options.content_type {
+            Some(bytes) => Codec::Bytes(bytes),
+            None => Codec::Json { serialize, deserialize },
+        };
+        let store = OnceCell::new();
+        if let Some(given) = options.key_value_store {
+            let _ = store.set(given);
+        }
         RecoverableState {
             inner: Arc::new(Inner {
-                key: key.into(),
-                persistence_enabled,
-                state,
+                key: options.persist_state_key,
+                persistence_enabled: options.persistence_enabled,
+                value: Mutex::new(None),
+                default_state: options.default_state,
+                codec,
                 services: services.clone(),
-                store_identifier: store,
-                store: OnceCell::new(),
+                store,
                 listener: Mutex::new(None),
                 initialized: AtomicBool::new(false),
-                established: AtomicBool::new(false),
                 loaded: AtomicBool::new(false),
                 saved: tokio::sync::Mutex::new(None),
-                timeout: Mutex::new(PERSISTENCE_TIMEOUT),
+                timeout: options.persistence_timeout,
             }),
         }
     }
 
-    /// The time limit of one load or save of the state (`persistenceTimeoutMillis`, 60 s).
-    pub fn with_persistence_timeout(self, timeout: Duration) -> Self {
-        *self.inner.timeout.lock() = timeout;
-        self
-    }
-
-    fn timeout(&self) -> Duration {
-        *self.inner.timeout.lock()
-    }
-
-    /// The state's record now.
-    fn current_record(&self) -> Record {
-        let state = &self.inner.state;
-        if state.content_type().is_some() { Record::Bytes(state.to_bytes()) } else { Record::Json(state.to_record()) }
-    }
-
-    pub fn key(&self) -> &str {
+    pub fn persist_state_key(&self) -> &str {
         &self.inner.key
     }
 
-    pub fn state(&self) -> &Arc<S> {
-        &self.inner.state
+    /// The state, locked (`currentValue`). Keep the guard short-lived: it blocks saving the state.
+    ///
+    /// # Panics
+    ///
+    /// Before [`initialize`](Self::initialize) or [`reset`](Self::reset) established the state, as
+    /// JS throws.
+    pub fn current_value(&self) -> MappedMutexGuard<'_, T> {
+        MutexGuard::map(self.inner.value.lock(), |value| {
+            value.as_mut().expect("Recoverable state has not yet been loaded - call initialize() or reset() first")
+        })
     }
 
+    /// The record of the state now; `None` before it is established.
+    fn current_record(&self) -> Result<Option<Record>, BoxError> {
+        let value = self.inner.value.lock();
+        let Some(value) = value.as_ref() else { return Ok(None) };
+        Ok(Some(match &self.inner.codec {
+            Codec::Json { serialize, .. } => Record::Json(serialize(value)?),
+            Codec::Bytes(codec) => Record::Bytes((codec.serialize)(value)?),
+        }))
+    }
+
+    /// The store, opened on first use: the default one of the services, unless one was given.
     async fn store(&self) -> StorageResult<&KeyValueStore> {
         let inner = &self.inner;
-        inner.store.get_or_try_init(|| inner.services.open_key_value_store(&inner.store_identifier)).await
+        inner.store.get_or_try_init(|| inner.services.open_key_value_store(&StorageIdentifier::Default)).await
     }
 
-    /// Loads the saved record (once), then starts saving on every `PersistState` event.
+    /// Establishes the state, loads the saved record (once), then saves the state on every
+    /// `PersistState` event. A state established by [`reset`](Self::reset) beforehand is kept
+    /// when there is no record.
     pub async fn initialize(&self) -> StorageResult<()> {
-        self.inner.established.store(true, Ordering::Release);
-        if self.inner.initialized.swap(true, Ordering::AcqRel) || !self.inner.persistence_enabled {
+        if self.inner.initialized.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        {
+            let mut value = self.inner.value.lock();
+            if value.is_none() {
+                *value = Some((self.inner.default_state)());
+            }
+        }
+        if !self.inner.persistence_enabled {
             return Ok(());
         }
         let store = self.store().await?;
@@ -252,28 +333,32 @@ impl<S: PersistedState> RecoverableState<S> {
         // initial state over the record before it is read.
         let mut invalid = None;
         if !self.inner.loaded.swap(true, Ordering::AcqRel) {
-            let state = &self.inner.state;
-            let record = if state.content_type().is_some() {
-                // The record is whatever `to_bytes` wrote; it is handed back as it is.
-                tokio::time::timeout(self.timeout(), store.get_record(&self.inner.key))
+            let record = match &self.inner.codec {
+                // The record is whatever `serialize` wrote; it is handed back as it is.
+                Codec::Bytes(_) => tokio::time::timeout(self.inner.timeout, store.get_record(&self.inner.key))
                     .await
                     .map_err(|_| self.timeout_error("Loading"))??
-                    .map(|record| Record::Bytes(record.value))
-            } else {
-                tokio::time::timeout(self.timeout(), store.get_value::<Value>(&self.inner.key))
-                    .await
-                    .map_err(|_| self.timeout_error("Loading"))??
-                    .filter(|record| !record.is_null())
-                    .map(Record::Json)
+                    .map(|record| Record::Bytes(record.value)),
+                Codec::Json { .. } => {
+                    tokio::time::timeout(self.inner.timeout, store.get_value::<Value>(&self.inner.key))
+                        .await
+                        .map_err(|_| self.timeout_error("Loading"))??
+                        .filter(|record| !record.is_null())
+                        .map(Record::Json)
+                }
             };
             match record {
                 Some(record) => {
-                    let restored = match &record {
-                        Record::Json(value) => state.restore(value.clone()),
-                        Record::Bytes(bytes) => state.restore_bytes(bytes),
+                    let restored = match (&self.inner.codec, &record) {
+                        (Codec::Json { deserialize, .. }, Record::Json(value)) => deserialize(value.clone()),
+                        (Codec::Bytes(codec), Record::Bytes(bytes)) => (codec.deserialize)(bytes.clone()),
+                        _ => unreachable!("the record is read as the codec writes it"),
                     };
                     match restored {
-                        Ok(()) => *self.inner.saved.lock().await = Some(record),
+                        Ok(state) => {
+                            *self.inner.value.lock() = Some(state);
+                            *self.inner.saved.lock().await = Some(record);
+                        }
                         Err(source) => {
                             invalid = Some(StateValidationError { persist_state_key: self.inner.key.clone(), source })
                         }
@@ -281,7 +366,10 @@ impl<S: PersistedState> RecoverableState<S> {
                 }
                 // Without a record the state starts as it is, which a run would restore to as well:
                 // it is written once it changes.
-                None => *self.inner.saved.lock().await = Some(self.current_record()),
+                None => {
+                    let current = self.current_record().map_err(|err| self.serialize_error(err))?;
+                    *self.inner.saved.lock().await = current;
+                }
             }
         }
 
@@ -299,7 +387,8 @@ impl<S: PersistedState> RecoverableState<S> {
         }
     }
 
-    /// Stops saving on events and saves one last time.
+    /// Stops saving on events and saves one last time, warning when that fails. The state is
+    /// kept, and [`initialize`](Self::initialize) starts saving it again.
     pub async fn teardown(&self) {
         self.inner.initialized.store(false, Ordering::Release);
         if let Some(id) = self.inner.listener.lock().take() {
@@ -308,10 +397,9 @@ impl<S: PersistedState> RecoverableState<S> {
         self.persist_quietly().await;
     }
 
-    /// Resets the state (not the saved record).
+    /// Resets the state to the default one (not the saved record).
     pub fn reset(&self) {
-        self.inner.state.reset();
-        self.inner.established.store(true, Ordering::Release);
+        *self.inner.value.lock() = Some((self.inner.default_state)());
     }
 
     /// Deletes the saved record. Fails while the state is being saved on events, which would
@@ -328,43 +416,52 @@ impl<S: PersistedState> RecoverableState<S> {
         if !self.inner.persistence_enabled {
             return Ok(());
         }
-        self.store().await?.delete_value(&self.inner.key).await?;
+        let store = self.store().await?;
+        tokio::time::timeout(self.inner.timeout, store.delete_value(&self.inner.key))
+            .await
+            .map_err(|_| self.timeout_error("Clearing"))??;
         *self.inner.saved.lock().await = None;
         Ok(())
     }
 
-    /// Saves the state now, unless the record would be the one last saved or restored (or, without
-    /// a record, the initial state). Before [`initialize`](Self::initialize) or
-    /// [`reset`](Self::reset), there is no state to save yet, as in JS.
-    pub async fn persist(&self) -> StorageResult<()> {
-        if !self.inner.persistence_enabled || !self.inner.established.load(Ordering::Acquire) {
+    /// Saves the state now (`persistState`), unless the record would be the one last saved or
+    /// restored (or, without a record, the initial state). Before [`initialize`](Self::initialize)
+    /// or [`reset`](Self::reset), there is no state to save yet, as in JS.
+    pub async fn persist_state(&self) -> StorageResult<()> {
+        if !self.inner.persistence_enabled || self.inner.value.lock().is_none() {
             return Ok(());
         }
         let store = self.store().await?;
         let mut saved = self.inner.saved.lock().await;
-        let record = self.current_record();
+        let Some(record) = self.current_record().map_err(|err| self.serialize_error(err))? else {
+            return Ok(());
+        };
         if saved.as_ref() == Some(&record) {
             return Ok(());
         }
         tracing::debug!(key = %self.inner.key, "Persisting state.");
         let write = async {
-            match &record {
-                Record::Json(value) => store.set_value(&self.inner.key, value).await,
-                Record::Bytes(bytes) => {
-                    let content_type = self.inner.state.content_type();
-                    store.set_bytes(&self.inner.key, bytes.clone(), content_type.as_deref()).await
+            match (&record, &self.inner.codec) {
+                (Record::Bytes(bytes), Codec::Bytes(codec)) => {
+                    store.set_bytes(&self.inner.key, bytes.clone(), Some(&codec.content_type)).await
                 }
+                (Record::Json(value), _) => store.set_value(&self.inner.key, value).await,
+                (Record::Bytes(_), _) => unreachable!("bytes come from a bytes codec"),
             }
         };
-        tokio::time::timeout(self.timeout(), write).await.map_err(|_| self.timeout_error("Persisting"))??;
+        tokio::time::timeout(self.inner.timeout, write).await.map_err(|_| self.timeout_error("Persisting"))??;
         *saved = Some(record);
         Ok(())
     }
 
     async fn persist_quietly(&self) {
-        if let Err(err) = self.persist().await {
-            tracing::warn!(key = %self.inner.key, "Failed to persist the state: {err}");
+        if let Err(err) = self.persist_state().await {
+            tracing::warn!("Failed to persist the state under key '{}': {err}", self.inner.key);
         }
+    }
+
+    fn serialize_error(&self, err: BoxError) -> StorageError {
+        StorageError::Backend(format!("Serializing the state under key '{}' failed: {err}", self.inner.key).into())
     }
 
     fn timeout_error(&self, action: &str) -> StorageError {
@@ -372,7 +469,7 @@ impl<S: PersistedState> RecoverableState<S> {
             format!(
                 "{action} the state under key '{}' timed out after {} seconds",
                 self.inner.key,
-                self.timeout().as_secs_f64()
+                self.inner.timeout.as_secs_f64()
             )
             .into(),
         )
@@ -393,9 +490,12 @@ mod tests {
     #[tokio::test]
     async fn saves_on_events_and_restores() {
         let services = Services::in_memory();
-        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
         state.initialize().await.unwrap();
-        state.state().lock().count = 5;
+        state.current_value().count = 5;
 
         services.events.emit(crate::events::Event::PersistState { is_migrating: false });
         services.events.wait_for_all_listeners_to_complete().await;
@@ -403,12 +503,15 @@ mod tests {
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
 
         // A second instance, as after a restart, picks the record up.
-        let restored = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+        let restored = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
         restored.initialize().await.unwrap();
-        assert_eq!(restored.state().lock().count, 5);
+        assert_eq!(restored.current_value().count, 5);
 
         assert!(state.reset_store().await.is_err(), "still listening");
-        state.state().lock().count = 6;
+        state.current_value().count = 6;
         state.teardown().await;
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 6 }));
         state.reset_store().await.unwrap();
@@ -422,14 +525,16 @@ mod tests {
         let services = Services::in_memory();
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         store.set_value("COUNTER", &Counter { count: 5 }).await.unwrap();
-        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
-        state.state().lock().count = 1;
-        state.persist().await.unwrap();
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
+        state.persist_state().await.unwrap();
         state.teardown().await;
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
 
         state.reset();
-        state.persist().await.unwrap();
+        state.persist_state().await.unwrap();
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 0 }));
     }
 
@@ -480,11 +585,14 @@ mod tests {
         store.set_value("COUNTER", &Counter { count: 5 }).await.unwrap();
 
         let racing = Arc::new(EventDuringRead { inner: store.backend().clone(), events: services.events.clone() });
-        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
         state.inner.store.set(KeyValueStore::from_backend("test", None, racing)).unwrap();
         state.initialize().await.unwrap();
 
-        assert_eq!(state.state().lock().count, 5);
+        assert_eq!(state.current_value().count, 5);
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
     }
 
@@ -494,7 +602,10 @@ mod tests {
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         store.set_value("COUNTER", &serde_json::json!({ "count": "five" })).await.unwrap();
 
-        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
         let err = state.initialize().await.unwrap_err();
         assert!(
             matches!(&err, StorageError::StateValidation(invalid) if invalid.persist_state_key == "COUNTER"),
@@ -503,54 +614,86 @@ mod tests {
         assert!(err.to_string().starts_with("State persisted under key 'COUNTER' failed validation"), "{err}");
 
         // Left running on the default state, saving it like any other.
-        assert_eq!(state.state().lock().count, 0);
+        assert_eq!(state.current_value().count, 0);
         assert_eq!(services.events.listener_count(EventKind::PersistState), 1);
         state.initialize().await.unwrap();
     }
 
     /// Lines of text, saved as `text/csv` rather than JSON.
-    #[derive(Default)]
-    struct Lines(Mutex<Vec<String>>);
-
-    impl PersistedState for Lines {
-        fn to_record(&self) -> Value {
-            unreachable!("saved as CSV")
-        }
-        fn restore(&self, _record: Value) -> Result<(), BoxError> {
-            unreachable!("saved as CSV")
-        }
-        fn reset(&self) {
-            self.0.lock().clear();
-        }
-        fn content_type(&self) -> Option<String> {
-            Some("text/csv".to_owned())
-        }
-        fn to_bytes(&self) -> Bytes {
-            Bytes::from(self.0.lock().join("\n"))
-        }
-        fn restore_bytes(&self, record: &[u8]) -> Result<(), BoxError> {
-            let text = std::str::from_utf8(record)?;
-            *self.0.lock() = text.lines().map(str::to_owned).collect();
-            Ok(())
-        }
+    fn lines(services: &Services) -> RecoverableState<Vec<String>> {
+        RecoverableState::new(
+            services,
+            RecoverableStateOptions::new("LINES", Vec::new).persistence_enabled(true).content_type(
+                "text/csv",
+                |lines: &Vec<String>| Ok(Bytes::from(lines.join("\n"))),
+                |record: Bytes| Ok(std::str::from_utf8(&record)?.lines().map(str::to_owned).collect()),
+            ),
+        )
     }
 
     #[tokio::test]
     async fn a_state_with_a_content_type_is_saved_and_restored_as_its_bytes() {
         let services = Services::in_memory();
-        let state = RecoverableState::new(&services, "LINES", Arc::new(Lines::default()), true);
+        let state = lines(&services);
         state.initialize().await.unwrap();
-        state.state().0.lock().extend(["a,1".to_owned(), "b,2".to_owned()]);
-        state.persist().await.unwrap();
+        state.current_value().extend(["a,1".to_owned(), "b,2".to_owned()]);
+        state.persist_state().await.unwrap();
 
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         let record = store.get_record("LINES").await.unwrap().unwrap();
         assert_eq!(record.value, Bytes::from_static(b"a,1\nb,2"));
         assert_eq!(record.content_type.as_deref(), Some("text/csv"));
 
-        let restored = RecoverableState::new(&services, "LINES", Arc::new(Lines::default()), true);
+        let restored = lines(&services);
         restored.initialize().await.unwrap();
-        assert_eq!(*restored.state().0.lock(), ["a,1", "b,2"]);
+        assert_eq!(*restored.current_value(), ["a,1", "b,2"]);
+    }
+
+    /// Custom conversions, as JS's `serialize` and `deserialize`: here, a record of the count as
+    /// a string, which is validated on the way back; a value saved into a store given in the
+    /// options.
+    #[tokio::test]
+    async fn custom_conversions_and_an_opened_store() {
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Name("named".into())).await.unwrap();
+        let options = || {
+            RecoverableStateOptions::new("COUNTER", Counter::default)
+                .persistence_enabled(true)
+                .key_value_store(store.clone())
+                .serialize(|counter: &Counter| Ok(Value::String(counter.count.to_string())))
+                .deserialize(|record: Value| {
+                    let count = record.as_str().ok_or("not a string")?.parse()?;
+                    Ok(Counter { count })
+                })
+        };
+        let state = RecoverableState::new(&services, options());
+        state.initialize().await.unwrap();
+        state.current_value().count = 7;
+        state.teardown().await;
+        assert_eq!(store.get_value::<Value>("COUNTER").await.unwrap(), Some(Value::String("7".into())));
+
+        let restored = RecoverableState::new(&services, options());
+        restored.initialize().await.unwrap();
+        assert_eq!(restored.current_value().count, 7);
+
+        store.set_value("COUNTER", &"seven").await.unwrap();
+        let invalid = RecoverableState::new(&services, options());
+        let err = invalid.initialize().await.unwrap_err();
+        assert!(matches!(err, StorageError::StateValidation(_)), "{err}");
+        assert_eq!(invalid.current_value().count, 0);
+        invalid.teardown().await;
+    }
+
+    /// A state established by `reset()` before `initialize()` is kept when there is no record,
+    /// as in JS.
+    #[tokio::test]
+    async fn a_reset_state_survives_a_missing_record() {
+        let services = Services::in_memory();
+        let state = RecoverableState::new(&services, RecoverableStateOptions::new("C", Counter::default));
+        state.reset();
+        state.current_value().count = 3;
+        state.initialize().await.unwrap();
+        assert_eq!(state.current_value().count, 3);
     }
 
     /// A key-value store whose writes never finish.
@@ -590,8 +733,12 @@ mod tests {
     #[tokio::test]
     async fn saving_has_a_configurable_time_limit() {
         let services = Services::in_memory();
-        let state = RecoverableState::new(&services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true)
-            .with_persistence_timeout(Duration::from_millis(50));
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default)
+                .persistence_enabled(true)
+                .persistence_timeout(Duration::from_millis(50)),
+        );
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         state
             .inner
@@ -599,8 +746,8 @@ mod tests {
             .set(KeyValueStore::from_backend("test", None, Arc::new(Stuck(store.backend().clone()))))
             .unwrap();
         state.initialize().await.unwrap();
-        state.state().lock().count = 1;
-        let err = state.persist().await.unwrap_err();
+        state.current_value().count = 1;
+        let err = state.persist_state().await.unwrap_err();
         assert!(err.to_string().contains("timed out after 0.05 seconds"), "{err}");
     }
 
@@ -643,8 +790,11 @@ mod tests {
     }
 
     /// A state saving into a [`CountingWrites`] store over the default one.
-    async fn counted_state(services: &Services) -> (RecoverableState<SerdeState<Counter>>, Arc<CountingWrites>) {
-        let state = RecoverableState::new(services, "COUNTER", Arc::new(SerdeState::new(Counter::default)), true);
+    async fn counted_state(services: &Services) -> (RecoverableState<Counter>, Arc<CountingWrites>) {
+        let state = RecoverableState::new(
+            services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         let counting = Arc::new(CountingWrites { inner: store.backend().clone(), writes: Default::default() });
         state.inner.store.set(KeyValueStore::from_backend("test", None, counting.clone())).unwrap();
@@ -658,19 +808,19 @@ mod tests {
         state.initialize().await.unwrap();
         let writes = || counting.writes.load(Ordering::SeqCst);
 
-        state.persist().await.unwrap();
+        state.persist_state().await.unwrap();
         assert_eq!(writes(), 0, "the initial state, which a missing record restores to");
-        state.state().lock().count = 5;
-        state.persist().await.unwrap();
+        state.current_value().count = 5;
+        state.persist_state().await.unwrap();
         assert_eq!(writes(), 1, "the first change writes the record");
         for _ in 0..3 {
             services.events.emit(crate::events::Event::PersistState { is_migrating: false });
             services.events.wait_for_all_listeners_to_complete().await;
         }
-        state.persist().await.unwrap();
+        state.persist_state().await.unwrap();
         assert_eq!(writes(), 1, "nothing changed since");
 
-        state.state().lock().count = 1;
+        state.current_value().count = 1;
         services.events.emit(crate::events::Event::PersistState { is_migrating: false });
         services.events.wait_for_all_listeners_to_complete().await;
         assert_eq!(writes(), 2);
@@ -680,25 +830,28 @@ mod tests {
         // A restored record counts as saved.
         let (restored, counting) = counted_state(&services).await;
         restored.initialize().await.unwrap();
-        assert_eq!(restored.state().lock().count, 1);
-        restored.persist().await.unwrap();
+        assert_eq!(restored.current_value().count, 1);
+        restored.persist_state().await.unwrap();
         assert_eq!(counting.writes.load(Ordering::SeqCst), 0);
-        restored.state().lock().count = 2;
+        restored.current_value().count = 2;
         restored.teardown().await;
         assert_eq!(counting.writes.load(Ordering::SeqCst), 1);
 
         // Once its record is deleted, the state is saved again.
         restored.reset_store().await.unwrap();
-        restored.persist().await.unwrap();
+        restored.persist_state().await.unwrap();
         assert_eq!(counting.writes.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
     async fn disabled_persistence_stays_in_memory() {
         let services = Services::in_memory();
-        let state = RecoverableState::new(&services, "X", Arc::new(SerdeState::new(Counter::default)), false);
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("X", Counter::default).persistence_enabled(false),
+        );
         state.initialize().await.unwrap();
-        state.state().lock().count = 1;
+        state.current_value().count = 1;
         state.teardown().await;
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         assert!(!store.record_exists("X").await.unwrap());

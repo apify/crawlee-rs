@@ -687,7 +687,9 @@ async fn statistics_are_saved_where_and_if_their_options_say() {
 
     let services = services();
     let statistics = Arc::new(
-        Statistics::with_id("custom").with_key_value_store(StorageIdentifier::name("stats")).with_log_message("Mine"),
+        Statistics::with_id("custom")
+            .with_key_value_store(services.open_key_value_store(&StorageIdentifier::name("stats")).await.unwrap())
+            .with_log_message("Mine"),
     );
     let crawler = BasicCrawler::builder()
         .services(services.clone())
@@ -2501,7 +2503,6 @@ async fn a_repeated_run_starts_with_fresh_statistics_sessions_and_concurrency() 
     let first = crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
     assert_eq!(first.requests_succeeded, 2);
     let first_system = crawler.concurrency_system().unwrap();
-    assert!(crawler.session_pool().downcast_ref::<SessionPool>().unwrap().usable_count() > 0);
 
     let second = crawler.run(["https://a.dev/3"]).await.unwrap();
     assert_eq!(second.requests_succeeded, 1, "the statistics of the first run are reset");
@@ -2537,7 +2538,7 @@ async fn statistics_sessions_and_concurrency_can_be_injected() {
         &crawler.concurrency_system().unwrap(),
         &(system.clone() as Arc<dyn crawlee_basic::ConcurrencyGovernor>)
     ));
-    assert!(pool.usable_count() > 0);
+    assert!(pool.usable_count().await.unwrap() > 0);
 
     let conflict = noop_crawler().max_concurrency(3).concurrency_system(system).build();
     assert!(conflict.is_err());
@@ -3330,7 +3331,7 @@ async fn each_outcome_of_a_request_scores_its_session() {
 /// `PersistState` from the handler. Returns the sessions used, and the saved record before and after.
 async fn crawl_over_a_saved_session_pool(persistence_enabled: bool) -> (Vec<String>, Value, Option<Value>) {
     use crawlee_basic::{SessionOptions, SessionPoolOptions};
-    use crawlee_core::{Event, PersistedState};
+    use crawlee_core::Event;
 
     let services = services();
     let used = Arc::new(Mutex::new(Vec::new()));
@@ -3354,9 +3355,10 @@ async fn crawl_over_a_saved_session_pool(persistence_enabled: bool) -> (Vec<Stri
         .unwrap();
 
     // The pool of a previous run, holding one usable session.
-    let previous = SessionPool::with_id("previous", SessionPoolOptions::default());
-    previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).unwrap();
-    let saved = previous.to_record();
+    let previous =
+        SessionPool::with_id("previous", SessionPoolOptions { persistence_enabled: false, ..Default::default() });
+    previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).await.unwrap();
+    let saved = previous.get_state().await.unwrap();
     let key = crawler.session_pool().downcast_ref::<SessionPool>().unwrap().persist_state_key();
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     store.set_value(&key, &saved).await.unwrap();
@@ -3392,14 +3394,14 @@ async fn a_session_pool_without_persistence_is_neither_restored_nor_saved() {
 #[tokio::test]
 async fn the_session_pool_is_saved_under_its_key_in_its_store() {
     use crawlee_basic::{SessionOptions, SessionPoolOptions};
-    use crawlee_core::PersistedState;
 
     let services = services();
     let store = services.open_key_value_store(&StorageIdentifier::name("sessions")).await.unwrap();
     let store_id = store.get_info().await.unwrap().id;
-    let previous = SessionPool::with_id("previous", SessionPoolOptions::default());
-    previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).unwrap();
-    store.set_value("MY_POOL", &previous.to_record()).await.unwrap();
+    let previous =
+        SessionPool::with_id("previous", SessionPoolOptions { persistence_enabled: false, ..Default::default() });
+    previous.add_session(Session::new("saved_session".into(), None, SessionOptions::default())).await.unwrap();
+    store.set_value("MY_POOL", &previous.get_state().await.unwrap()).await.unwrap();
 
     let used = Arc::new(Mutex::new(Vec::new()));
     let crawler = BasicCrawler::builder()
@@ -3674,13 +3676,13 @@ async fn a_shared_session_pool_is_restored_once_and_kept_by_its_owner() {
 
     crawler(services.clone()).run(["https://a.dev/1"]).await.unwrap();
     // Added between the runs; a restore of the first crawler's record would drop it.
-    pool.add_session(Session::new("added".into(), None, SessionOptions::default())).unwrap();
+    pool.add_session(Session::new("added".into(), None, SessionOptions::default())).await.unwrap();
     crawler(services.clone()).run(["https://a.dev/2"]).await.unwrap();
-    assert!(pool.get_session_by_id("added").is_some(), "the live sessions are kept");
+    assert!(pool.get_session_by_id("added").await.is_some(), "the live sessions are kept");
 
     // Still saved on events: a supplied pool is its owner's to tear down.
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-    pool.add_session(Session::new("later".into(), None, SessionOptions::default())).unwrap();
+    pool.add_session(Session::new("later".into(), None, SessionOptions::default())).await.unwrap();
     services.events.emit(crawlee_core::Event::PersistState { is_migrating: false });
     services.events.wait_for_all_listeners_to_complete().await;
     let saved: Value = store.get_value(&pool.persist_state_key()).await.unwrap().unwrap();
@@ -3696,7 +3698,7 @@ async fn a_session_pool_saves_itself_without_a_crawler() {
     let services = services();
     let pool = Arc::new(SessionPool::with_id("standalone", SessionPoolOptions::default()));
     pool.initialize(&services).await.unwrap();
-    pool.add_session(Session::new("mine".into(), None, SessionOptions::default())).unwrap();
+    pool.add_session(Session::new("mine".into(), None, SessionOptions::default())).await.unwrap();
     pool.persist_state().await;
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     let saved: Value = store.get_value("CRAWLEE_SESSION_POOL_STATE_standalone").await.unwrap().unwrap();

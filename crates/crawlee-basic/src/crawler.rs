@@ -15,9 +15,9 @@ use crate::telemetry::{self, RequestSpan};
 use crawlee_core::storage::backend::{StorageBackend, StorageRef};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
 use crawlee_core::{
-    Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, PacingScope, PacingSignal,
-    PersistedState, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
-    SerdeState, Services, StatusLevel, StatusMessage, StorageIdentifier, StorageTransaction, StorageTransactionOptions,
+    AutoSavedValue, Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, PacingScope,
+    PacingSignal, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
+    Services, StatusLevel, StatusMessage, StorageIdentifier, StorageTransaction, StorageTransactionOptions,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -1154,7 +1154,7 @@ where
     pub async fn use_state<T>(
         &self,
         default: impl Fn() -> T + Send + Sync + 'static,
-    ) -> anyhow::Result<Arc<SerdeState<T>>>
+    ) -> anyhow::Result<Arc<AutoSavedValue<T>>>
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
@@ -1502,11 +1502,11 @@ where
             if inner.has_finished_before.load(Ordering::Acquire) {
                 // Only what the crawler built starts over; what was supplied keeps its state.
                 if let Some(statistics) = &inner.owned_statistics {
-                    PersistedState::reset(&**statistics);
+                    statistics.reset();
                     statistics.reset_store().await?;
                 }
                 if let Some(pool) = inner.session_pool.as_ref().filter(|_| inner.owns_session_pool) {
-                    PersistedState::reset(&**pool);
+                    pool.reset();
                     pool.reset_store().await?;
                 }
             }

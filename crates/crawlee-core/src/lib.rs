@@ -19,14 +19,14 @@ pub use crate::errors::{
     StorageError, StorageResult,
 };
 pub use crate::events::{Event, EventKind, EventManager, ExitOptions, StatusLevel, StatusMessage};
-pub use crate::recoverable_state::{PersistedState, RecoverableState, SerdeState, WeakState};
+pub use crate::recoverable_state::{RecoverableState, RecoverableStateOptions};
 pub use crate::request::{Request, RequestOptions, RequestState};
 pub use crate::services::Services;
 pub use crate::storage::backend::{StorageBackend, StorageIdentifier, StorageRef};
-pub use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetStats};
+pub use crate::storage::dataset::{Dataset, DatasetExportOptions, DatasetItems, DatasetStats};
 #[cfg(feature = "fs-storage")]
 pub use crate::storage::file_system::FileSystemStorageBackend;
-pub use crate::storage::key_value_store::{KeyValueStore, KeyValueStoreStats, RecordValue};
+pub use crate::storage::key_value_store::{AutoSavedValue, KeyValueStore, KeyValueStoreStats, RecordValue};
 pub use crate::storage::list_and_queue::RequestListAndQueue;
 pub use crate::storage::memory::MemoryStorageBackend;
 pub use crate::storage::request_list::{RequestList, RequestListOptions, RequestListSource, RequestListState};

@@ -21,14 +21,13 @@ use bytes::Bytes;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use super::backend::{RequestQueueOperationInfo, StorageIdentifier};
 use super::list_and_queue::RequestListAndQueue;
 use super::request_loader::{RequestLoader, RequestManagerTandem, RequestSourceStatus};
 use super::request_queue::{RequestManager, RequestsFromUrl, UrlListFetcher};
 use crate::errors::{StateValidationError, StorageError, StorageResult};
-use crate::recoverable_state::{BoxError, PersistedState, RecoverableState};
+use crate::recoverable_state::{BoxError, RecoverableState, RecoverableStateOptions};
 use crate::request::{CrawleeRequestData, Request, compute_unique_key};
 use crate::services::Services;
 
@@ -177,13 +176,10 @@ struct Position {
     moving: HashSet<String>,
 }
 
-/// The requests and the crawling position of a list: what its [`RecoverableState`] saves.
+/// The requests of a list, which its saved position refers to.
 struct ListState {
     requests: Vec<Request>,
     index: HashMap<String, usize>,
-    position: Mutex<Position>,
-    /// Where the list starts when no saved state is restored.
-    initial: Position,
 }
 
 impl ListState {
@@ -235,22 +231,6 @@ impl ListState {
         }
         retries.retain(|unique_key, _| in_progress.contains(unique_key));
         Ok(Position { next_index, in_progress, retries, moving: HashSet::new() })
-    }
-}
-
-impl PersistedState for ListState {
-    fn to_record(&self) -> Value {
-        serde_json::to_value(self.encode(&self.position.lock())).unwrap_or(Value::Null)
-    }
-
-    fn restore(&self, record: Value) -> Result<(), BoxError> {
-        let position = self.decode(serde_json::from_value(record)?)?;
-        *self.position.lock() = position;
-        Ok(())
-    }
-
-    fn reset(&self) {
-        *self.position.lock() = self.initial.clone();
     }
 }
 
@@ -319,7 +299,9 @@ fn ensure_unique_key_valid(unique_key: &str) -> StorageResult<()> {
 #[derive(Clone)]
 pub struct RequestList {
     services: Services,
-    state: RecoverableState<ListState>,
+    list: Arc<ListState>,
+    /// The crawling position, saved under the `persist_state_key`.
+    state: RecoverableState<Position>,
     /// Requests to serve again before the rest of the list: those in progress when the state was
     /// restored, and those reclaimed in a [`RequestListAndQueue`].
     requests_to_retry: Arc<Mutex<VecDeque<String>>>,
@@ -407,24 +389,29 @@ impl RequestList {
 
         let state_key = persist_state_key.clone().unwrap_or_else(|| STATE_PERSISTENCE_KEY.to_owned());
         let Loader { requests, index, .. } = loader;
-        let mut list_state =
-            ListState { requests, index, position: Mutex::new(Position::default()), initial: Position::default() };
-        if let Some(state) = state {
-            // The `state` option is checked as a saved state would be.
-            let initial = list_state
+        let list_state = Arc::new(ListState { requests, index });
+        // Where the list starts when no saved state is restored: the `state` option, checked as a
+        // saved state would be.
+        let initial = match state {
+            Some(state) => list_state
                 .decode(state)
-                .map_err(|source| StateValidationError { persist_state_key: state_key.clone(), source })?;
-            list_state.position = Mutex::new(initial.clone());
-            list_state.initial = initial;
-        }
-        let state = RecoverableState::new(services, state_key, Arc::new(list_state), persist_state_key.is_some());
+                .map_err(|source| StateValidationError { persist_state_key: state_key.clone(), source })?,
+            None => Position::default(),
+        };
+        let (encoding, decoding) = (list_state.clone(), list_state.clone());
+        let options = RecoverableStateOptions::new(state_key, move || initial.clone())
+            .persistence_enabled(persist_state_key.is_some())
+            .serialize(move |position: &Position| Ok(serde_json::to_value(encoding.encode(position))?))
+            .deserialize(move |record| decoding.decode(serde_json::from_value(record)?));
+        let state = RecoverableState::with_conversions(services, options);
         // Restores the saved position, and saves it on every `PersistState` event.
         state.initialize().await?;
         // The requests in progress were interrupted: they are crawled again.
-        let requests_to_retry = state.state().position.lock().in_progress.iter().cloned().collect();
+        let requests_to_retry = state.current_value().in_progress.iter().cloned().collect();
 
         let list = RequestList {
             services: services.clone(),
+            list: list_state,
             state,
             requests_to_retry: Arc::new(Mutex::new(requests_to_retry)),
             reclaimed: Arc::default(),
@@ -441,7 +428,7 @@ impl RequestList {
 
     /// Saves the requests once: the list does not change after that.
     async fn persist_requests(&self, key: &str) -> StorageResult<()> {
-        let serialized = serialize_requests(&self.state.state().requests)?;
+        let serialized = serialize_requests(&self.list.requests)?;
         let store = self.services.open_key_value_store(&StorageIdentifier::Default).await?;
         store.set_bytes(key, serialized, Some(CONTENT_TYPE_BINARY)).await?;
         self.are_requests_persisted.store(true, Ordering::Release);
@@ -461,7 +448,7 @@ impl RequestList {
                 "Cannot persist state. options.persistStateKey is not set.".into(),
             ));
         }
-        if let Err(err) = self.state.persist().await {
+        if let Err(err) = self.state.persist_state().await {
             tracing::error!("Attempted to persist state, but failed. {err}");
         }
         Ok(())
@@ -474,8 +461,7 @@ impl RequestList {
 
     /// The crawling position (`getState`).
     pub fn get_state(&self) -> RequestListState {
-        let list = self.state.state();
-        list.encode(&list.position.lock())
+        self.list.encode(&self.state.current_value())
     }
 
     /// The list in front of `manager` (by default, the default request queue), which keeps the
@@ -501,14 +487,14 @@ impl RequestList {
 
     /// Whether the list has a request with this unique key.
     pub(crate) fn contains(&self, unique_key: &str) -> bool {
-        self.state.state().index.contains_key(unique_key)
+        self.list.index.contains_key(unique_key)
     }
 
     /// Whether the list's request with this unique key was handled (or handed over to a queue).
     /// One being handed over is not handled yet.
     pub(crate) fn is_handled(&self, unique_key: &str) -> bool {
-        let list = self.state.state();
-        let position = list.position.lock();
+        let list = &self.list;
+        let position = self.state.current_value();
         list.index
             .get(unique_key)
             .is_some_and(|&index| index < position.next_index && !position.in_progress.contains(unique_key))
@@ -516,7 +502,7 @@ impl RequestList {
 
     /// Whether the request in progress with this unique key is the list's (and not the queue's).
     pub(crate) fn owns(&self, unique_key: &str) -> bool {
-        let position = self.state.state().position.lock();
+        let position = self.state.current_value();
         position.in_progress.contains(unique_key) && !position.moving.contains(unique_key)
     }
 
@@ -524,9 +510,9 @@ impl RequestList {
     /// to be served again (`Kept`); one a handler changed is to be handed to the queue
     /// (`Changed`), and [`finish_move`](Self::finish_move) called then.
     pub(crate) fn reclaim(&self, request: &Request, forefront: bool) -> Reclaimed {
-        let list = self.state.state();
+        let list = &self.list;
         let unique_key = &request.unique_key;
-        let mut position = list.position.lock();
+        let mut position = self.state.current_value();
         if !position.in_progress.contains(unique_key) || position.moving.contains(unique_key) {
             return Reclaimed::NotOwned;
         }
@@ -558,7 +544,7 @@ impl RequestList {
     /// the list serves it again.
     pub(crate) fn finish_move(&self, request: &Request, added: bool) {
         let unique_key = &request.unique_key;
-        let mut position = self.state.state().position.lock();
+        let mut position = self.state.current_value();
         position.moving.remove(unique_key);
         if added {
             position.in_progress.shift_remove(unique_key);
@@ -661,7 +647,7 @@ fn deserialize_requests(compressed: &[u8]) -> StorageResult<Vec<Request>> {
 #[async_trait]
 impl RequestLoader for RequestList {
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        let list = self.state.state();
+        let list = &self.list;
         // First the requests interrupted before the state was saved, and those reclaimed: unlike
         // in a tandem's queue, retries do not wait for the rest of the list, so they never pile up.
         let retry = self.requests_to_retry.lock().pop_front();
@@ -670,10 +656,10 @@ impl RequestLoader for RequestList {
                 return Ok(Some(request));
             }
             let mut request = list.requests[list.index[&unique_key]].clone();
-            request.retry_count = list.position.lock().retries.get(&unique_key).copied().unwrap_or(0);
+            request.retry_count = self.state.current_value().retries.get(&unique_key).copied().unwrap_or(0);
             return Ok(Some(request));
         }
-        let mut position = list.position.lock();
+        let mut position = self.state.current_value();
         let Some(request) = list.requests.get(position.next_index) else { return Ok(None) };
         position.in_progress.insert(request.unique_key.clone());
         position.next_index += 1;
@@ -682,7 +668,7 @@ impl RequestLoader for RequestList {
 
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
         ensure_unique_key_valid(&request.unique_key)?;
-        let mut position = self.state.state().position.lock();
+        let mut position = self.state.current_value();
         if !position.in_progress.shift_remove(&request.unique_key) {
             return Err(StorageError::InvalidArgument(format!(
                 "The request is not being processed (uniqueKey: {})",
@@ -694,8 +680,8 @@ impl RequestLoader for RequestList {
     }
 
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        let list = self.state.state();
-        let position = list.position.lock();
+        let list = &self.list;
+        let position = self.state.current_value();
         if !self.requests_to_retry.lock().is_empty() || position.next_index < list.requests.len() {
             return Ok(RequestSourceStatus::Ready);
         }
@@ -708,18 +694,18 @@ impl RequestLoader for RequestList {
     }
 
     async fn handled_count(&self) -> StorageResult<u64> {
-        let position = self.state.state().position.lock();
+        let position = self.state.current_value();
         Ok((position.next_index - position.in_progress.len()) as u64)
     }
 
     async fn pending_count(&self) -> StorageResult<u64> {
-        let list = self.state.state();
-        let position = list.position.lock();
+        let list = &self.list;
+        let position = self.state.current_value();
         Ok((list.requests.len() - (position.next_index - position.in_progress.len())) as u64)
     }
 
     async fn total_count(&self) -> StorageResult<u64> {
-        Ok(self.state.state().requests.len() as u64)
+        Ok(self.list.requests.len() as u64)
     }
 }
 
@@ -927,19 +913,19 @@ mod tests {
         };
         let restored = RequestList::open_with_options(&services, options).await.unwrap();
         assert!(restored.are_requests_persisted());
-        assert_eq!(restored.state.state().requests, list.state.state().requests);
-        assert_eq!(restored.state.state().requests[1].label(), Some("FROM_URL"));
+        assert_eq!(restored.list.requests, list.list.requests);
+        assert_eq!(restored.list.requests[1].label(), Some("FROM_URL"));
 
         // Saved as JS saves them: a gzipped JSON array.
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
         let record = store.get_record("some-key").await.unwrap().unwrap();
         assert_eq!(record.content_type.as_deref(), Some(CONTENT_TYPE_BINARY));
-        let saved: Vec<Value> = crate::serialization::deserialize_array(&record.value).unwrap();
+        let saved: Vec<serde_json::Value> = crate::serialization::deserialize_array(&record.value).unwrap();
         assert_eq!(saved[1]["uniqueKey"], "http://example.com/3");
 
         // Saved requests go through the scheme check of the sources, as in JS.
         let mut tampered = saved.clone();
-        tampered[0]["url"] = Value::from("ftp://example.com/1");
+        tampered[0]["url"] = serde_json::Value::from("ftp://example.com/1");
         let record = crate::serialization::serialize_array(&tampered).unwrap();
         store.set_bytes("some-key", record.into(), Some(CONTENT_TYPE_BINARY)).await.unwrap();
         let options =
