@@ -8,17 +8,24 @@ license = "Apache-2.0"
 repository = "https://github.com/apify/crawlee-rs"
 publish = false
 
-# impit needs patched `rustls`, `h2`, `tower-http` and `hyper-util` and `--cfg reqwest_unstable`
-# (see .cargo/config.toml). Patches only apply in the workspace that declares them, so this crate
-# is its own workspace, and so is every project that uses it (see README.md).
+# impit needs patched `rustls`, `h2`, `tower-http`, `hyper-util` and `reqwest`, and its HTTP/3
+# support needs `--cfg reqwest_unstable` (see .cargo/config.toml). Patches only apply in the
+# workspace that declares them, so this crate is its own workspace, and so is every project that
+# uses it (see README.md).
 [workspace]
+
+[features]
+# HTTP/3 (QUIC) support, see `ImpitTransport::with_http3`. Needs the `--cfg reqwest_unstable`
+# rustflag. Off by default, as in impit: with it, every client sets up a QUIC endpoint (a UDP
+# socket and a receive buffer of at least 2 MB), even when HTTP/3 is never used.
+http3 = ["impit/http3"]
 
 [dependencies]
 async-trait = "0.1"
 bytes = "1"
 crawlee-http-client = { path = "../../crates/crawlee-http-client", default-features = false }
 http = "1"
-impit = { git = "https://github.com/apify/impit.git", rev = "f4e05a053ff1fd6f2f4daa43482d9105fd952130" }
+impit = { git = "https://github.com/apify/impit.git", rev = "de686e2df9f15c155df87856933e1defd40b455c" }
 parking_lot = "0.12"
 rand = "0.9"
 reqwest = { version = "0.13", default-features = false }
@@ -32,7 +39,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
 
 [patch.crates-io]
-h2 = { git = "https://github.com/apify/h2", rev = "7f393a728a8db07cabb1b78d2094772b33943b9a" }
-rustls = { git = "https://github.com/apify/rustls", rev = "23b2c17427c095b768e22ccf0dadb97266860cf1" }
-tower-http = { git = "https://github.com/apify/tower-http", rev = "f9efc0d9193e774d33aedc1022b922efefc22052" }
-hyper-util = { git = "https://github.com/apify/hyper-util", rev = "9b7795dfd7158fc55e7c84b65bf1dae1d2dea67d" }
+h2 = { git = "https://github.com/apify/h2", rev = "7d1c54a5e3f9c5c6ae31ce534d75a6d7cd82e22f" }
+rustls = { git = "https://github.com/apify/rustls", rev = "800ae48131094ddcaf9469d0ba773130b65ece63" }
+tower-http = { git = "https://github.com/apify/tower-http", rev = "4d96dbd81f86559c38cf76b8ce671089544a26e3" }
+hyper-util = { git = "https://github.com/apify/hyper-util", rev = "401e6fb99bb6bd4956a0fafca39f4b7b37be8a0a" }
+reqwest = { git = "https://github.com/seanmonstar/reqwest", rev = "2230ed3945fb2908692b88dad1dcd06db9fb2ca6" }

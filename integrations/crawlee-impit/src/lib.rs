@@ -69,10 +69,14 @@ pub enum Browser {
     Chrome136,
     Chrome142,
     Chrome151,
+    Chrome155,
+    Chrome156,
+    Chrome157,
     Firefox128,
     Firefox133,
     Firefox135,
     Firefox144,
+    Firefox158,
 }
 
 /// The versions a session's fingerprint picks from, per browser family (`IMPIT_VERSIONS_BY_BROWSER`).
@@ -102,6 +106,9 @@ impl Browser {
             Browser::OkHttp3 => fingerprints::okhttp3::fingerprint(),
             Browser::OkHttp5 => fingerprints::okhttp5::fingerprint(),
             Browser::Chrome151 => fingerprints::chrome_151::fingerprint(),
+            Browser::Chrome155 => fingerprints::chrome_155::fingerprint(),
+            Browser::Chrome156 => fingerprints::chrome_156::fingerprint(),
+            Browser::Chrome157 => fingerprints::chrome_157::fingerprint(),
             Browser::Chrome100 => fingerprints::chrome_100::fingerprint(),
             Browser::Chrome101 => fingerprints::chrome_101::fingerprint(),
             Browser::Chrome104 => fingerprints::chrome_104::fingerprint(),
@@ -115,6 +122,7 @@ impl Browser {
             Browser::Firefox128 => fingerprints::firefox_128::fingerprint(),
             Browser::Firefox133 => fingerprints::firefox_133::fingerprint(),
             Browser::Firefox135 => fingerprints::firefox_135::fingerprint(),
+            Browser::Firefox158 => fingerprints::firefox_158::fingerprint(),
         }
     }
 
@@ -216,6 +224,7 @@ pub struct ImpitTransport {
     browser: Option<Browser>,
     cache_clients: bool,
     /// The options of impit's client (`ImpitOptions`).
+    #[cfg(feature = "http3")]
     http3: bool,
     ignore_tls_errors: bool,
     headers: Vec<(String, String)>,
@@ -246,6 +255,7 @@ impl ImpitTransport {
         ImpitTransport {
             browser: None,
             cache_clients: true,
+            #[cfg(feature = "http3")]
             http3: false,
             ignore_tls_errors: false,
             headers: Vec::new(),
@@ -292,7 +302,8 @@ impl ImpitTransport {
         self
     }
 
-    /// Tries HTTP/3 where a server offers it (`http3`).
+    /// Tries HTTP/3 where a server offers it (`http3`). Needs the `http3` feature.
+    #[cfg(feature = "http3")]
     pub fn with_http3(mut self) -> Self {
         self.http3 = true;
         self
@@ -359,6 +370,7 @@ impl ImpitTransport {
         let mut builder = Impit::<reqwest::cookie::Jar>::builder()
             .with_redirect(RedirectBehavior::ManualRedirect)
             .with_ignore_tls_errors(ignore_tls_errors);
+        #[cfg(feature = "http3")]
         if self.http3 {
             builder = builder.with_http3();
         }
@@ -433,7 +445,7 @@ impl Transport for ImpitTransport {
         // A deadline is enforced by `RedirectingClient` around the whole exchange, so impit's own
         // 30 s default must not cut it short. Without one, the default stays, as in JS.
         let timeout = options.has_deadline.then_some(None);
-        let request_options = RequestOptions { headers, timeout, http3_prior_knowledge: false };
+        let request_options = RequestOptions { headers, timeout, ..Default::default() };
         let body = request.body.map(ImpitBody::Bytes);
         let url = request.url.to_string();
 
@@ -504,6 +516,9 @@ mod tests {
         assert_eq!(version(Browser::Chrome), version(Browser::Chrome142));
         assert_eq!(version(Browser::Firefox), version(Browser::Firefox144));
         assert_ne!(version(Browser::Chrome151), version(Browser::Chrome142));
+        assert_ne!(version(Browser::Chrome155), version(Browser::Chrome156));
+        assert_ne!(version(Browser::Chrome157), version(Browser::Chrome156));
+        assert_ne!(version(Browser::Firefox158), version(Browser::Firefox144));
     }
 
     /// A browser set on the transport wins over the session's fingerprint (crawlee#4262).
