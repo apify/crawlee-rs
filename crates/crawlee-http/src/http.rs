@@ -19,7 +19,7 @@ use crawlee_basic::telemetry::{self, RequestSpan};
 use crawlee_basic::timeout::TimeoutWindow;
 use crawlee_basic::{
     BasicContext, BasicCrawlerBuilder, ConcurrencyOptions, CrawlingContext, Middleware, NavigationSkippedError,
-    RequestSkipped,
+    RequestSkipped, StatusCodeOptions,
 };
 use crawlee_core::RequestState;
 use crawlee_core::errors::{NonRetryableError, RequestThrottledError, SessionError};
@@ -70,7 +70,7 @@ impl DerefMut for PostNavigationContext {
 }
 
 /// Elements of pages that block crawlers (`RETRY_CSS_SELECTORS`), checked with
-/// [`HttpCrawlerOptions::retry_on_blocked`].
+/// [`CrawlerOptions::retry_on_blocked`](crawlee_basic::CrawlerOptions::retry_on_blocked).
 pub const RETRY_CSS_SELECTORS: [&str; 5] = [
     r#"#turnstile-wrapper iframe[src^="https://challenges.cloudflare.com"]"#,
     // The AWS WAF challenge (a 202) and CAPTCHA (a 405). The container must be a child of
@@ -111,15 +111,6 @@ pub struct HttpCrawlerOptions {
     pub navigation_timeout: Duration,
     /// MIME types accepted besides HTML, XHTML, XML and JSON. `*/*` accepts everything.
     pub additional_mime_types: Vec<String>,
-    /// Status codes that fail the request although they are below 500.
-    pub additional_http_error_status_codes: Vec<u16>,
-    /// Status codes of 500 and above that do not fail the request.
-    pub ignore_http_error_status_codes: Vec<u16>,
-    /// Status codes that mean the session got blocked; its session is retired.
-    pub blocked_status_codes: Vec<u16>,
-    /// Retire the session and retry when the page looks blocked: an HTML page with one of the
-    /// [`RETRY_CSS_SELECTORS`], or a blocked status code (`retryOnBlocked`, default `false`).
-    pub retry_on_blocked: bool,
     /// Decode every body with this encoding, whatever the response says.
     pub force_response_encoding: Option<Charset>,
     /// Encoding used when the response does not declare one.
@@ -138,10 +129,6 @@ impl Default for HttpCrawlerOptions {
         HttpCrawlerOptions {
             navigation_timeout: Duration::from_secs(30),
             additional_mime_types: Vec::new(),
-            additional_http_error_status_codes: Vec::new(),
-            ignore_http_error_status_codes: Vec::new(),
-            blocked_status_codes: crawlee_basic::BLOCKED_STATUS_CODES.to_vec(),
-            retry_on_blocked: false,
             force_response_encoding: None,
             suggest_response_encoding: None,
             save_response_cookies: true,
@@ -157,7 +144,7 @@ impl std::fmt::Debug for HttpCrawlerOptions {
         f.debug_struct("HttpCrawlerOptions")
             .field("navigation_timeout", &self.navigation_timeout)
             .field("additional_mime_types", &self.additional_mime_types)
-            .field("blocked_status_codes", &self.blocked_status_codes)
+            .field("save_response_cookies", &self.save_response_cookies)
             .finish_non_exhaustive()
     }
 }
@@ -650,11 +637,6 @@ impl HttpPipeline {
         &self.options
     }
 
-    fn is_error_status(&self, status: u16) -> bool {
-        (status >= 500 && !self.options.ignore_http_error_status_codes.contains(&status))
-            || self.options.additional_http_error_status_codes.contains(&status)
-    }
-
     fn build_request(&self, ctx: &BasicContext) -> anyhow::Result<HttpRequest> {
         let request = ctx.request();
         let url = Url::parse(&request.url)
@@ -725,7 +707,13 @@ impl HttpPipeline {
     }
 
     /// The error of an error status code, from its body.
-    fn error_status(&self, status: u16, content_type: &ContentType, text: &str) -> anyhow::Error {
+    fn error_status(
+        &self,
+        status_codes: &StatusCodeOptions,
+        status: u16,
+        content_type: &ContentType,
+        text: &str,
+    ) -> anyhow::Error {
         // Errors are often sent as JSON, so its message comes first: `${message}`, or the whole
         // body as `util.inspect` writes it when the message is missing or falsy.
         if content_type.mime == MIME_JSON
@@ -737,7 +725,7 @@ impl HttpPipeline {
             };
             return anyhow::anyhow!("{status} - {message}");
         }
-        if self.options.additional_http_error_status_codes.contains(&status) {
+        if status_codes.additional_http_error_status_codes.contains(&status) {
             return anyhow::anyhow!("{status} - Error status code was set by user.");
         }
         let preview: String = text.chars().take(100).collect();
@@ -793,11 +781,17 @@ impl HttpPipeline {
             }
         }
         let status = response.status.as_u16();
-        Ok(self.options.blocked_status_codes.contains(&status).then(|| format!("Blocked by status code {status}")))
+        Ok(ctx.status_codes().is_blocked_status_code(status).then(|| format!("Blocked by status code {status}")))
     }
 
-    fn check_content_type(&self, request_url: &str, status: u16, content_type: &ContentType) -> anyhow::Result<()> {
-        let transient = status >= 500 || self.options.blocked_status_codes.contains(&status);
+    fn check_content_type(
+        &self,
+        status_codes: &StatusCodeOptions,
+        request_url: &str,
+        status: u16,
+        content_type: &ContentType,
+    ) -> anyhow::Result<()> {
+        let transient = status >= 500 || status_codes.is_blocked_status_code(status);
         let supported =
             self.supported_mime_types.contains(&content_type.mime) || self.supported_mime_types.contains("*/*");
         if !supported && !transient {
@@ -892,7 +886,7 @@ impl Middleware<BasicContext> for HttpPipeline {
 
         // `abortDownloadOfBody`, then the user's hooks: all before the body is read.
         let content_type = ContentType::from_response(&response.headers, &response.url);
-        self.check_content_type(&request_url, response.status.as_u16(), &content_type)?;
+        self.check_content_type(ctx.status_codes(), &request_url, response.status.as_u16(), &content_type)?;
         let mut navigated = PostNavigationContext { context: ctx, response };
         for hook in &self.options.post_navigation_hooks {
             navigated = self.within_window(&window, hook(navigated)).await?;
@@ -919,10 +913,10 @@ impl Middleware<BasicContext> for HttpPipeline {
         }
 
         let HttpResponse { status: status_code, headers, url, body, .. } = response;
-        if self.is_error_status(status) {
+        if ctx.status_codes().is_error_status_code(status) {
             let encoding = self.declared_encoding(&request_url, &content_type)?;
             let body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
-            return Err(self.error_status(status, &content_type, &encoding.decode(&body)));
+            return Err(self.error_status(ctx.status_codes(), status, &content_type, &encoding.decode(&body)));
         }
         let mut body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
         let mut encoding = self.resolve_encoding(&request_url, &content_type, &body)?;
@@ -934,9 +928,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             content_type.charset = Some("utf8".to_owned());
         }
 
-        if !self.options.retry_on_blocked && self.options.blocked_status_codes.contains(&status) {
-            return Err(SessionError::new(format!("Request blocked - received {status} status code.")).into());
-        }
+        ctx.status_codes().throw_on_blocked_request(status)?;
 
         // A redirect may leave the scope the request was enqueued under. Checked last, after the
         // blocked-page check, as in JS: a blocked page is retried with another session first.
@@ -952,7 +944,7 @@ impl Middleware<BasicContext> for HttpPipeline {
             ctx.set_error_snapshot_html(move || body.text().to_owned());
         }
         let http_ctx = HttpContext { basic: ctx, response: Some(response), document: Arc::default() };
-        if self.options.retry_on_blocked
+        if http_ctx.status_codes().retry_on_blocked
             && let Some(reason) = self.blocked_reason(&http_ctx).await?
         {
             return Err(SessionError::new(reason).into());
@@ -1034,14 +1026,16 @@ mod tests {
             ..HttpCrawlerOptions::default()
         });
         let json = parse_content_type("application/json");
-        let error = |body: &str| pipeline.error_status(500, &json, body).to_string();
+        let error = |body: &str| pipeline.error_status(&StatusCodeOptions::default(), 500, &json, body).to_string();
         assert_eq!(error(r#"{"message":"Nope"}"#), "500 - Nope");
         assert_eq!(error(r#"{"message":404}"#), "500 - 404");
         assert_eq!(error(r#"{"message":"","code":7}"#), "500 - { message: '', code: 7 }");
         assert_eq!(error(r#"{"error":"x"}"#), "500 - { error: 'x' }");
 
         // The allowed types in the order they were added, as JS's `Set`.
-        let error = pipeline.check_content_type("https://a.test/", 200, &parse_content_type("image/png")).unwrap_err();
+        let error = pipeline
+            .check_content_type(&StatusCodeOptions::default(), "https://a.test/", 200, &parse_content_type("image/png"))
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "Resource https://a.test/ served Content-Type image/png, but only text/html, text/xml, \

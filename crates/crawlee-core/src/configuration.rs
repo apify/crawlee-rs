@@ -11,9 +11,10 @@ use tracing::level_filters::LevelFilter;
 
 /// Global settings.
 ///
-/// [`Default`] holds the built-in defaults only. [`Configuration::from_env`] reads the `CRAWLEE_*`
-/// variables and `crawlee.json` over them, as `new Configuration()` does in JS; it is what
+/// [`Default`] is [`Configuration::from_env`]: the built-in defaults with the `CRAWLEE_*`
+/// variables and `crawlee.json` over them, as `new Configuration()` does in JS. So is what
 /// [`Services::new`](crate::Services::new) and [`Services::global`](crate::Services::global) use.
+/// [`Configuration::builtin_defaults`] skips the environment and the file.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Configuration {
     /// `CRAWLEE_STORAGE_DIR`, default `./storage`.
@@ -108,7 +109,19 @@ impl LogLevel {
 }
 
 impl Default for Configuration {
+    /// [`from_env`](Configuration::from_env), as `new Configuration()` in JS.
+    ///
+    /// # Panics
+    ///
+    /// On a value Crawlee for JS rejects, as its constructor throws.
     fn default() -> Self {
+        Configuration::from_env()
+    }
+}
+
+impl Configuration {
+    /// The built-in defaults, without the environment or `crawlee.json`.
+    pub fn builtin_defaults() -> Self {
         Configuration {
             storage_dir: PathBuf::from("./storage"),
             persist_storage: true,
@@ -230,7 +243,7 @@ impl Configuration {
         env: impl Fn(&str) -> Option<String>,
         file: Option<String>,
     ) -> Result<Self, ConfigurationError> {
-        let mut config = Configuration::default();
+        let mut config = Configuration::builtin_defaults();
         // Empty environment variables count as unset.
         let var = |name: &str| env(name).filter(|value| !value.trim().is_empty());
 
@@ -363,8 +376,9 @@ mod tests {
 
     #[test]
     fn log_levels_map_to_tracing_levels() {
-        assert_eq!(Configuration::default().log_level_filter(), LevelFilter::INFO);
-        let filter = |level| Configuration { log_level: Some(level), ..Default::default() }.log_level_filter();
+        assert_eq!(Configuration::builtin_defaults().log_level_filter(), LevelFilter::INFO);
+        let filter =
+            |level| Configuration { log_level: Some(level), ..Configuration::builtin_defaults() }.log_level_filter();
         assert_eq!(filter(LogLevel::Off), LevelFilter::OFF);
         assert_eq!(filter(LogLevel::Error), LevelFilter::ERROR);
         assert_eq!(filter(LogLevel::SoftFail), LevelFilter::WARN);
@@ -460,7 +474,7 @@ mod tests {
     #[test]
     fn a_crawlee_json_that_does_not_parse_is_ignored_as_in_js() {
         let config = Configuration::from_sources(|_| None, Some("{ storageDir: ".to_owned()));
-        assert_eq!(config, Configuration::default());
+        assert_eq!(config, Configuration::builtin_defaults());
     }
 
     #[test]

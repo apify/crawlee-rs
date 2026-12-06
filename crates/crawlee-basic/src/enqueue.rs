@@ -114,7 +114,9 @@ pub struct EnqueueLinksOptions {
     /// [`resolve_base_url_for_filtering`]), as `baseUrl` in JS.
     pub base_url: Option<Url>,
     pub strategy: EnqueueStrategy,
-    pub include: Vec<UrlPattern>,
+    /// Only URLs that match one of these are added; `None` for no such filter. An empty list
+    /// fails the call, as in JS.
+    pub include: Option<Vec<UrlPattern>>,
     pub exclude: Vec<UrlPattern>,
     pub label: Option<String>,
     pub user_data: Option<Map<String, Value>>,
@@ -183,7 +185,7 @@ impl EnqueueLinksOptions {
         I: IntoIterator<Item = P>,
         P: Into<UrlPattern>,
     {
-        self.include.extend(patterns.into_iter().map(Into::into));
+        self.include.get_or_insert_with(Vec::new).extend(patterns.into_iter().map(Into::into));
         self
     }
 
@@ -273,7 +275,9 @@ pub struct CrawlerAddRequestsOptions {
     /// The URL the strategy is checked against.
     pub base_url: Option<Url>,
     pub strategy: Option<EnqueueStrategy>,
-    pub include: Vec<UrlPattern>,
+    /// Only URLs that match one of these are added; `None` for no such filter. An empty list
+    /// fails the call, as in JS.
+    pub include: Option<Vec<UrlPattern>>,
     pub exclude: Vec<UrlPattern>,
     /// Sets the label of every request.
     pub label: Option<String>,
@@ -302,7 +306,7 @@ impl From<AddRequestsBatchedOptions> for CrawlerAddRequestsOptions {
             limit: options.max_new_requests,
             base_url: None,
             strategy: None,
-            include: Vec::new(),
+            include: None,
             exclude: Vec::new(),
             label: None,
             user_data: None,
@@ -365,7 +369,7 @@ impl CrawlerAddRequestsOptions {
         I: IntoIterator<Item = P>,
         P: Into<UrlPattern>,
     {
-        self.include.extend(patterns.into_iter().map(Into::into));
+        self.include.get_or_insert_with(Vec::new).extend(patterns.into_iter().map(Into::into));
         self
     }
 
@@ -453,6 +457,9 @@ pub enum EnqueueError {
     /// The error of an `on_skipped_request` callback.
     #[error(transparent)]
     OnSkippedRequest(anyhow::Error),
+    /// Options that fail the validation of JS (`ArgumentValidationError`).
+    #[error("{0}")]
+    InvalidOptions(String),
     /// The options a transform returned make no request (`new Request()` throws).
     #[error(transparent)]
     Request(#[from] crawlee_core::request::RequestError),
@@ -704,7 +711,12 @@ impl RequestFilter {
     /// Fails on a bad pattern, and on a `label` or `user_data` of the options their route
     /// rejects: they apply to every request, so the whole call fails before anything is added.
     fn new(shared: Arc<CrawlerShared>, options: &CrawlerAddRequestsOptions) -> Result<Self, EnqueueError> {
-        let filter = UrlFilter::new(&options.include, &options.exclude)?;
+        if options.include.as_ref().is_some_and(Vec::is_empty) {
+            return Err(EnqueueError::InvalidOptions(
+                "Too small: expected array to have >=1 items at `include` in `EnqueueUrlsOptions`".to_owned(),
+            ));
+        }
+        let filter = UrlFilter::new(options.include.as_deref().unwrap_or_default(), &options.exclude)?;
         if (options.label.is_some() || options.user_data.is_some())
             && let Some(validate) = &shared.user_data_validator
         {
@@ -715,7 +727,7 @@ impl RequestFilter {
             if let Some(label) = &options.label {
                 probe.set_label(label.clone());
             }
-            validate(&probe).map_err(EnqueueError::Validation)?;
+            validate(&mut probe).map_err(EnqueueError::Validation)?;
         }
         Ok(RequestFilter {
             shared,
@@ -785,7 +797,7 @@ impl RequestFilter {
         if !self.shared.is_allowed_by_robots(&request.url).await? {
             return self.skip(request, SkipReason::RobotsTxt);
         }
-        let request = match &options.transform {
+        let mut request = match &options.transform {
             Some(transform) => match transform(request.to_options()) {
                 TransformedRequest::Options(transformed) => transformed.build()?,
                 TransformedRequest::Unchanged => request,
@@ -793,9 +805,9 @@ impl RequestFilter {
             },
             None => request,
         };
-        // After the transform, as in JS: what is checked is what is added.
+        // After the transform, as in JS: what is checked, and parsed, is what is added.
         if let Some(validate) = &self.shared.user_data_validator {
-            validate(&request).map_err(EnqueueError::Validation)?;
+            validate(&mut request).map_err(EnqueueError::Validation)?;
         }
         self.accepted.lock().push(EnqueuedUrl { url: request.url.clone(), label: request.label().map(str::to_owned) });
         Ok(Some(request))

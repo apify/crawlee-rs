@@ -450,7 +450,7 @@ impl ConcurrencySystem {
     /// Starts the load signals and the autoscaling. Does nothing when already running. A signal
     /// that fails to start fails it, with the signals started before it stopped again, so that a
     /// later call can retry (as in JS).
-    pub fn start(self: &Arc<Self>, services: &Services) -> anyhow::Result<()> {
+    pub async fn start(self: &Arc<Self>, services: &Services) -> anyhow::Result<()> {
         if self.running.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
@@ -463,9 +463,9 @@ impl ConcurrencySystem {
         self.warned_not_running.store(false, Ordering::Relaxed);
         let context = LoadSignalStartContext { services, max_sample_window: self.status.max_sample_window() };
         for (started, signal) in self.signals.iter().enumerate() {
-            if let Err(err) = signal.start(&context) {
+            if let Err(err) = signal.start(&context).await {
                 for signal in &self.signals[..started] {
-                    signal.stop();
+                    signal.stop().await;
                 }
                 self.running.store(false, Ordering::Release);
                 return Err(anyhow::anyhow!("Load signal '{}' failed to start: {err}", signal.name()));
@@ -501,7 +501,7 @@ impl ConcurrencySystem {
         Ok(())
     }
 
-    pub fn stop(&self) {
+    pub async fn stop(&self) {
         if !self.running.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -509,7 +509,7 @@ impl ConcurrencySystem {
             task.abort();
         }
         for signal in &self.signals {
-            signal.stop();
+            signal.stop().await;
         }
     }
 
@@ -643,6 +643,7 @@ mod tests {
         overloaded: AtomicBool,
     }
 
+    #[async_trait::async_trait]
     impl LoadSignal for Switch {
         fn name(&self) -> &str {
             "switch"
@@ -650,10 +651,10 @@ mod tests {
         fn overloaded_ratio(&self) -> f64 {
             0.5
         }
-        fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        async fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
             Ok(())
         }
-        fn stop(&self) {}
+        async fn stop(&self) {}
         fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
             vec![LoadSnapshot { created_at: Utc::now(), is_overloaded: self.overloaded.load(Ordering::SeqCst) }]
         }
@@ -863,6 +864,7 @@ mod tests {
         started: AtomicBool,
     }
 
+    #[async_trait::async_trait]
     impl LoadSignal for Recording {
         fn name(&self) -> &str {
             if self.fail { "failing" } else { "fine" }
@@ -870,7 +872,7 @@ mod tests {
         fn overloaded_ratio(&self) -> f64 {
             0.5
         }
-        fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+        async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
             assert!(context.max_sample_window > Duration::ZERO);
             if self.fail {
                 return Err("no data source".into());
@@ -878,7 +880,7 @@ mod tests {
             self.started.store(true, Ordering::SeqCst);
             Ok(())
         }
-        fn stop(&self) {
+        async fn stop(&self) {
             self.started.store(false, Ordering::SeqCst);
         }
         fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
@@ -893,7 +895,7 @@ mod tests {
         let fine = Arc::new(Recording::default());
         let failing = Arc::new(Recording { fail: true, ..Default::default() });
         let system = Arc::new(system_with(ConcurrencyOptions::default(), vec![fine.clone(), failing]));
-        let err = system.start(&Services::in_memory()).unwrap_err();
+        let err = system.start(&Services::in_memory()).await.unwrap_err();
         assert!(err.to_string().contains("failing") && err.to_string().contains("no data source"), "{err}");
         assert!(!fine.started.load(Ordering::SeqCst), "stopped again");
         assert!(!system.is_running());

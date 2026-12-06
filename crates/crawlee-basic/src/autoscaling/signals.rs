@@ -98,6 +98,7 @@ pub struct LoadSignalStartContext<'a> {
 /// A source of [`LoadSnapshot`]s. The built-in ones measure memory, CPU, runtime responsiveness
 /// and storage rate limiting; custom ones can be added through
 /// [`LoadSignalsOptions::custom`](super::LoadSignalsOptions::custom).
+#[async_trait::async_trait]
 pub trait LoadSignal: Send + Sync + 'static {
     /// Unique among the signals of one concurrency system.
     fn name(&self) -> &str;
@@ -105,8 +106,8 @@ pub trait LoadSignal: Send + Sync + 'static {
     fn overloaded_ratio(&self) -> f64;
     /// Starts collecting snapshots (`start(ctx)`). A signal that cannot start fails the start of
     /// its concurrency system.
-    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError>;
-    fn stop(&self);
+    async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError>;
+    async fn stop(&self);
     /// Snapshots of the last `duration` before the newest one (all of them for `None`), oldest first.
     fn sample(&self, duration: Option<Duration>) -> Vec<LoadSnapshot>;
 }
@@ -294,6 +295,7 @@ impl MemoryLoadSignal {
     }
 }
 
+#[async_trait::async_trait]
 impl LoadSignal for MemoryLoadSignal {
     fn name(&self) -> &str {
         "memInfo"
@@ -303,7 +305,7 @@ impl LoadSignal for MemoryLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+    async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
         let (services, max_sample_window) = (context.services, context.max_sample_window);
 
         {
@@ -363,7 +365,7 @@ impl LoadSignal for MemoryLoadSignal {
         Ok(())
     }
 
-    fn stop(&self) {
+    async fn stop(&self) {
         self.subscription.unsubscribe();
     }
 
@@ -400,6 +402,7 @@ impl CpuLoadSignal {
     }
 }
 
+#[async_trait::async_trait]
 impl LoadSignal for CpuLoadSignal {
     fn name(&self) -> &str {
         "cpuInfo"
@@ -409,7 +412,7 @@ impl LoadSignal for CpuLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+    async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
         let (services, max_sample_window) = (context.services, context.max_sample_window);
 
         {
@@ -427,7 +430,7 @@ impl LoadSignal for CpuLoadSignal {
         Ok(())
     }
 
-    fn stop(&self) {
+    async fn stop(&self) {
         self.subscription.unsubscribe();
     }
 
@@ -469,6 +472,7 @@ impl EventLoopLoadSignal {
     }
 }
 
+#[async_trait::async_trait]
 impl LoadSignal for EventLoopLoadSignal {
     fn name(&self) -> &str {
         "eventLoopInfo"
@@ -478,7 +482,7 @@ impl LoadSignal for EventLoopLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+    async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
         let max_sample_window = context.max_sample_window;
 
         {
@@ -504,7 +508,7 @@ impl LoadSignal for EventLoopLoadSignal {
         Ok(())
     }
 
-    fn stop(&self) {
+    async fn stop(&self) {
         self.ticker.stop();
     }
 
@@ -550,6 +554,7 @@ impl StorageBackendLoadSignal {
     }
 }
 
+#[async_trait::async_trait]
 impl LoadSignal for StorageBackendLoadSignal {
     fn name(&self) -> &str {
         "storageBackendInfo"
@@ -559,7 +564,7 @@ impl LoadSignal for StorageBackendLoadSignal {
         self.options.overloaded_ratio
     }
 
-    fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+    async fn start(&self, context: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
         let (services, max_sample_window) = (context.services, context.max_sample_window);
 
         {
@@ -586,7 +591,7 @@ impl LoadSignal for StorageBackendLoadSignal {
         Ok(())
     }
 
-    fn stop(&self) {
+    async fn stop(&self) {
         self.ticker.stop();
     }
 
@@ -640,6 +645,7 @@ mod tests {
         assert_eq!(signal.overloaded_ratio(), 0.95);
         signal
             .start(&LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) })
+            .await
             .unwrap();
         let info = |second: i64, flagged: bool| {
             Event::SystemInfo(SystemInfo {
@@ -662,7 +668,7 @@ mod tests {
             services.events.emit(info(second, true));
         }
         services.events.wait_for_all_listeners_to_complete().await;
-        signal.stop();
+        signal.stop().await;
         assert!(evaluate_sample(&signal.sample(window), signal.overloaded_ratio()).is_overloaded);
     }
 
@@ -674,6 +680,7 @@ mod tests {
         let signal = MemoryLoadSignal::new(MemoryLoadSignalOptions::default());
         signal
             .start(&LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) })
+            .await
             .unwrap();
         let info = |millis: i64, used: Option<u64>| {
             Event::SystemInfo(SystemInfo {
@@ -689,7 +696,7 @@ mod tests {
         // Without the used memory, JS compares `undefined` (never overloaded) and still records it.
         services.events.emit(info(2000, None));
         services.events.wait_for_all_listeners_to_complete().await;
-        signal.stop();
+        signal.stop().await;
 
         let overloaded: Vec<bool> = signal.sample(None).iter().map(|snapshot| snapshot.is_overloaded).collect();
         assert_eq!(overloaded, [false, true, false]);
@@ -701,7 +708,7 @@ mod tests {
         let services = Services::in_memory();
         let signal = MemoryLoadSignal::new(MemoryLoadSignalOptions::default());
         let context = LoadSignalStartContext { services: &services, max_sample_window: Duration::from_secs(60) };
-        signal.start(&context).unwrap();
+        signal.start(&context).await.unwrap();
         services.events.emit(Event::SystemInfo(SystemInfo {
             created_at: Utc::now(),
             cpu_current_usage: 0.0,
@@ -710,14 +717,14 @@ mod tests {
             mem_current_bytes: Some(1 << 20),
         }));
         services.events.wait_for_all_listeners_to_complete().await;
-        signal.stop();
+        signal.stop().await;
         assert_eq!(signal.store.lock().all().iter().map(|s| s.used_bytes).collect::<Vec<_>>(), [Some(1 << 20)]);
 
         let mut configuration = (*services.configuration).clone();
         configuration.available_memory_ratio = 0.0;
         let zero = Services::from_parts(configuration, services.storage.clone(), services.events.clone());
         let context = LoadSignalStartContext { services: &zero, max_sample_window: Duration::from_secs(60) };
-        let error = MemoryLoadSignal::new(MemoryLoadSignalOptions::default()).start(&context).unwrap_err();
+        let error = MemoryLoadSignal::new(MemoryLoadSignalOptions::default()).start(&context).await.unwrap_err();
         assert_eq!(error.to_string(), "availableMemoryRatio is not set in configuration.");
     }
 
