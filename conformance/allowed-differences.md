@@ -110,7 +110,6 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Error snapshots of final failures | A request's last failure saves an error snapshot only with `noRetry` or when the request has no `maxRetries` of its own | A request with its own retry limit never gets a snapshot of the error that failed it, though the snapshot is meant for that error | Every final failure saves a snapshot (with `save_error_snapshots`) |
 | An unreadable cgroup memory usage | When the cgroup's memory limit is readable but its usage file is not, the limit is dropped too and the host's total memory is used | A container's memory signal then judges the crawl against the host's memory and scales far past the container's limit | The cgroup limit is kept |
 | UTF-7 responses | iconv-lite decodes `utf-7` and `utf-7-imap` | Browsers do not decode UTF-7 (the WHATWG Encoding Standard has no label for it), as it let pages hide scripts from filters; a crawler should not read what a browser would not | They fail as an unsupported charset |
-| `enqueuedUrls` of the transaction view | Leaves out the batches a background writer adds after the first | The view is meant to list what the attempt enqueued, and a long `enqueueLinks` call lists only part of it | `enqueued_urls` lists every request added through the crawler in the transaction (`add_requests` and `enqueue_links` of the context, `BasicCrawler::add_requests`) that passed the filters, before the batching |
 | JSON integers beyond 2^53 | `JSON.parse` rounds them to the nearest double | IDs and counters above 2^53 (such as 64-bit IDs) come out changed, silently | Integers are kept exact up to the 64-bit range (`u64` and `i64`); larger ones are rounded as in JS |
 
 ## API and design differences
@@ -176,8 +175,10 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
   - `with_html` parses with html5ever, which follows the HTML5 spec like browsers and parse5.
     `CheerioCrawler` parses with htmlparser2, which does not follow the spec. Their trees differ
     on malformed markup, and `<template>` contents are not part of the scraper DOM.
-  - Streaming link extraction does match htmlparser2 on every golden case. That includes
-    `<noscript>` links, which are re-scanned for this reason.
+  - Streaming link extraction does match htmlparser2 on every golden case. That includes links
+    in `<noscript>`, `<iframe>`, `<noembed>` and `<noframes>`, which html5ever reads as raw text
+    and htmlparser2 as markup, so they are re-scanned. Markup the streaming parser cannot place
+    falls back to the DOM, as parsing does not stop at it.
 - **Lone UTF-16 surrogates in JSON** `\u` escapes are rejected by serde_json (for integers beyond
   2^53, see Probable JS bugs).
 - **Public Suffix List version.** Domains are computed with the `psl` crate's built-in list and

@@ -43,9 +43,9 @@ pub fn extract_links(html: &[u8], selector: &str, base_url: &Url) -> Result<Vec<
         LinkExtractionError::UnsupportedSelector { selector: selector.to_owned(), reason: err.to_string() }
     })?;
     let base_selector: Selector = "base[href]".parse().expect("static selector is valid");
-    let noscript_selector: Selector = "noscript".parse().expect("static selector is valid");
+    let markup_selector: Selector = MARKUP_IN_RAW_TEXT.parse().expect("static selector is valid");
 
-    let collected = collect_hrefs(html, &link_selector, &base_selector, Some(&noscript_selector))?;
+    let collected = collect_hrefs(html, &link_selector, &base_selector, Some(&markup_selector))?;
 
     let base_url = collected
         .base
@@ -67,22 +67,27 @@ struct Collected {
     base: Option<String>,
 }
 
+/// The elements `lol_html` tokenizes as raw text, as a browser does, whereas `htmlparser2`
+/// (behind `CheerioCrawler` in Crawlee for JS) parses their content as markup, links included.
+const MARKUP_IN_RAW_TEXT: &str = "noscript, iframe, noembed, noframes";
+
 /// One streaming pass over `html`.
 ///
-/// `lol_html` tokenizes `<noscript>` content as raw text, as a browser with scripting enabled
-/// does, whereas `htmlparser2` (behind `CheerioCrawler` in Crawlee for JS) parses it as markup and
-/// finds the links inside. To match, `<noscript>` contents are buffered and scanned in a second
-/// pass, and their links are spliced in at the position of the `<noscript>` element.
+/// The contents of the [`MARKUP_IN_RAW_TEXT`] elements are buffered and scanned in a second pass,
+/// and their links are spliced in at the position of the element, so that the links are those
+/// `htmlparser2` finds. The parser is not strict: markup whose raw-text elements a streaming
+/// parser cannot place for certain (a `<script>` after `<frameset>`, a `<style>` in `<select>`)
+/// is parsed by a guess rather than refused, as `htmlparser2` does not refuse it either.
 fn collect_hrefs(
     html: &[u8],
     link_selector: &Selector,
     base_selector: &Selector,
-    noscript_selector: Option<&Selector>,
+    markup_selector: Option<&Selector>,
 ) -> Result<Collected, LinkExtractionError> {
     let hrefs: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let base: RefCell<Option<String>> = RefCell::new(None);
     // (index into `hrefs` where the element started, raw content)
-    let noscripts: RefCell<Vec<(usize, String)>> = RefCell::new(Vec::new());
+    let raw_texts: RefCell<Vec<(usize, String)>> = RefCell::new(Vec::new());
 
     {
         let on_link = |el: &mut Element<'_, '_>| {
@@ -100,6 +105,7 @@ fn collect_hrefs(
         };
 
         let mut settings = Settings::new()
+            .with_strict(false)
             .append_element_content_handler((
                 Cow::Borrowed(link_selector),
                 ElementContentHandlers::default().element(on_link),
@@ -109,20 +115,20 @@ fn collect_hrefs(
                 ElementContentHandlers::default().element(on_base),
             ));
 
-        if let Some(noscript_selector) = noscript_selector {
-            let on_noscript = |_: &mut Element<'_, '_>| {
-                noscripts.borrow_mut().push((hrefs.borrow().len(), String::new()));
+        if let Some(markup_selector) = markup_selector {
+            let on_raw_text_element = |_: &mut Element<'_, '_>| {
+                raw_texts.borrow_mut().push((hrefs.borrow().len(), String::new()));
                 Ok(())
             };
-            let on_noscript_text = |chunk: &mut TextChunk<'_>| {
-                if let Some((_, content)) = noscripts.borrow_mut().last_mut() {
+            let on_raw_text = |chunk: &mut TextChunk<'_>| {
+                if let Some((_, content)) = raw_texts.borrow_mut().last_mut() {
                     content.push_str(chunk.as_str());
                 }
                 Ok(())
             };
             settings = settings.append_element_content_handler((
-                Cow::Borrowed(noscript_selector),
-                ElementContentHandlers::default().element(on_noscript).text(on_noscript_text),
+                Cow::Borrowed(markup_selector),
+                ElementContentHandlers::default().element(on_raw_text_element).text(on_raw_text),
             ));
         }
 
@@ -134,7 +140,7 @@ fn collect_hrefs(
     let mut hrefs = hrefs.into_inner();
     let mut base = base.into_inner();
     // Splice from the last one so earlier insertion points stay valid.
-    for (at, content) in noscripts.into_inner().into_iter().rev() {
+    for (at, content) in raw_texts.into_inner().into_iter().rev() {
         if !content.contains('<') {
             continue;
         }
@@ -209,6 +215,23 @@ mod tests {
             extract_links(html.as_bytes(), "a:has(span)", &base),
             Err(LinkExtractionError::UnsupportedSelector { .. })
         ));
+    }
+
+    #[test]
+    fn finds_the_links_htmlparser2_finds_in_raw_text_elements() {
+        let html = r#"<iframe><a href="/if"></iframe><noembed><a href="/ne"></noembed><noscript><a href="/ns"></noscript><a href="/ok">"#;
+        assert_eq!(
+            links(html, "https://example.com/"),
+            ["https://example.com/if", "https://example.com/ne", "https://example.com/ns", "https://example.com/ok"]
+        );
+    }
+
+    #[test]
+    fn markup_a_streaming_parser_cannot_place_does_not_fail() {
+        let frameset = r#"<frameset><frame src="/f"></frameset><script>var a = 1;</script><noframes><a href="/nf"></noframes><a href="/after">"#;
+        assert_eq!(links(frameset, "https://example.com/"), ["https://example.com/nf", "https://example.com/after"]);
+        let select = r#"<select><style>.x{}</style><option>1</option></select><a href="/after">"#;
+        assert_eq!(links(select, "https://example.com/"), ["https://example.com/after"]);
     }
 
     #[test]
