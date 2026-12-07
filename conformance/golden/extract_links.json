@@ -172,6 +172,36 @@
     ]
   },
   {
+    "id": "raw-text-elements",
+    "html": "<iframe><a href=\"/if\"></iframe><noembed><a href=\"/ne\"></noembed><a href=\"/ok\">",
+    "selector": "a",
+    "baseUrl": "https://example.com/",
+    "expected": [
+      "https://example.com/if",
+      "https://example.com/ne",
+      "https://example.com/ok"
+    ]
+  },
+  {
+    "id": "frameset-then-script",
+    "html": "<frameset><frame src=\"/f\"></frameset><script>var a = 1;</script><noframes><a href=\"/nf\"></noframes><a href=\"/after\">",
+    "selector": "a",
+    "baseUrl": "https://example.com/",
+    "expected": [
+      "https://example.com/nf",
+      "https://example.com/after"
+    ]
+  },
+  {
+    "id": "style-in-select",
+    "html": "<select><style>.x{}</style><option>1</option></select><a href=\"/after\">",
+    "selector": "a",
+    "baseUrl": "https://example.com/",
+    "expected": [
+      "https://example.com/after"
+    ]
+  },
+  {
     "id": "svg-links",
     "html": "<svg><a href=\"/svg-href\">s</a><a xlink:href=\"/svg-xlink\">x</a></svg>",
     "selector": "a",

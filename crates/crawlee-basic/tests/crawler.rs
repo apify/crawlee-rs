@@ -127,6 +127,36 @@ async fn add_requests_filters_each_batch_as_it_is_read() {
     assert_eq!(all, ["https://a.dev/skip-1", "https://a.dev/skip-2"]);
 }
 
+/// `createRequestOptions` in JS: a URL that does not parse is dropped without failing the call,
+/// and a relative one is resolved against the base URL.
+#[tokio::test]
+async fn adding_requests_drops_bad_urls_and_resolves_relative_ones() {
+    let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let log = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push((ctx.request().url.clone(), ctx.request().unique_key.clone()));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(["https://a.dev/", "not a url"]).await.unwrap();
+    assert_eq!(*seen.lock(), [("https://a.dev/".to_owned(), "https://a.dev".to_owned())]);
+
+    seen.lock().clear();
+    let options =
+        crawlee_basic::CrawlerAddRequestsOptions::new().base_url(url::Url::parse("https://a.dev/list/").unwrap());
+    let result = crawler.add_requests_with_options(["/page/2", "http://[bad"], options).await.unwrap();
+    assert_eq!(result.added_requests.len(), 1);
+    crawler.run(Vec::<String>::new()).await.unwrap();
+    assert_eq!(*seen.lock(), [("https://a.dev/page/2".to_owned(), "https://a.dev/page/2".to_owned())]);
+}
+
 /// A request keeps the strategy it already had, as JS's `Request` constructor does (`??=`).
 #[tokio::test]
 async fn adding_a_request_keeps_its_strategy() {
@@ -524,6 +554,74 @@ async fn pipeline_cleanups_get_the_failure_after_the_error_handlers() {
 
     crawler.run(["https://a.dev/"]).await.unwrap();
     assert_eq!(*seen.lock(), ["error handler", "cleanup 0: Some(\"boom\")", "cleanup 1: None"]);
+}
+
+#[tokio::test]
+async fn a_session_error_of_the_error_handler_takes_the_error_flow_again() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let in_error_handler = calls.clone();
+    let failed: Arc<Mutex<Vec<String>>> = Arc::default();
+    let in_failed_handler = failed.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(1)
+        .request_handler(|_ctx: BasicContext| async { anyhow::bail!("boom") })
+        .error_handler(move |_ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let calls = in_error_handler.clone();
+            async move {
+                if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    return Err(SessionError::new("rotate").into());
+                }
+                Ok(())
+            }
+        })
+        .failed_request_handler(move |ctx: BasicContext, error: Arc<anyhow::Error>| {
+            let failed = in_failed_handler.clone();
+            async move {
+                failed.lock().push(format!("{} {}", ctx.request().retry_count, error));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    // JS: the `SessionError` reaches the catch of `runTaskFunction`, which retries the request
+    // (the error handler sees it again) instead of stopping the crawl.
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(*failed.lock(), ["1 boom"]);
+}
+
+#[tokio::test]
+async fn a_fatal_error_leaves_the_other_running_requests_to_finish() {
+    let (done, finished) = tokio::sync::oneshot::channel::<()>();
+    let done = Arc::new(Mutex::new(Some(done)));
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .min_concurrency(2)
+        .request_handler(move |ctx: BasicContext| {
+            let done = done.clone();
+            async move {
+                if ctx.request().url.ends_with("/fatal") {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    return Err(CriticalError::new("stop everything").into());
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(done) = done.lock().take() {
+                    let _ = done.send(());
+                }
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    // JS: `AutoscaledPool` rejects its promise and leaves the running tasks be.
+    crawler.run(["https://a.dev/slow", "https://a.dev/fatal"]).await.unwrap_err();
+    tokio::time::timeout(Duration::from_secs(5), finished)
+        .await
+        .expect("the slow request still finishes")
+        .expect("the slow request is not cancelled");
 }
 
 #[tokio::test]

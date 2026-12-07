@@ -230,6 +230,9 @@ const linkCases: { id: string; html: string; selector?: string; baseUrl: string 
     { id: 'nested-anchors', html: '<a href="/outer"><a href="/inner">i</a></a>', baseUrl: 'https://example.com/' },
     { id: 'links-in-script-and-comments', html: '<script>var s = "<a href=\'/in-script\'>x</a>";</script><!-- <a href="/in-comment">c</a> --><a href="/real">r</a>', baseUrl: 'https://example.com/' },
     { id: 'template-and-noscript', html: '<template><a href="/in-template">t</a></template><noscript><a href="/in-noscript">n</a></noscript>', baseUrl: 'https://example.com/' },
+    { id: 'raw-text-elements', html: '<iframe><a href="/if"></iframe><noembed><a href="/ne"></noembed><a href="/ok">', baseUrl: 'https://example.com/' },
+    { id: 'frameset-then-script', html: '<frameset><frame src="/f"></frameset><script>var a = 1;</script><noframes><a href="/nf"></noframes><a href="/after">', baseUrl: 'https://example.com/' },
+    { id: 'style-in-select', html: '<select><style>.x{}</style><option>1</option></select><a href="/after">', baseUrl: 'https://example.com/' },
     { id: 'svg-links', html: '<svg><a href="/svg-href">s</a><a xlink:href="/svg-xlink">x</a></svg>', baseUrl: 'https://example.com/' },
 ];
 write(

@@ -672,6 +672,26 @@ impl RequestFilter {
     /// strategy, robots.txt and transform; a skipped request is kept for the report.
     async fn apply(&self, mut request: Request) -> Result<Option<Request>, EnqueueError> {
         let options = &self.options;
+        // `createRequestOptions`: a URL that does not parse, resolved against the base URL, is
+        // dropped without a word; a relative one is resolved (and its unique key computed from
+        // the resolved URL), while an absolute one is kept as written.
+        if Url::parse(&request.url).is_err() {
+            let Some(resolved) = options.base_url.as_ref().and_then(|base| base.join(&request.url).ok()) else {
+                return Ok(None);
+            };
+            let default_unique_key = request.has_default_unique_key();
+            request.url = resolved.to_string();
+            if default_unique_key {
+                request.unique_key = crawlee_core::request::compute_unique_key(
+                    &request.url,
+                    &request.method,
+                    request.payload.as_deref(),
+                    false,
+                    false,
+                    false,
+                );
+            }
+        }
         // Links with another scheme than http(s) (`mailto:`, `javascript:`, ...) are dropped
         // before any other filter and not reported as skipped, with one warning per call.
         // Without a base URL, the request queue refuses them instead.

@@ -1938,7 +1938,9 @@ where
         match joined {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) => {
-                tasks.abort_all();
+                // The run fails without waiting for the other running requests, which go on until
+                // they settle, as `AutoscaledPool` only rejects its promise.
+                tasks.detach_all();
                 // A critical error is not logged here, as in JS: the caller of `run` gets it.
                 if ErrorKind::of(&err) != ErrorKind::Critical {
                     tracing::error!(error = %format!("{err:#}"), "runTaskFunction failed.");
@@ -1947,7 +1949,7 @@ where
             }
             Err(join_error) if join_error.is_cancelled() => Ok(()),
             Err(join_error) => {
-                tasks.abort_all();
+                tasks.detach_all();
                 let err = anyhow::anyhow!("request task failed: {join_error}");
                 tracing::error!(error = %err, "runTaskFunction failed.");
                 Err(err)
@@ -2243,7 +2245,15 @@ where
             let _ = tokio::time::timeout(internal_timeout, reclaim).await;
         }
         if let Some(secondary) = secondary {
-            return Err(secondary);
+            if ErrorKind::of(&secondary) != ErrorKind::Session {
+                return Err(secondary);
+            }
+            // A `SessionError` of the error handling takes the normal error flow again, as the
+            // catch of `runTaskFunction` gives it: retried or failed for good, its session
+            // retired. Without the internal timeout or a state of its own; an error now stops the
+            // crawl.
+            self.request_function_error_handler(shared, attempt, &mut request, secondary, ErrorKind::Session).await?;
+            return Ok(());
         }
         // An error that retires the session (or is the domain's) does not count against it.
         if !kind.absolves_session()

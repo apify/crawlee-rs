@@ -264,7 +264,7 @@ where
     let guard = in_progress.start();
     let wait_between_batches = options.wait_between_batches;
     let awaits_remainder = options.wait_for_all_requests_to_be_added;
-    let remainder = tokio::spawn(async move {
+    let remainder = async move {
         let _guard = guard;
         let mut added = Vec::new();
         let mut failures = Vec::new();
@@ -298,18 +298,18 @@ where
             return Err(StorageError::Backend(Box::new(BackgroundBatchesError { errors: failures })));
         }
         Ok((added, chunks))
-    });
+    };
 
-    if options.wait_for_all_requests_to_be_added {
-        let (rest_added, chunks) = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
+    // An awaited remainder runs in the caller's task, and so in its storage transaction, which
+    // records its requests too. One that is not awaited may outlive the transaction, so it runs
+    // without one, as in JS (`withDirectStorageAccess`): a task does not inherit task-locals.
+    if awaits_remainder {
+        let (rest_added, chunks) = remainder.await?;
         added_requests.extend(rest_added);
         let requests_over_limit = over_limit(chunks).await?;
         return Ok(AddRequestsBatchedResult { added_requests, requests_over_limit, ..Default::default() });
     }
-    let remainder = tokio::spawn(async move {
-        let (added, _) = remainder.await.map_err(|err| StorageError::Backend(Box::new(err)))??;
-        Ok(added)
-    });
+    let remainder = tokio::spawn(async move { remainder.await.map(|(added, _)| added) });
     Ok(AddRequestsBatchedResult {
         added_requests,
         wait_for_all_requests_to_be_added: Some(remainder),
@@ -354,6 +354,30 @@ mod tests {
         assert!(result.wait_for_all_requests_to_be_added.is_none(), "every batch is awaited");
         assert_eq!(urls(&result.requests_over_limit), ["https://example.com/e"]);
         assert_eq!(queue.get_info().await.unwrap().total_request_count, 4);
+    }
+
+    /// JS runs an awaited remainder in the transaction it was called in, and one that is not
+    /// awaited outside of it (`withDirectStorageAccess`).
+    #[tokio::test]
+    async fn only_awaited_batches_are_recorded_in_the_transaction() {
+        use crate::transaction::StorageTransaction;
+
+        for (wait, recorded) in [(true, 3), (false, 1)] {
+            let queue = queue().await;
+            let options = AddRequestsBatchedOptions {
+                batch_size: 1,
+                wait_between_batches: Duration::ZERO,
+                wait_for_all_requests_to_be_added: wait,
+                ..Default::default()
+            };
+            let tx = Arc::new(StorageTransaction::new());
+            let result = tx.run(queue.add_requests_batched(requests(&["a", "b", "c"]).into(), options)).await.unwrap();
+            if let Some(remainder) = result.wait_for_all_requests_to_be_added {
+                remainder.await.unwrap().unwrap();
+            }
+            assert_eq!(tx.view().enqueued_urls.len(), recorded, "waiting: {wait}");
+            assert_eq!(queue.get_info().await.unwrap().total_request_count, 3);
+        }
     }
 
     #[tokio::test]

@@ -153,6 +153,11 @@ pub struct TransactionView {
     pub dataset_items: Vec<TransactionDatasetItem>,
     /// The requests added to the request queue, as they were added: filtered, but with duplicates
     /// and requests already in the queue.
+    ///
+    /// One gap, as in JS: unless the caller of `add_requests_batched` waits for every batch
+    /// (`wait_for_all_requests_to_be_added`, which `enqueue_links` sets when a crawl limit
+    /// applies), the batches after the first are added by a background writer that outlives the
+    /// transaction and are not recorded here.
     pub enqueued_urls: Vec<EnqueuedUrl>,
     /// The key-value store changes, by store id and key, the last one of each key.
     pub key_value_store_changes: BTreeMap<String, BTreeMap<String, KeyValueChange>>,

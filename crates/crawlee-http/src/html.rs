@@ -18,7 +18,7 @@ use crawlee_basic::{
     AddRequestsBatchedResult, BasicContext, BasicCrawlerBuilder, CrawlingContext, EnqueueLinksOptions, Middleware,
     NavigationSkippedError, Then,
 };
-use crawlee_utils::links::{DEFAULT_LINK_SELECTOR, LinkExtractionError, extract_links, is_streaming_selector};
+use crawlee_utils::links::{DEFAULT_LINK_SELECTOR, extract_links, is_streaming_selector};
 
 use crate::body::Body;
 use crate::http::{HttpContext, HttpCrawlerOptions, HttpPipeline};
@@ -586,12 +586,11 @@ impl HtmlContext {
         // The streaming extractor tokenizes HTML; XML goes through its DOM, as in JS.
         if is_streaming_selector(&selector) && !self.http.content_type().parses_as_xml() {
             // Streaming extraction: no DOM, linear time.
+            // A selector it cannot match, or a document it cannot read, goes to the DOM, which
+            // reads any document.
             return match extract_links(self.http.text().as_bytes(), &selector, &base) {
                 Ok(links) => Ok(links),
-                Err(LinkExtractionError::UnsupportedSelector { .. }) => {
-                    self.extract_links_from_dom(selector, base).await
-                }
-                Err(err) => Err(err.into()),
+                Err(_) => self.extract_links_from_dom(selector, base).await,
             };
         }
         self.extract_links_from_dom(selector, base).await
