@@ -683,3 +683,74 @@ async fn skip_navigation_runs_the_handler_without_a_response() {
         })]
     );
 }
+
+/// Sets its flag when dropped.
+struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for DropFlag {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// A request that fails before its body is read releases the connection: the response is dropped
+/// with the error, and the server sees the client go (JS cancels the body for this, #4528 and
+/// #4539). The body never ends, so only the client closing the connection stops it.
+#[tokio::test]
+async fn a_body_that_is_never_read_releases_the_connection() {
+    let failing_hook = || {
+        options()
+            .post_navigation_hook(|_ctx: PostNavigationContext| async { anyhow::bail!("post-navigation hook failed") })
+    };
+    for (content_type, options, expected) in [
+        ("application/octet-stream", options(), "served Content-Type application/octet-stream"),
+        ("text/html", failing_hook(), "post-navigation hook failed"),
+    ] {
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = closed.clone();
+        let app = Router::new().route(
+            "/endless",
+            get(move || {
+                let guard = DropFlag(flag.clone());
+                async move {
+                    // A chunk every 10 ms, for as long as the client reads them.
+                    let chunks = futures::stream::unfold(guard, |guard| async move {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        Some((Ok::<_, std::io::Error>(Bytes::from(vec![b'x'; 1024])), guard))
+                    });
+                    ([(header::CONTENT_TYPE, content_type)], Body::from_stream(chunks))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let failed = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        let messages = failed.clone();
+        let crawler = HttpCrawler::builder_with_options(options)
+            .services(Services::in_memory())
+            .max_request_retries(0)
+            .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+            .failed_request_handler(move |ctx: BasicContext, _err: Arc<anyhow::Error>| {
+                let messages = messages.clone();
+                async move {
+                    messages.lock().extend(ctx.request().error_messages.iter().cloned());
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        crawler.run([format!("http://{addr}/endless")]).await.unwrap();
+
+        let failed = failed.lock().clone();
+        assert_eq!(failed.len(), 1, "{content_type}: {failed:?}");
+        assert!(failed[0].contains(expected), "{content_type}: {failed:?}");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !closed.load(Ordering::SeqCst) && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(closed.load(Ordering::SeqCst), "{content_type}: the connection is still open");
+        drop(crawler);
+    }
+}
