@@ -717,7 +717,7 @@ impl HttpPipeline {
         // Errors are often sent as JSON, so its message comes first: `${message}`, or the whole
         // body as `util.inspect` writes it when the message is missing or falsy.
         if content_type.mime == MIME_JSON
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+            && let Ok(json) = crawlee_utils::js::from_json::<serde_json::Value>(text)
         {
             let message = match json.get("message") {
                 Some(message) if !inspect::is_falsy(message) => inspect::template_string(message),
@@ -757,7 +757,11 @@ impl HttpPipeline {
 
     fn map_client_error(&self, err: HttpClientError) -> anyhow::Error {
         match err {
-            HttpClientError::Proxy(message) => SessionError::new(message).into(),
+            // `isProxyError` of JS, whose `ECONNREFUSED` and `ECONNRESET` match retires the
+            // session with or without a proxy.
+            HttpClientError::Proxy(message) | HttpClientError::ConnectionRefusedOrReset(message) => {
+                SessionError::new(message).into()
+            }
             HttpClientError::Timeout(_) => self.navigation_timed_out(),
             err => err.into(),
         }
@@ -950,9 +954,15 @@ impl Middleware<BasicContext> for HttpPipeline {
             return Err(SessionError::new(reason).into());
         }
         if let Some(strategy) = out_of_scope {
-            let url = http_ctx.url();
+            let request = http_ctx.request();
+            let loaded_url = http_ctx.url();
             return Err(RequestSkipped {
-                reason: format!("redirected to {url} outside of the '{strategy}' enqueue strategy"),
+                reason: format!(
+                    "Skipping request {} (starting url: {} -> loaded url: {loaded_url}) because it does not match the \
+                     enqueue strategy ({strategy}).",
+                    request.id.as_deref().unwrap_or_default(),
+                    request.url
+                ),
             }
             .into());
         }

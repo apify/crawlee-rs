@@ -19,6 +19,7 @@ base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
 crawlee-storage = { workspace = true, optional = true }
+crawlee-http-client.workspace = true
 crawlee-utils.workspace = true
 flate2.workspace = true
 futures.workspace = true

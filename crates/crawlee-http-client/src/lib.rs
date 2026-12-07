@@ -278,6 +278,10 @@ pub enum HttpClientError {
     Proxy(String),
     #[error("Connection error: {0}")]
     Connect(String),
+    /// The connection was refused or reset (Node's `ECONNREFUSED` and `ECONNRESET`), without a
+    /// proxy. The crawler retires the session for these, as for proxy errors.
+    #[error("Connection error: {0}")]
+    ConnectionRefusedOrReset(String),
     /// [`HttpResponse::json`] of a body that is not valid JSON of the expected shape.
     #[error("Invalid JSON in the response body: {0}")]
     Json(String),

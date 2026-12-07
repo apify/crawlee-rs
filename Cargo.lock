@@ -449,6 +449,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "crawlee-http-client",
  "crawlee-storage",
  "crawlee-utils",
  "fancy-regex",

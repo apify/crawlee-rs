@@ -34,8 +34,8 @@ pub use crate::storage::request_loader::{
     PacingScope, PacingSignal, RequestLoader, RequestManagerFactory, RequestManagerTandem, RequestSourceStatus,
 };
 pub use crate::storage::request_queue::{
-    RequestManager, RequestQueue, RequestQueueStats, RequestsFromUrl, URL_NO_COMMAS_REGEX, URL_WITH_COMMAS_REGEX,
-    UrlListFetcher, UrlRegex, download_list_of_urls, extract_urls,
+    HttpUrlListFetcher, RequestManager, RequestQueue, RequestQueueStats, RequestsFromUrl, URL_NO_COMMAS_REGEX,
+    URL_WITH_COMMAS_REGEX, UrlListFetcher, UrlRegex, download_list_of_urls, extract_urls,
 };
 pub use crate::storage::spilling::{SpillingOptions, SpillingRequestQueueBackend};
 pub use crate::system_info::SystemInfo;

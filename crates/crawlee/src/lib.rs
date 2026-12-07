@@ -41,7 +41,7 @@ pub use crawlee_core::global_storages::key_value_store;
 
 pub use crawlee_basic::{
     AddRequestsBatchedResult, BasicContext, BasicCrawler, CrawlerOptions, CrawlerSession, CrawlingContext,
-    EnqueueLinksOptions, FinalStatistics, ProxyConfiguration, Router, SessionPoolOptions,
+    EnqueueLinksOptions, FinalStatistics, ProxyConfiguration, RespectRobotsTxtFile, Router, SessionPoolOptions,
 };
 pub use crawlee_core::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError,

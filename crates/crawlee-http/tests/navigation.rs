@@ -425,6 +425,28 @@ async fn an_unreachable_proxy_retires_the_session_of_each_attempt() {
     assert_eq!(usable, [true, true, false]);
 }
 
+/// A refused connection retires the session without a proxy too, as JS's `ECONNREFUSED` match
+/// (`isProxyError`) does: the session picks the client's fingerprint, so a new one can help.
+#[tokio::test]
+async fn a_refused_direct_connection_retires_the_session() {
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let failed: Arc<parking_lot::Mutex<Vec<(bool, bool)>>> = Arc::default();
+    let record = failed.clone();
+    let crawler = HttpCrawler::builder()
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+        .failed_request_handler(move |ctx: BasicContext, err: Arc<anyhow::Error>| {
+            let is_session_error = err.chain().any(|cause| cause.is::<crawlee_core::SessionError>());
+            record.lock().push((is_session_error, ctx.session().unwrap().is_usable()));
+            async move { Ok(()) }
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://127.0.0.1:{port}/")]).await.unwrap();
+    assert_eq!(*failed.lock(), [(true, false)]);
+}
+
 /// `querySelectorAll` / `querySelectorOne` / `waitForSelector` / `parseWithCheerio` of the HTTP
 /// crawler's context.
 #[tokio::test]

@@ -5,6 +5,7 @@ use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use crawlee_http_client::HttpClient;
 use parking_lot::Mutex;
 use regex::{Regex, RegexBuilder};
 
@@ -77,11 +78,46 @@ pub trait RequestManager: RequestLoader {
 }
 
 /// Downloads a URL list for [`RequestQueue::add_requests_from_url`] (the `httpClient` of
-/// `downloadListOfUrls` in JS). Crawlers set one built on their HTTP client.
+/// `downloadListOfUrls` in JS). Without one, the lists are downloaded with
+/// [`HttpUrlListFetcher::plain`], as JS downloads them with a `FetchHttpClient`.
 #[async_trait]
 pub trait UrlListFetcher: Send + Sync {
     /// The body of a `GET` of `url`.
     async fn fetch(&self, url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, BoxError>;
+}
+
+/// Downloads the lists of URLs of `requestsFromUrl` sources with an [`HttpClient`] (the
+/// `httpClient` of `downloadListOfUrls`): give it to a [`RequestList`](crate::RequestList) or a
+/// [`RequestQueue`]. The body is read whatever the status, as in JS.
+pub struct HttpUrlListFetcher(Arc<dyn HttpClient>);
+
+impl HttpUrlListFetcher {
+    pub fn new(client: Arc<dyn HttpClient>) -> Self {
+        HttpUrlListFetcher(client)
+    }
+
+    /// The default: a plain client, without a browser fingerprint (`FetchHttpClient` in JS).
+    pub fn plain() -> Self {
+        HttpUrlListFetcher(crawlee_http_client::default_client())
+    }
+}
+
+#[async_trait]
+impl UrlListFetcher for HttpUrlListFetcher {
+    async fn fetch(&self, url: &str, proxy_url: Option<&str>) -> Result<Vec<u8>, BoxError> {
+        let options = crawlee_http_client::SendOptions {
+            proxy_url: proxy_url.map(url::Url::parse).transpose()?,
+            ..Default::default()
+        };
+        let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
+        Ok(self.0.send_request(request, &options).await?.bytes().await?.to_vec())
+    }
+}
+
+/// The fetcher of the URL lists without one of their own.
+fn default_url_list_fetcher() -> &'static HttpUrlListFetcher {
+    static FETCHER: LazyLock<HttpUrlListFetcher> = LazyLock::new(HttpUrlListFetcher::plain);
+    &FETCHER
 }
 
 /// The URLs [`RequestsFromUrl`] finds by default (`URL_NO_COMMAS_REGEX` of `@crawlee/utils`).
@@ -108,12 +144,13 @@ pub static URL_WITH_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     .expect("a valid regex")
 });
 
-/// Downloads the list at `url` with `fetcher` (through `proxy_url`, if set), and returns the URLs
+/// Downloads the list at `url` with `fetcher` ([`HttpUrlListFetcher::plain`] by default, through
+/// `proxy_url`, if set), and returns the URLs
 /// in it, as `downloadListOfUrls` of `@crawlee/utils`: the body is decoded with `encoding` (a
 /// Node `Buffer` encoding, `utf8` by default), a leading byte order mark is dropped, and URLs are
 /// what `regex` matches ([`URL_NO_COMMAS_REGEX`] by default).
 pub async fn download_list_of_urls(
-    fetcher: &dyn UrlListFetcher,
+    fetcher: Option<&dyn UrlListFetcher>,
     url: &str,
     encoding: Option<&str>,
     regex: Option<&UrlRegex>,
@@ -122,6 +159,7 @@ pub async fn download_list_of_urls(
     if !crawlee_utils::is_allowed_url_scheme(url) {
         return Err(format!("Invalid URL '{url}': {}.", crawlee_utils::UNSUPPORTED_SCHEME_MESSAGE).into());
     }
+    let fetcher = fetcher.unwrap_or_else(|| default_url_list_fetcher());
     let body = fetcher.fetch(url, proxy_url).await?;
     let encoding = encoding.unwrap_or("utf8");
     let text = crate::storage::key_value_store::buffer_to_string(&body, encoding)
@@ -263,9 +301,7 @@ impl RequestsFromUrl {
         let cannot_fetch = |err: &dyn std::fmt::Display| {
             StorageError::Backend(format!("Cannot fetch a request list from {requests_from_url}: {err}").into())
         };
-        let fetcher = fetcher.ok_or_else(|| {
-            cannot_fetch(&"no URL list fetcher was set; set one with RequestQueue::set_url_list_fetcher")
-        })?;
+        let fetcher = fetcher.unwrap_or_else(|| default_url_list_fetcher());
         let body = fetcher.fetch(requests_from_url, proxy_url).await.map_err(|err| cannot_fetch(&err))?;
         let urls = extract_urls(&String::from_utf8_lossy(&body), self.regex.as_ref());
         if urls.is_empty() {
@@ -743,11 +779,6 @@ impl RequestQueue {
         *self.url_list_proxy.lock() = Some(Arc::new(proxy_url));
     }
 
-    /// Whether a [`UrlListFetcher`] was set.
-    pub fn has_url_list_fetcher(&self) -> bool {
-        self.url_list_fetcher.lock().is_some()
-    }
-
     /// Downloads the list at `source.requests_from_url`, and adds a request for every URL in it
     /// with [`add_requests_batched`](RequestManager::add_requests_batched): the first batch before
     /// returning, the rest in the background (`addRequest({ requestsFromUrl })` in JS). Returns
@@ -954,22 +985,25 @@ mod tests {
     async fn downloads_a_list_of_urls_as_in_js() {
         // A byte order mark first, and a Latin-1 body, as `downloadListOfUrls({ encoding })`.
         let fetcher = FixedFetcher { body: "\u{feff}https://a.com/x,y https://b.com/", ..Default::default() };
-        let urls =
-            download_list_of_urls(&fetcher, "https://list.test/", None, None, Some("http://p.test")).await.unwrap();
+        let urls = download_list_of_urls(Some(&fetcher), "https://list.test/", None, None, Some("http://p.test"))
+            .await
+            .unwrap();
         assert_eq!(urls, ["https://a.com/x", "https://b.com/"]);
         assert_eq!(*fetcher.proxies.lock(), [Some("http://p.test".to_owned())]);
 
         let with_commas: UrlRegex = URL_WITH_COMMAS_REGEX.clone().into();
-        let urls = download_list_of_urls(&fetcher, "https://list.test/", None, Some(&with_commas), None).await.unwrap();
+        let urls =
+            download_list_of_urls(Some(&fetcher), "https://list.test/", None, Some(&with_commas), None).await.unwrap();
         assert_eq!(urls, ["https://a.com/x,y", "https://b.com/"]);
 
         // The two UTF-8 bytes of `é` read as Latin-1 are `Ã©`, and `©` ends the URL.
         let latin1 = FixedFetcher { body: "https://a.com/\u{e9}", ..Default::default() };
-        let urls = download_list_of_urls(&latin1, "https://list.test/", None, None, None).await.unwrap();
+        let urls = download_list_of_urls(Some(&latin1), "https://list.test/", None, None, None).await.unwrap();
         assert_eq!(urls, ["https://a.com/\u{e9}"]);
-        let urls = download_list_of_urls(&latin1, "https://list.test/", Some("latin1"), None, None).await.unwrap();
+        let urls =
+            download_list_of_urls(Some(&latin1), "https://list.test/", Some("latin1"), None, None).await.unwrap();
         assert_eq!(urls, ["https://a.com/\u{c3}"]);
-        assert!(download_list_of_urls(&latin1, "https://list.test/", Some("koi8-r"), None, None).await.is_err());
+        assert!(download_list_of_urls(Some(&latin1), "https://list.test/", Some("koi8-r"), None, None).await.is_err());
     }
     use crate::storage::batched_adds::AddRequestsBatchedOptions;
     use crate::storage::memory::MemoryStorageBackend;
@@ -1427,8 +1461,21 @@ mod tests {
         let source = RequestsFromUrl::new("https://example.com/list.txt")
             .request(|url| Request::builder(url).label("LIST").build());
 
-        let err = queue.add_requests_from_url(source.clone(), false).await.unwrap_err();
-        assert!(err.to_string().contains("set_url_list_fetcher"), "{err}");
+        // Without a fetcher, with a plain HTTP client, as JS's `FetchHttpClient`.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0; 4096]).await.unwrap();
+            let body = "https://plain.com/1";
+            let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n", body.len());
+            socket.write_all(format!("{head}{body}").as_bytes()).await.unwrap();
+        });
+        let plain = RequestsFromUrl::new(format!("http://{address}/list.txt"));
+        let added = queue.add_requests_from_url(plain, false).await.unwrap();
+        assert_eq!(added.len(), 1);
+        assert_eq!(queue.fetch_next_request().await.unwrap().unwrap().url, "https://plain.com/1");
 
         let fetcher =
             Arc::new(FixedFetcher { body: "https://a.com/1\nhttps://a.com/2 https://a.com/1", ..Default::default() });

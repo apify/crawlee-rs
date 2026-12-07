@@ -719,6 +719,47 @@ async fn context_opens_other_key_value_stores_and_writes_to_them_transactionally
     assert_eq!(store.get_value::<u32>("attempt-1").await.unwrap(), Some(1));
 }
 
+/// The router checks a request against its typed route before the middlewares, as JS's
+/// `#validateRequest`: they see the parsed `user_data`, and do not run for an invalid one.
+#[tokio::test]
+async fn router_middlewares_run_after_the_user_data_is_validated() {
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Detail {
+        sku: u32,
+        #[serde(default = "usd")]
+        currency: String,
+    }
+    fn usd() -> String {
+        "USD".to_owned()
+    }
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let router = Router::<BasicContext>::new();
+    let log = seen.clone();
+    router.use_middleware(move |ctx: BasicContext| {
+        log.lock().push(Value::Object(ctx.request().user_data.clone()));
+        async move { Ok(ctx) }
+    });
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_request_retries(0)
+        .request_handler(router.clone())
+        .build()
+        .unwrap();
+    // Added before the typed route exists, so not checked when added.
+    let detail = |url: &str, user_data: Value| {
+        Request::builder(url).label("DETAIL").user_data(&user_data).unwrap().build().unwrap()
+    };
+    crawler
+        .add_requests([detail("https://a.dev/ok", json!({ "sku": 1 })), detail("https://a.dev/bad", json!({}))])
+        .await
+        .unwrap();
+    router.add_typed_handler("DETAIL", |_ctx: BasicContext, _detail: Detail| async move { Ok(()) });
+
+    let stats = crawler.run(Vec::<String>::new()).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 1));
+    assert_eq!(*seen.lock(), [json!({ "sku": 1, "currency": "USD", "label": "DETAIL" })]);
+}
+
 #[tokio::test]
 async fn router_middlewares_run_in_order_before_the_route() {
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
@@ -1523,6 +1564,39 @@ async fn a_crawl_resumes_with_its_statistics_and_state() {
     assert_eq!(read("CRAWLEE_CRAWLER_STATISTICS_resume")["requestsSucceeded"], 3);
 }
 
+/// JS adds the start requests of `run` before it restores the statistics of the crawl it
+/// resumes, so their limit counts from zero; the limit on handled requests still holds.
+#[tokio::test]
+async fn a_resumed_crawl_adds_its_start_requests_before_restoring_statistics() {
+    noop_crawler().build().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let crawl = |purge_on_start: bool, urls: Vec<&'static str>| {
+        let configuration =
+            Configuration { storage_dir: dir.path().to_owned(), purge_on_start, ..Configuration::default() };
+        let (skipped, on_skipped) = skip_log();
+        async move {
+            let crawler = BasicCrawler::builder()
+                .services(Services::from_configuration(configuration))
+                .id("resume-limit")
+                .max_requests_per_crawl(3)
+                // One request at a time, so that the limit stops the second one before it starts.
+                .max_concurrency(1)
+                .on_skipped_request(on_skipped)
+                .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+                .build()
+                .unwrap();
+            let stats = crawler.run(urls).await.unwrap();
+            let skipped = skipped.lock().iter().map(|(url, _)| url.clone()).collect::<Vec<_>>();
+            (stats.requests_succeeded, skipped)
+        }
+    };
+
+    assert_eq!(crawl(true, vec!["https://a.dev/1", "https://a.dev/2"]).await, (2, vec![]));
+    let (succeeded, skipped) = crawl(false, vec!["https://a.dev/3", "https://a.dev/4"]).await;
+    assert!(skipped.is_empty(), "both are added: {skipped:?}");
+    assert_eq!(succeeded, 3, "and one more is handled");
+}
+
 #[tokio::test]
 async fn aborting_pauses_the_crawl_and_status_messages_are_emitted() {
     use crawlee_core::{Event, EventKind};
@@ -1759,7 +1833,7 @@ async fn context_add_requests_skips_what_is_too_deep_disallowed_or_filtered_out(
     let crawler = BasicCrawler::builder()
         .services(services())
         .max_crawl_depth(1)
-        .respect_robots_txt(true)
+        .respect_robots_txt_file(true)
         .http_client(Arc::new(RobotsClient))
         .on_skipped_request(on_skipped)
         .request_handler(move |ctx: BasicContext| {
@@ -1819,7 +1893,7 @@ async fn robots_txt_is_checked_after_the_filters() {
     let fetched = Arc::new(Mutex::new(Vec::new()));
     let crawler = BasicCrawler::builder()
         .services(services())
-        .respect_robots_txt(true)
+        .respect_robots_txt_file(true)
         .http_client(Arc::new(CountingRobotsClient(fetched.clone())))
         .on_skipped_request(on_skipped)
         .request_handler(|ctx: BasicContext| async move {
@@ -2779,7 +2853,7 @@ async fn the_status_message_counts_the_total_and_can_go_to_a_callback() {
         .services(services())
         .max_concurrency(1)
         .options(crawlee_basic::CrawlerOptions {
-            status_message_interval: Duration::from_millis(50),
+            status_message_logging_interval: Duration::from_millis(50),
             ..Default::default()
         })
         .status_message_callback(move |status: crawlee_basic::StatusMessageInfo| {
@@ -2797,25 +2871,6 @@ async fn the_status_message_counts_the_total_and_can_go_to_a_callback() {
     crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
     let messages = messages.lock().clone();
     assert!(messages.iter().any(|message| message.starts_with("Crawled 1/2 pages")), "{messages:?}");
-}
-
-#[tokio::test]
-async fn the_default_queue_downloads_url_lists_with_the_crawler_http_client() {
-    let services = services();
-    let crawler = BasicCrawler::builder()
-        .services(services.clone())
-        .request_handler(|_ctx: BasicContext| async { Ok(()) })
-        .build()
-        .unwrap();
-    crawler.run(Vec::<Request>::new()).await.unwrap();
-    // The first crawler of the process uses the default queue, later ones a queue of their own;
-    // other tests in this binary create crawlers too.
-    let identifier = match crawler.id() {
-        "0" => crawlee_core::StorageIdentifier::Default,
-        id => crawlee_core::StorageIdentifier::Alias(format!("__default_{id}__")),
-    };
-    let queue = services.open_request_queue(&identifier).await.unwrap();
-    assert!(queue.has_url_list_fetcher());
 }
 
 #[tokio::test]
@@ -2891,6 +2946,47 @@ async fn crawls_a_request_list_through_the_queue() {
         .services(services.clone())
         .request_list(Arc::new(list.clone()))
         .request_manager(manager)
+        .request_handler(|_ctx: BasicContext| async { Ok(()) })
+        .build();
+    assert!(matches!(built, Err(crawlee_basic::BuildError::RequestListWithRequestManager)));
+}
+
+#[tokio::test]
+// `request_queue` is deprecated, as `requestQueue` is in v4, but still works.
+#[allow(deprecated)]
+async fn a_request_list_is_read_before_a_given_request_queue() {
+    use crawlee_core::RequestList;
+
+    let services = services();
+    let queue = Arc::new(services.open_request_queue(&StorageIdentifier::alias("given")).await.unwrap());
+    queue.add_requests(vec![Request::new("https://a.dev/queued")], false).await.unwrap();
+    let list = RequestList::open(&services, None, ["https://a.dev/listed"]).await.unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .max_concurrency(1)
+        .request_list(Arc::new(list.clone()))
+        .request_queue(queue.clone())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push(ctx.request().url.clone());
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+
+    crawler.run(Vec::<String>::new()).await.unwrap();
+    assert_eq!(*seen.lock(), ["https://a.dev/listed", "https://a.dev/queued"]);
+    assert_eq!(queue.handled_count().await.unwrap(), 2);
+
+    // `requestManager` cannot be combined with `requestQueue` either.
+    let built = BasicCrawler::builder()
+        .services(services.clone())
+        .request_queue(queue.clone())
+        .request_manager(queue)
         .request_handler(|_ctx: BasicContext| async { Ok(()) })
         .build();
     assert!(matches!(built, Err(crawlee_basic::BuildError::RequestListWithRequestManager)));
@@ -4285,6 +4381,34 @@ async fn an_empty_include_is_rejected() {
     assert_eq!(err.to_string(), "Too small: expected array to have >=1 items at `include` in `EnqueueUrlsOptions`");
     let added = crawler.add_requests(["https://a.dev/"]).await.unwrap();
     assert_eq!(added.added_requests.len(), 1);
+}
+
+/// A source with only a label gets the call's `user_data`, with its label set in it, as a JS
+/// source without `userData`; one with `user_data` of its own keeps it.
+#[tokio::test]
+async fn a_labelled_source_gets_the_user_data_of_the_call() {
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let log = seen.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .request_handler(move |ctx: BasicContext| {
+            let log = log.clone();
+            async move {
+                log.lock().push(Value::Object(ctx.request().user_data.clone()));
+                Ok(())
+            }
+        })
+        .build()
+        .unwrap();
+    let labelled = Request::builder("https://a.dev/1").label("DETAIL").build().unwrap();
+    let own = Request::builder("https://a.dev/2").user_data(&json!({ "own": true })).unwrap().build().unwrap();
+    let user_data = json!({ "page": 2, "label": "LIST" }).as_object().unwrap().clone();
+    let options = crawlee_basic::CrawlerAddRequestsOptions { user_data: Some(user_data), ..Default::default() };
+    crawler.add_requests_with_options([labelled, own], options).await.unwrap();
+    crawler.run(Vec::<String>::new()).await.unwrap();
+    let mut seen = seen.lock().clone();
+    seen.sort_by_key(|user_data| user_data.get("own").is_some());
+    assert_eq!(seen, [json!({ "page": 2, "label": "DETAIL" }), json!({ "own": true })]);
 }
 
 /// The parsed `user_data` of a typed route replaces what was added, its label kept, so the queue

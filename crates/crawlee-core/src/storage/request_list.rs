@@ -932,10 +932,6 @@ mod tests {
             RequestListOptions { persist_requests_key: Some("some-key".into()), ..RequestListOptions::default() };
         let checked = RequestList::open_with_options(&services, options).await.unwrap();
         assert_eq!(checked.total_count().await.unwrap(), 3);
-
-        // A remote list without a fetcher cannot be read.
-        let err = RequestList::open(&services, None, [RequestsFromUrl::new("http://example.com/l")]).await.unwrap_err();
-        assert!(err.to_string().contains("Cannot fetch a request list from http://example.com/l"), "{err}");
     }
 
     #[tokio::test]

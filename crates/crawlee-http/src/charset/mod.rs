@@ -2,7 +2,7 @@
 //!
 //! A label is looked up as browsers do, with the WHATWG Encoding Standard, and otherwise with the
 //! labels of `iconv-lite` (and Node), which Crawlee for JS decodes with: the DOS, Mac and other
-//! single-byte code pages, UTF-32 and CESU-8.
+//! single-byte code pages, UTF-32, CESU-8 and UTF-7.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -24,6 +24,9 @@ enum Codec {
     /// UTF-32 of the byte order its byte order mark, or its first characters, show.
     Utf32,
     Cesu8,
+    Utf7,
+    /// UTF-7 of IMAP mailbox names (RFC 3501): `&` shifts, `,` stands for `/`.
+    Utf7Imap,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,9 @@ enum Repr {
         big_endian: Option<bool>,
     },
     Cesu8,
+    Utf7 {
+        imap: bool,
+    },
 }
 
 /// A character encoding of response bodies.
@@ -66,8 +72,7 @@ impl Charset {
     }
 
     /// The encoding of a `charset` label: as the WHATWG Encoding Standard resolves it (browsers),
-    /// else as `iconv-lite` does (Crawlee for JS). `None` for a label neither knows, and for
-    /// UTF-7, which browsers do not decode.
+    /// else as `iconv-lite` does (Crawlee for JS). `None` for a label neither knows.
     pub fn for_label(label: &str) -> Option<Self> {
         let label = label.trim();
         let buffer_encoding = is_buffer_encoding(label);
@@ -90,6 +95,8 @@ impl Charset {
                 Codec::Utf32Be => Repr::Utf32 { big_endian: Some(true) },
                 Codec::Utf32 => Repr::Utf32 { big_endian: None },
                 Codec::Cesu8 => Repr::Cesu8,
+                Codec::Utf7 => Repr::Utf7 { imap: false },
+                Codec::Utf7Imap => Repr::Utf7 { imap: true },
             },
             buffer_encoding,
         ))
@@ -104,6 +111,8 @@ impl Charset {
             Repr::Utf32 { big_endian: Some(true) } => "utf32be",
             Repr::Utf32 { big_endian: None } => "utf32",
             Repr::Cesu8 => "cesu8",
+            Repr::Utf7 { imap: false } => "utf7",
+            Repr::Utf7 { imap: true } => "utf7imap",
         }
     }
 
@@ -137,6 +146,7 @@ impl Charset {
             }
             Repr::Utf32 { big_endian } => Cow::Owned(strip_bom(decode_utf32(bytes, big_endian))),
             Repr::Cesu8 => Cow::Owned(strip_bom(decode_cesu8(bytes))),
+            Repr::Utf7 { imap } => Cow::Owned(decode_utf7(bytes, imap)),
         }
     }
 }
@@ -261,6 +271,87 @@ fn decode_cesu8(bytes: &[u8]) -> String {
     String::from_utf16_lossy(&units)
 }
 
+/// UTF-7 as `iconv-lite` decodes it (RFC 2152, or RFC 3501 for IMAP): direct characters as ASCII,
+/// and after a `+` (`&`) base64 of UTF-16BE up to the first other byte, which a `-` ends without
+/// being written; `+-` (`&-`) is the shift character itself. Each base64 run is decoded on its own,
+/// dropping an odd last byte and a leading byte order mark. A run left open at the end is decoded
+/// in two parts, the whole groups of 8 characters and the rest, as the decoder's `write` and `end`
+/// do; the output of `write` drops a leading byte order mark once more.
+fn decode_utf7(bytes: &[u8], imap: bool) -> String {
+    let shift = if imap { b'&' } else { b'+' };
+    let is_base64 = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || (imap && byte == b',');
+    let ascii = |units: &mut Vec<u16>, run: &[u8]| {
+        units.extend(run.iter().map(|&byte| if byte < 0x80 { u16::from(byte) } else { 0xFFFD }));
+    };
+    let mut units: Vec<u16> = Vec::with_capacity(bytes.len());
+    let (mut in_base64, mut last) = (false, 0);
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if !in_base64 {
+            if byte == shift {
+                ascii(&mut units, &bytes[last..i]);
+                last = i + 1;
+                in_base64 = true;
+            }
+        } else if !is_base64(byte) {
+            if i == last && byte == b'-' {
+                units.push(u16::from(shift));
+            } else {
+                decode_utf7_base64(&mut units, &bytes[last..i]);
+            }
+            // A `-` ends the run without being written; another byte is read again, directly.
+            if byte != b'-' {
+                i -= 1;
+            }
+            last = i + 1;
+            in_base64 = false;
+        }
+        i += 1;
+    }
+    let mut rest = Vec::new();
+    if !in_base64 {
+        ascii(&mut units, &bytes[last..]);
+    } else {
+        let run = &bytes[last..];
+        let whole = run.len() - run.len() % 8;
+        decode_utf7_base64(&mut units, &run[..whole]);
+        decode_utf7_base64(&mut rest, &run[whole..]);
+    }
+    if units.first() == Some(&0xFEFF) {
+        units.remove(0);
+    }
+    units.extend(rest);
+    String::from_utf16_lossy(&units)
+}
+
+/// A base64 run of UTF-7 (only base64 characters, `,` for `/` in IMAP's), as Node's
+/// `Buffer.from(run, "base64")` and then `iconv.decode(…, "utf16-be")` read it.
+fn decode_utf7_base64(units: &mut Vec<u16>, run: &[u8]) {
+    let sextet = |byte: u8| match byte {
+        b'A'..=b'Z' => byte - b'A',
+        b'a'..=b'z' => byte - b'a' + 26,
+        b'0'..=b'9' => byte - b'0' + 52,
+        b'+' => 62,
+        _ => 63,
+    };
+    let (mut acc, mut bits) = (0u32, 0);
+    let mut decoded = Vec::with_capacity(run.len() * 3 / 4);
+    for &byte in run {
+        acc = (acc << 6) | u32::from(sextet(byte));
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            decoded.push((acc >> bits) as u8);
+        }
+    }
+    let start = units.len();
+    units.extend(decoded.as_chunks::<2>().0.iter().map(|&pair| u16::from_be_bytes(pair)));
+    if units.get(start) == Some(&0xFEFF) {
+        units.remove(start);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,7 +369,7 @@ mod tests {
         assert_eq!(name("UTF-32"), Some("utf32"));
         assert_eq!(name("windows-1252:1998"), Some("windows1252"), "iconv-lite's, without a WHATWG label");
         assert_eq!(name("Shift_JIS"), Some("Shift_JIS"));
-        assert_eq!(name("utf-7"), None, "browsers do not decode UTF-7");
+        assert_eq!(name("utf-7"), Some("utf7"), "iconv-lite's, which browsers do not decode");
         assert_eq!(name("no-such-charset"), None);
     }
 
@@ -299,6 +390,22 @@ mod tests {
         assert_eq!(auto.decode(b"\0\0\0h\0\0\0i"), "hi", "big-endian by its characters");
         assert_eq!(auto.decode(b"h\0\0\0i\0"), "h\u{FFFD}", "an incomplete last character");
         assert_eq!(le.decode(b"\0\0\x11\0"), "\u{FFFD}", "beyond U+10FFFF");
+    }
+
+    #[test]
+    fn utf7_decodes_as_in_iconv_lite() {
+        let utf7 = Charset::for_label("UTF-7").unwrap();
+        // Outputs of `iconv.decode(Buffer.from(input), "utf7")` with iconv-lite 0.7.3.
+        assert_eq!(utf7.decode(b"Hi Mom -+Jjo--!"), "Hi Mom -\u{263A}-!");
+        assert_eq!(utf7.decode(b"A+ImIDkQ."), "A\u{2262}\u{391}.", "a run ended by another byte");
+        assert_eq!(utf7.decode(b"1 +- 1"), "1 + 1");
+        assert_eq!(utf7.decode(b"+2D3eAA-"), "\u{1F600}", "a surrogate pair");
+        assert_eq!(utf7.decode(b"+AGEAYgBjAGQ"), "abcd", "a run open at the end");
+        assert_eq!(utf7.decode(b"+/v8AYQ-"), "a", "a byte order mark");
+        assert_eq!(utf7.decode(b"caf\xE9"), "caf\u{FFFD}");
+        let imap = Charset::for_label("utf-7-imap").unwrap();
+        assert_eq!(imap.decode(b"&ZeVnLIqe-&-,"), "\u{65E5}\u{672C}\u{8A9E}&,");
+        assert_eq!(imap.decode(b"&,,,-"), "\u{FFFF}", "`,` stands for `/`");
     }
 
     #[test]
