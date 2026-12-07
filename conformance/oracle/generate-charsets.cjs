@@ -9,7 +9,7 @@ iconv.getCodec('utf8'); // Loads the encodings.
 const encodings = iconv.encodings;
 const asciiHalf = Array.from({ length: 128 }, (_, i) => String.fromCharCode(i)).join('');
 
-// What the codec each name resolves to is in Rust. `null`: not supported (UTF-7).
+// What the codec each name resolves to is in Rust.
 const byName = {
     // Node's own encodings; base64 and hex are not character encodings, and JS reads such pages as UTF-8.
     utf8: 'Whatwg("UTF-8")',
@@ -24,8 +24,8 @@ const byName = {
     utf32: 'Utf32',
     utf16be: 'Whatwg("UTF-16BE")',
     utf16: 'Whatwg("UTF-16LE")',
-    utf7: null,
-    utf7imap: null,
+    utf7: 'Utf7',
+    utf7imap: 'Utf7Imap',
     // The double-byte encodings, as the WHATWG ones they are.
     shiftjis: 'Whatwg("Shift_JIS")',
     eucjp: 'Whatwg("EUC-JP")',

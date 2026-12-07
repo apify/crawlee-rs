@@ -165,7 +165,7 @@ JS, it does not write a record equal to the one it last saved or restored.
 
 ## Politeness: robots.txt, rate limits and sitemaps
 
-- **robots.txt.** `.respect_robots_txt(true)` (or `.robots_txt_user_agent("MyBot")`) skips
+- **robots.txt.** `.respect_robots_txt_file(true)` (or `.respect_robots_txt_file(RespectRobotsTxtFile::UserAgent("MyBot".into()))`) skips
   requests that robots.txt disallows. They are checked when enqueued and before they are fetched.
   robots.txt is cached per origin; the matching is a port of `robots-parser`.
 - **Rate limits.** `ThrottlingRequestManager` keeps a request queue per domain. When a domain

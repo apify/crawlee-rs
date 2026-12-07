@@ -188,6 +188,33 @@ fn anonymous_use_state(id: &str) -> bool {
     crawlers.len() > 1 && !WARNED.swap(true, Ordering::Relaxed)
 }
 
+/// Whether a crawler respects robots.txt (`respectRobotsTxtFile`): not at all, with the rules
+/// for any user agent (`true`), or with those of a user agent (`{ userAgent }`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RespectRobotsTxtFile {
+    #[default]
+    No,
+    Yes,
+    UserAgent(String),
+}
+
+impl RespectRobotsTxtFile {
+    /// The user agent whose rules apply, if robots.txt is respected.
+    pub fn user_agent(&self) -> Option<&str> {
+        match self {
+            RespectRobotsTxtFile::No => None,
+            RespectRobotsTxtFile::Yes => Some("*"),
+            RespectRobotsTxtFile::UserAgent(user_agent) => Some(user_agent),
+        }
+    }
+}
+
+impl From<bool> for RespectRobotsTxtFile {
+    fn from(respect: bool) -> Self {
+        if respect { RespectRobotsTxtFile::Yes } else { RespectRobotsTxtFile::No }
+    }
+}
+
 /// Crawler settings, with the defaults of Crawlee for JS where they exist.
 #[derive(Clone, Debug)]
 pub struct CrawlerOptions {
@@ -223,10 +250,10 @@ pub struct CrawlerOptions {
     /// contain `a-zA-Z0-9!-_.'()`.
     pub id: Option<String>,
     /// How often the status message is updated (`statusMessageLoggingInterval`).
-    pub status_message_interval: Duration,
-    /// Skip what robots.txt disallows for this user agent (`respectRobotsTxtFile`); `None` to
-    /// ignore robots.txt. A `Crawl-delay` is honoured when the request manager paces domains.
-    pub respect_robots_txt: Option<String>,
+    pub status_message_logging_interval: Duration,
+    /// Skip what robots.txt disallows (`respectRobotsTxtFile`). A `Crawl-delay` is honoured when
+    /// the request manager paces domains.
+    pub respect_robots_txt_file: RespectRobotsTxtFile,
     /// Minimum time between two requests to one site, subdomains included
     /// (`sameDomainDelaySecs`). Zero for none.
     pub same_domain_delay: Duration,
@@ -356,8 +383,8 @@ impl Default for CrawlerOptions {
             max_crawl_depth: None,
             request_handler_timeout: Duration::from_secs(60),
             id: None,
-            status_message_interval: Duration::from_secs(10),
-            respect_robots_txt: None,
+            status_message_logging_interval: Duration::from_secs(10),
+            respect_robots_txt_file: RespectRobotsTxtFile::No,
             same_domain_delay: Duration::ZERO,
             keep_alive: false,
             transactional_storage: TransactionalStorage::default(),
@@ -442,15 +469,15 @@ pub struct SetStatusMessageOptions {
 }
 
 /// Called instead of [`BasicCrawler::set_status_message`] every
-/// [`status_message_interval`](CrawlerOptions::status_message_interval).
+/// [`status_message_logging_interval`](CrawlerOptions::status_message_logging_interval).
 pub type StatusMessageCallback<P = Identity> = Arc<dyn Fn(StatusMessageInfo<P>) -> BoxFuture<()> + Send + Sync>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum BuildError {
     #[error(
-        "The `request_manager` option cannot be used in conjunction with `request_list`: combine them with \
-         `RequestManagerTandem::new(list, manager)` (or `RequestList::to_tandem`) and pass the tandem as the \
-         `request_manager`"
+        "The `request_manager` option cannot be used in conjunction with `request_list` and/or `request_queue`: \
+         combine a list and a manager with `RequestManagerTandem::new(list, manager)` (or `RequestList::to_tandem`) \
+         and pass the tandem as the `request_manager`"
     )]
     RequestListWithRequestManager,
     #[error(transparent)]
@@ -588,6 +615,7 @@ pub struct BasicCrawlerBuilder<P: Middleware<BasicContext>> {
     storage_backend: Option<Arc<dyn StorageBackend>>,
     request_manager: Option<Arc<dyn RequestManager>>,
     request_list: Option<Arc<dyn RequestLoader>>,
+    request_queue: Option<Arc<dyn RequestManager>>,
     http_client: Option<Arc<dyn HttpClient>>,
     proxies: Option<Arc<dyn ProxySource>>,
     statistics: Option<Arc<dyn StatisticsRecorder>>,
@@ -615,6 +643,7 @@ where
             storage_backend: None,
             request_manager: None,
             request_list: None,
+            request_queue: None,
             http_client: None,
             proxies: None,
             statistics: None,
@@ -762,16 +791,10 @@ where
         self
     }
 
-    /// Skip what robots.txt disallows for any user agent (`*`); see
-    /// [`CrawlerOptions::respect_robots_txt`].
-    pub fn respect_robots_txt(mut self, respect: bool) -> Self {
-        self.options.respect_robots_txt = respect.then(|| "*".to_owned());
-        self
-    }
-
-    /// Like [`respect_robots_txt`](Self::respect_robots_txt), with the rules of this user agent.
-    pub fn robots_txt_user_agent(mut self, user_agent: impl Into<String>) -> Self {
-        self.options.respect_robots_txt = Some(user_agent.into());
+    /// Skip what robots.txt disallows: `true` for the rules of any user agent (`*`), or
+    /// [`RespectRobotsTxtFile::UserAgent`]; see [`CrawlerOptions::respect_robots_txt_file`].
+    pub fn respect_robots_txt_file(mut self, respect: impl Into<RespectRobotsTxtFile>) -> Self {
+        self.options.respect_robots_txt_file = respect.into();
         self
     }
 
@@ -854,6 +877,15 @@ where
         self
     }
 
+    /// The queue to crawl instead of the default request queue (`requestQueue`), read after a
+    /// [`request_list`](Self::request_list) when both are given. Cannot be combined with
+    /// [`request_manager`](Self::request_manager).
+    #[deprecated(note = "Use `request_manager` instead, as JS v4 deprecates `requestQueue`.")]
+    pub fn request_queue(mut self, queue: Arc<dyn RequestManager>) -> Self {
+        self.request_queue = Some(queue);
+        self
+    }
+
     pub fn http_client(mut self, client: Arc<dyn HttpClient>) -> Self {
         self.http_client = Some(client);
         self
@@ -893,7 +925,7 @@ where
         let router = crate::Router::new();
         let handler = self.handler.unwrap_or_else(|| Arc::new(router.clone()));
         self.pipeline.validate().map_err(BuildError::InvalidOptions)?;
-        if self.request_list.is_some() && self.request_manager.is_some() {
+        if self.request_manager.is_some() && (self.request_list.is_some() || self.request_queue.is_some()) {
             return Err(BuildError::RequestListWithRequestManager);
         }
         let shortcuts = &self.options;
@@ -915,7 +947,8 @@ where
         // number of wrappers, takes the delay, so that no domain ends up with two clocks. One that
         // cannot honour it fails the build, as in JS.
         let delay = self.options.same_domain_delay;
-        let delay_floor_taken = match &self.request_manager {
+        let request_manager = self.request_manager.or(self.request_queue);
+        let delay_floor_taken = match &request_manager {
             Some(manager) if !delay.is_zero() => manager
                 .record_pacing_signal(&PacingSignal::MinIntervalEverywhere {
                     interval: delay,
@@ -969,7 +1002,7 @@ where
                 options: self.options,
                 identity,
                 services,
-                request_manager: self.request_manager,
+                request_manager,
                 delay_floor_taken,
                 request_list: self.request_list,
                 http_client: self.http_client.unwrap_or_else(crawlee_http_client::default_client),
@@ -1013,10 +1046,6 @@ where
                             _ => StorageIdentifier::Alias(format!("__default_{}__", inner.identity.id)),
                         };
                         let queue = inner.services.open_request_queue(&identifier).await?;
-                        // So that `add_requests_from_url` downloads with the crawler's HTTP client.
-                        if !queue.has_url_list_fetcher() {
-                            queue.set_url_list_fetcher(Arc::new(HttpUrlListFetcher::new(inner.http_client.clone())));
-                        }
                         Arc::new(queue)
                     }
                 };
@@ -1068,8 +1097,9 @@ where
                     drained: Notify::new(),
                     robots: inner
                         .options
-                        .respect_robots_txt
-                        .clone()
+                        .respect_robots_txt_file
+                        .user_agent()
+                        .map(str::to_owned)
                         .map(|user_agent| RobotsCache::new(user_agent).with_sessions(inner.sessions.clone())),
                     warned: Default::default(),
                     status_codes: StatusCodeOptions::from_options(&inner.options),
@@ -1173,7 +1203,7 @@ where
 
     /// Logs a status message and emits it as [`Event::StatusMessage`] (which the Apify SDK
     /// forwards to the platform). The crawler sets one every
-    /// [`status_message_interval`](CrawlerOptions::status_message_interval).
+    /// [`status_message_logging_interval`](CrawlerOptions::status_message_logging_interval).
     pub fn set_status_message(&self, message: impl Into<String>, options: SetStatusMessageOptions) {
         let SetStatusMessageOptions { level, is_terminal } = options;
         let message = message.into();
@@ -1297,7 +1327,7 @@ where
         self.inner.services.events.emit(Event::PersistState { is_migrating });
     }
 
-    /// Updates the status message every `status_message_interval` until the returned task is
+    /// Updates the status message every `status_message_logging_interval` until the returned task is
     /// aborted.
     fn spawn_status_logger(
         &self,
@@ -1305,7 +1335,7 @@ where
         concurrency: Arc<dyn ConcurrencyGovernor>,
     ) -> tokio::task::JoinHandle<()> {
         let crawler = self.clone();
-        let interval = self.inner.options.status_message_interval;
+        let interval = self.inner.options.status_message_logging_interval;
         tokio::spawn(async move {
             let statistics = &crawler.inner.statistics;
             let mut previous = statistics.state();
@@ -1511,11 +1541,6 @@ where
                 }
             }
             let shared = self.shared().await?.clone();
-            // Loads the state of a previous run, if the crawl is resuming. A pool or statistics
-            // another crawler uses as well are set up once (a second capture of the same
-            // statistics at once fails, as in JS).
-            inner.statistics.clone().start_capturing(&inner.services).await?;
-            capturing.store(true, Ordering::Release);
             if let Some(pool) = &inner.session_pool {
                 pool.initialize(&inner.services).await?;
             }
@@ -1539,6 +1564,12 @@ where
                 system.start(&inner.services).await?;
             }
             self.warn_of_a_short_internal_timeout();
+            // After the start requests are added, as in JS: their limit counts from this run's
+            // statistics, not from those of a run this one resumes. Loads that state, if the crawl
+            // is resuming. Statistics another crawler uses as well are set up once (a second
+            // capture of the same statistics at once fails, as in JS).
+            inner.statistics.clone().start_capturing(&inner.services).await?;
+            capturing.store(true, Ordering::Release);
             Ok::<_, anyhow::Error>(shared)
         };
         let shared = match started.await {
@@ -1970,10 +2001,19 @@ where
     async fn process_request(&self, shared: Arc<CrawlerShared>, request: Request) -> anyhow::Result<()> {
         shared.statistics.record_request_start(statistics_id(&request));
         let internal_timeout = self.internal_timeout();
+        // The phases have timeouts of their own, but what is between them has not: the internal
+        // timeout is the catch-all (`withRequestTimeout`), long enough for the navigation and the
+        // handler together. It covers the robots.txt check and the session too, which JS runs as
+        // the first steps of the context pipeline.
+        let phases = self.inner.pipeline.navigation_timeout() + self.handler_timeout(request.label());
+        let request_timeout = internal_timeout.max(phases);
+        let started = tokio::time::Instant::now();
+        let remaining = || request_timeout.saturating_sub(started.elapsed());
 
-        let allowed = match shared.is_allowed_by_robots(&request.url).await {
-            Ok(allowed) => allowed,
-            Err(err) => return self.handle_request_failure(&shared, None, request, err).await,
+        let allowed = match tokio::time::timeout(request_timeout, shared.is_allowed_by_robots(&request.url)).await {
+            Ok(Ok(allowed)) => allowed,
+            Ok(Err(err)) => return self.handle_request_failure(&shared, None, request, err).await,
+            Err(_) => return self.request_timed_out(&shared, None, request, request_timeout).await,
         };
         if !allowed {
             tracing::warn!(
@@ -1991,15 +2031,12 @@ where
             };
         }
 
-        let session = match with_deadline(
-            internal_timeout,
-            &format!("Fetching session timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            self.session_for(&request),
-        )
-        .await
-        {
-            Ok(session) => session,
-            Err(err) => return self.handle_request_failure(&shared, None, request, err).await,
+        let session_timed_out = format!("Fetching session timed out after {} seconds.", internal_timeout.as_secs_f64());
+        let session = with_deadline(internal_timeout, &session_timed_out, self.session_for(&request));
+        let session = match tokio::time::timeout(remaining(), session).await {
+            Ok(Ok(session)) => session,
+            Ok(Err(err)) => return self.handle_request_failure(&shared, None, request, err).await,
+            Err(_) => return self.request_timed_out(&shared, None, request, request_timeout).await,
         };
         // The attempt runs in a storage transaction of its own (`runInStorageTransaction`).
         let transaction = self.inner.options.transactional_storage.policy().map(|policy| {
@@ -2012,23 +2049,22 @@ where
         // Fallback in case the handler leaks its context into a task that outlives it.
         let snapshot = request.clone();
 
-        // The phases have timeouts of their own, but what is between them has not: the internal
-        // timeout is the catch-all (`withRequestTimeout`), long enough for the navigation and the
-        // handler together.
-        let phases = self.inner.pipeline.navigation_timeout() + self.handler_timeout(request.label());
-        let request_timeout = internal_timeout.max(phases);
         let request_id = request.id.clone().unwrap_or_default();
         // `crawlee.crawler.handleRequest`, from the end of the navigation to marking the request
         // handled, as `handleRequest` is the consumer of the context pipeline in JS.
         let mut handle_span = OnceLock::new();
         let attempt = scope
             .in_transaction(self.run_pipeline_and_handler(BasicContext::new(request, scope.clone()), &handle_span));
-        let mut result = match scope.timeouts.window(request_timeout).run(attempt).await {
+        let mut timed_out = false;
+        let mut result = match scope.timeouts.window(remaining()).run(attempt).await {
             Some(result) => result,
-            None => Err(anyhow::anyhow!(
-                "Request timed out after {} seconds ({request_id}).",
-                request_timeout.as_secs_f64()
-            )),
+            None => {
+                timed_out = true;
+                Err(anyhow::anyhow!(
+                    "Request timed out after {} seconds ({request_id}).",
+                    request_timeout.as_secs_f64()
+                ))
+            }
         };
         // Committed before the request is marked as handled, so that a failed commit fails it.
         // The request timeout does not cut the commit of a handler that succeeded short: it has
@@ -2078,12 +2114,41 @@ where
                 shared.statistics.record_request_success(statistics_id(&request), request.retry_count);
                 Ok(())
             }
+            // The request timeout takes the error flow of `runTaskFunction` straight away: without
+            // the internal timeout and the state of the error handling, and an error of its own stops
+            // the crawl.
+            Err(err) if timed_out => {
+                let kind = ErrorKind::of(&err);
+                let handled = self.request_function_error_handler(&shared, Some(&scope), &mut request, err, kind).await;
+                if handled.is_ok() && !kind.absolves_session() {
+                    session.mark_bad();
+                }
+                handled
+            }
             Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err).await,
         };
         // After the error handlers have seen the context, as the cleanups of the context
         // pipeline in Crawlee for JS. A failing one is critical, and takes over the outcome.
         scope.run_deferred_cleanups().await?;
         outcome
+    }
+
+    /// The request timeout fired before the attempt began: the error flow of `runTaskFunction`,
+    /// as after a timeout during the attempt.
+    async fn request_timed_out(
+        &self,
+        shared: &Arc<CrawlerShared>,
+        attempt: Option<&RequestScope>,
+        mut request: Request,
+        request_timeout: Duration,
+    ) -> anyhow::Result<()> {
+        let err = anyhow::anyhow!(
+            "Request timed out after {} seconds ({}).",
+            request_timeout.as_secs_f64(),
+            request.id.as_deref().unwrap_or_default()
+        );
+        let kind = ErrorKind::of(&err);
+        self.request_function_error_handler(shared, attempt, &mut request, err, kind).await
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -2474,7 +2539,7 @@ fn skip_of(error: &anyhow::Error) -> Option<(SkipReason, Option<String>)> {
         if let Some(skip) = cause.downcast_ref::<SkipRequestError>() {
             Some((SkipReason::Manual, skip.message.clone()))
         } else if let Some(skip) = cause.downcast_ref::<RequestSkipped>() {
-            tracing::debug!("Skipping request: {}", skip.reason);
+            tracing::debug!("{}", skip.reason);
             Some((SkipReason::Redirect, None))
         } else {
             None
@@ -2705,36 +2770,6 @@ struct ConcurrencySlot {
 impl Drop for ConcurrencySlot {
     fn drop(&mut self) {
         self.governor.register_task_end(&self.consumer, &self.task_id);
-    }
-}
-
-/// Downloads the URL lists of `RequestQueue::add_requests_from_url` with an [`HttpClient`]
-/// (`downloadListOfUrls` in JS, which reads the body whatever the status).
-/// Downloads the lists of URLs of `requestsFromUrl` sources with an [`HttpClient`] (the
-/// `httpClient` of `downloadListOfUrls`): give it to a
-/// [`RequestList`](crawlee_core::RequestList) or a [`RequestQueue`](crawlee_core::RequestQueue).
-/// Crawlers set one on their default request queue.
-pub struct HttpUrlListFetcher(Arc<dyn HttpClient>);
-
-impl HttpUrlListFetcher {
-    pub fn new(client: Arc<dyn HttpClient>) -> Self {
-        HttpUrlListFetcher(client)
-    }
-}
-
-#[async_trait::async_trait]
-impl crawlee_core::UrlListFetcher for HttpUrlListFetcher {
-    async fn fetch(
-        &self,
-        url: &str,
-        proxy_url: Option<&str>,
-    ) -> Result<Vec<u8>, crawlee_core::recoverable_state::BoxError> {
-        let options = crawlee_http_client::SendOptions {
-            proxy_url: proxy_url.map(url::Url::parse).transpose()?,
-            ..Default::default()
-        };
-        let request = crawlee_http_client::HttpRequest::get(url::Url::parse(url)?);
-        Ok(self.0.send_request(request, &options).await?.bytes().await?.to_vec())
     }
 }
 

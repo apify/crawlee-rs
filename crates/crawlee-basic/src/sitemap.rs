@@ -285,9 +285,9 @@ pub enum ParsedSitemapItem {
     NestedSitemap(String),
 }
 
-/// The pages listed in a raw sitemap, read as XML; those before an error are kept.
-fn raw_sitemap_items(content: &str, options: &SitemapOptions) -> Vec<SitemapItem> {
-    let items = match parse_sitemap_xml(content) {
+/// The entries of a raw sitemap, read as XML; those before an error are kept.
+fn raw_sitemap_items(content: &str) -> Vec<SitemapItem> {
+    match parse_sitemap_xml(content) {
         Ok(items) => items,
         Err(SitemapError::Xml { message, items_read }) => {
             tracing::warn!("Malformed sitemap content: malformed sitemap XML: {message}");
@@ -297,23 +297,12 @@ fn raw_sitemap_items(content: &str, options: &SitemapOptions) -> Vec<SitemapItem
             tracing::warn!("Malformed sitemap content: {err}");
             Vec::new()
         }
-    };
-    items
-        .into_iter()
-        .filter(|item| match item {
-            SitemapItem::Sitemap(nested) => passes_nested_filter(nested, options),
-            SitemapItem::Url(_) => true,
-        })
-        .collect()
+    }
 }
 
 fn raw_origin(content: &str) -> String {
     let digest = Sha256::digest(content.as_bytes());
     format!("raw://{}", base64::engine::general_purpose::STANDARD.encode(digest))
-}
-
-fn normalize_sitemap_url(url: &str) -> String {
-    Url::parse(url).map_or_else(|_| url.to_owned(), |u| u.to_string())
 }
 
 /// The state of [`parse_sitemap`].
@@ -322,7 +311,8 @@ struct ParseState<'a> {
     options: &'a SitemapOptions,
     sources: VecDeque<(SitemapSource, u32)>,
     /// Marked when queued, not when fetched, so a sitemap that is both a source and a nested
-    /// entry is queued once (crawlee#4412).
+    /// entry is queued once (crawlee#4412). By the URL as written, and checked before the
+    /// filters, as in JS.
     visited: HashSet<String>,
     ready: VecDeque<ParsedSitemapItem>,
     /// The sitemap being read: its reader, URL and depth, and the pages dropped so far.
@@ -337,14 +327,14 @@ pub fn parse_sitemap<'a>(
     client: &'a dyn HttpClient,
     options: &'a SitemapOptions,
 ) -> impl Stream<Item = ParsedSitemapItem> + Send + 'a {
-    let mut visited = HashSet::new();
-    let sources = sources
-        .into_iter()
-        .filter(|source| match source {
-            SitemapSource::Url(url) => visited.insert(normalize_sitemap_url(url)),
-            SitemapSource::Raw(_) => true,
+    // Every source is read, even one given twice; only nested sitemaps are skipped once visited.
+    let sources: VecDeque<(SitemapSource, u32)> = sources.into_iter().map(|source| (source, 0)).collect();
+    let visited = sources
+        .iter()
+        .filter_map(|(source, _)| match source {
+            SitemapSource::Url(url) => Some(url.clone()),
+            SitemapSource::Raw(_) => None,
         })
-        .map(|source| (source, 0))
         .collect();
     let state = ParseState { client, options, sources, visited, ready: VecDeque::new(), current: None };
     stream::unfold(state, |mut state| async move {
@@ -354,6 +344,7 @@ pub fn parse_sitemap<'a>(
             }
             if let Some((reader, url, depth, dropped)) = &mut state.current {
                 match reader.items.recv().await {
+                    Some(SitemapItem::Sitemap(nested)) if state.visited.contains(&nested) => {}
                     Some(item) => {
                         if let Some(item) = keep_item(item, url, state.options, dropped) {
                             let (url, depth) = (url.clone(), *depth);
@@ -379,8 +370,17 @@ pub fn parse_sitemap<'a>(
                 }
                 SitemapSource::Raw(content) => {
                     let origin = raw_origin(&content);
-                    for item in raw_sitemap_items(&content, state.options) {
-                        state.queue_item(item, &origin, depth);
+                    for item in raw_sitemap_items(&content) {
+                        // Without a parent URL, only the nested sitemap filter applies.
+                        let kept = match &item {
+                            SitemapItem::Sitemap(nested) => {
+                                !state.visited.contains(nested) && passes_nested_filter(nested, state.options)
+                            }
+                            SitemapItem::Url(_) => true,
+                        };
+                        if kept {
+                            state.queue_item(item, &origin, depth);
+                        }
                     }
                 }
             }
@@ -393,7 +393,7 @@ impl ParseState<'_> {
     fn queue_item(&mut self, item: SitemapItem, origin: &str, depth: u32) {
         match item {
             SitemapItem::Sitemap(nested) => {
-                if self.visited.insert(normalize_sitemap_url(&nested)) {
+                if self.visited.insert(nested.clone()) {
                     self.sources.push_back((SitemapSource::Url(nested.clone()), depth + 1));
                     if self.options.emit_nested_sitemaps {
                         self.ready.push_back(ParsedSitemapItem::NestedSitemap(nested));

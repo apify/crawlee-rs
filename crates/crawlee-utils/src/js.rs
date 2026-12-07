@@ -375,14 +375,69 @@ pub fn to_json<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_j
 }
 
 /// Parses JSON as `JSON.parse` does, with its object keys in [JavaScript's order](order_keys)
-/// where the target keeps an order (`serde_json::Value`, `Map`, `IndexMap`).
+/// where the target keeps an order (`serde_json::Value`, `Map`, `IndexMap`). An escape of a lone
+/// UTF-16 surrogate, which a JavaScript string holds, is U+FFFD, as such a string becomes when it
+/// is written as UTF-8.
 pub fn from_json<T: serde::de::DeserializeOwned>(json: &str) -> serde_json::Result<T> {
-    if !may_have_index_keys(json.as_bytes()) {
-        return serde_json::from_str(json);
+    fn parse<T: serde::de::DeserializeOwned>(json: &str) -> serde_json::Result<T> {
+        if !may_have_index_keys(json.as_bytes()) {
+            return serde_json::from_str(json);
+        }
+        let mut value: serde_json::Value = serde_json::from_str(json)?;
+        order_keys(&mut value);
+        serde_json::from_value(value)
     }
-    let mut value: serde_json::Value = serde_json::from_str(json)?;
-    order_keys(&mut value);
-    serde_json::from_value(value)
+    parse(json).or_else(|err| match replace_lone_surrogates(json) {
+        Some(json) => parse(&json),
+        None => Err(err),
+    })
+}
+
+/// `json` with each `\uXXXX` escape of a lone UTF-16 surrogate in its strings replaced by
+/// `\ufffd`; `None` when it has none.
+fn replace_lone_surrogates(json: &str) -> Option<String> {
+    let bytes = json.as_bytes();
+    let escape_at = |i: usize| -> Option<u16> {
+        let hex = bytes.get(i..i + 6)?;
+        if hex[0] != b'\\' || hex[1] != b'u' {
+            return None;
+        }
+        u16::from_str_radix(std::str::from_utf8(&hex[2..]).ok()?, 16).ok()
+    };
+    let mut out: Option<String> = None;
+    let (mut copied, mut i, mut in_string) = (0, 0, false);
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => in_string = !in_string,
+            b'\\' if in_string => {
+                let Some(unit) = escape_at(i) else {
+                    i += 2;
+                    continue;
+                };
+                let lone = match unit {
+                    0xD800..=0xDBFF if escape_at(i + 6).is_some_and(|next| (0xDC00..=0xDFFF).contains(&next)) => {
+                        i += 12;
+                        continue;
+                    }
+                    0xD800..=0xDFFF => true,
+                    _ => false,
+                };
+                if lone {
+                    let out = out.get_or_insert_with(|| String::with_capacity(json.len()));
+                    out.push_str(&json[copied..i]);
+                    out.push_str("\\ufffd");
+                    copied = i + 6;
+                }
+                i += 6;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let mut out = out?;
+    out.push_str(&json[copied..]);
+    Some(out)
 }
 
 #[cfg(test)]
@@ -405,6 +460,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn lone_surrogate_escapes_parse_as_replacement_characters() {
+        let value: serde_json::Value =
+            from_json(r#"{"a":"x\ud800y","b":"\udc00","c":"\ud83d\ude00","d":"\\ud800","\ud800":1}"#).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"a": "x\u{FFFD}y", "b": "\u{FFFD}", "c": "\u{1F600}", "d": "\\ud800", "\u{FFFD}": 1})
+        );
+        assert_eq!(from_json::<String>(r#""\ud800\ud800\udc00""#).unwrap(), "\u{FFFD}\u{10000}");
+        assert!(from_json::<serde_json::Value>(r#"{"a":"\ud800"#).is_err(), "other errors stay");
+    }
 
     #[test]
     fn number_like_javascript() {

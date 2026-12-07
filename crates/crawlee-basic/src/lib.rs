@@ -25,7 +25,7 @@ pub use crate::autoscaling::{
 };
 pub use crate::context::{BasicContext, CleanupFailure, CrawlingContext, ErrorSnapshotSource};
 pub use crate::crawler::{
-    BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, HttpUrlListFetcher,
+    BasicCrawler, BasicCrawlerBuilder, BuildError, CrawlerOptions, ExportFormat, RespectRobotsTxtFile,
     SetStatusMessageOptions, StatusCodeOptions, StatusMessageCallback, StatusMessageInfo, StorageWriteMode,
     StorageWritePolicy, TaskLoopOptions, TaskLoopPredicate, TransactionalStorage,
 };
@@ -53,4 +53,5 @@ pub use crate::statistics::{
     CalculatedStatistics, FinalStatistics, StateExtensionOptions, StatisticState, Statistics, StatisticsRecorder,
 };
 pub use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+pub use crawlee_core::HttpUrlListFetcher;
 pub use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;

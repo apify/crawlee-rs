@@ -1,5 +1,5 @@
 //! Fetching robots.txt files ([`RobotsTxtFile`]) and the per-origin cache crawlers keep of them
-//! for [`respect_robots_txt`](crate::BasicCrawlerBuilder::respect_robots_txt).
+//! for [`respect_robots_txt_file`](crate::BasicCrawlerBuilder::respect_robots_txt_file).
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -286,10 +286,11 @@ where
             chunk = match chunks.next().await {
                 Ok(chunk) => chunk,
                 Err(error) if awaits_remainder => return Err(error),
+                // The input failed, not a batch: the remainder fails with that error, as the
+                // iteration of the chunks throws out of JS's loop.
                 Err(error) => {
-                    tracing::error!("A batch of requests could not be added to the queue in the background: {error}");
-                    failures.push(error);
-                    break;
+                    tracing::error!("Adding requests to the queue in the background failed: {error}");
+                    return Err(error);
                 }
             };
         }

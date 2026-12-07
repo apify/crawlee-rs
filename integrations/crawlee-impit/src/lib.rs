@@ -408,6 +408,12 @@ fn map_error(err: ImpitError, via_proxy: bool) -> HttpClientError {
             HttpClientError::Proxy(message)
         }
         ImpitError::ConnectError(_) | ImpitError::ConnectTimeout if via_proxy => HttpClientError::Proxy(message),
+        // impit keeps the cause only as text, with the `Debug` of the `io::Error`'s kind.
+        ImpitError::ConnectError(detail) | ImpitError::ReqwestError(detail)
+            if !via_proxy && (detail.contains("ConnectionRefused") || detail.contains("ConnectionReset")) =>
+        {
+            HttpClientError::ConnectionRefusedOrReset(message)
+        }
         ImpitError::ConnectError(_) | ImpitError::ConnectTimeout | ImpitError::NetworkError => {
             HttpClientError::Connect(message)
         }

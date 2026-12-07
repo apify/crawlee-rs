@@ -196,11 +196,27 @@ fn map_error(err: reqwest::Error, via_proxy: bool, default_timeout: Option<Durat
         HttpClientError::Timeout(timeout)
     } else if via_proxy && (err.is_connect() || message.to_ascii_lowercase().contains("proxy")) {
         HttpClientError::Proxy(message)
+    } else if is_refused_or_reset(&err) {
+        HttpClientError::ConnectionRefusedOrReset(message)
     } else if err.is_connect() {
         HttpClientError::Connect(message)
     } else {
         HttpClientError::Other(message)
     }
+}
+
+/// Whether the connection was refused or reset, by the `io::Error` in the error's chain.
+fn is_refused_or_reset(err: &(dyn std::error::Error + 'static)) -> bool {
+    let mut source = Some(err);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>()
+            && matches!(io.kind(), std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::ConnectionReset)
+        {
+            return true;
+        }
+        source = error.source();
+    }
+    false
 }
 
 fn error_chain(err: &dyn std::error::Error) -> String {
@@ -428,7 +444,8 @@ mod tests {
     }
 
     /// Failing to reach a server through a proxy is the proxy's fault (and so the session's,
-    /// whose proxy it is); failing to reach it directly is not.
+    /// whose proxy it is). Reaching it directly, a refused or reset connection is told apart, as
+    /// JS's `ECONNREFUSED` and `ECONNRESET`.
     #[tokio::test]
     async fn connection_failures_through_a_proxy_are_proxy_errors() {
         let transport = ReqwestTransport::new();
@@ -443,7 +460,18 @@ mod tests {
         let dead = refusing();
 
         let direct = fetch(format!("http://{dead}/"), None).await;
-        assert!(matches!(direct, HttpClientError::Connect(_)), "{direct:?}");
+        assert!(matches!(direct, HttpClientError::ConnectionRefusedOrReset(_)), "{direct:?}");
+        // Accepts, then resets the connection (a zero linger sends RST on close).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let resetting = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                socket.set_zero_linger().unwrap();
+                drop(socket);
+            }
+        });
+        let reset = fetch(format!("http://{resetting}/"), None).await;
+        assert!(matches!(reset, HttpClientError::ConnectionRefusedOrReset(_)), "{reset:?}");
         let via_dead_proxy = fetch("http://a.example/".to_owned(), Some(dead)).await;
         assert!(matches!(via_dead_proxy, HttpClientError::Proxy(_)), "{via_dead_proxy:?}");
         let tunnel_refused = fetch("https://a.example/".to_owned(), Some(rejecting_proxy().await)).await;

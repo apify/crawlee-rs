@@ -705,10 +705,16 @@ impl RequestFilter {
             }
             return Ok(None);
         }
-        if request.user_data.is_empty()
+        // JS gives a source without `userData` the call's, then sets the source's label in it. A
+        // request whose `user_data` holds only its label was such a source.
+        if request.user_data.keys().all(|key| key == "label")
             && let Some(user_data) = &options.user_data
         {
+            let label = request.user_data.remove("label");
             request.user_data = user_data.clone();
+            if let Some(label) = label {
+                request.user_data.insert("label".to_owned(), label);
+            }
         }
         if let Some(label) = &options.label {
             request.set_label(label.clone());

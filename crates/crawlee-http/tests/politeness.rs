@@ -189,7 +189,7 @@ fn titles_crawler(services: Services) -> crawlee_basic::BasicCrawlerBuilder<craw
 #[tokio::test]
 async fn robots_txt_is_respected() {
     let site = serve(Some("User-agent: *\nDisallow: /private/\n")).await;
-    let crawler = titles_crawler(Services::in_memory()).respect_robots_txt(true).build().unwrap();
+    let crawler = titles_crawler(Services::in_memory()).respect_robots_txt_file(true).build().unwrap();
     let base = site.base();
     crawler.run([format!("{base}/page/start"), format!("{base}/private/direct")]).await.unwrap();
 
@@ -203,7 +203,7 @@ async fn robots_txt_is_respected() {
 #[tokio::test]
 async fn missing_robots_txt_allows_everything_and_is_cached() {
     let site = serve(None).await;
-    let crawler = titles_crawler(Services::in_memory()).respect_robots_txt(true).build().unwrap();
+    let crawler = titles_crawler(Services::in_memory()).respect_robots_txt_file(true).build().unwrap();
     crawler.run([format!("{}/page/start", site.base())]).await.unwrap();
     assert_eq!(site.hits("/private/secret"), 1);
     assert_eq!(site.hits("/robots.txt"), 1, "a 404 is cached as allow-all");
@@ -394,6 +394,25 @@ async fn a_sitemap_that_is_a_source_and_a_nested_entry_is_fetched_once() {
     urls.sort_unstable();
     assert_eq!(urls, ["/page/excluded", "/page/s1", "/page/s2", "/page/s3"]);
     assert_eq!(site.hits("/sitemaps/list.txt"), 1);
+}
+
+/// As in JS, every source is read, even one given twice; only nested sitemaps are skipped once
+/// visited.
+#[tokio::test]
+async fn a_source_given_twice_is_read_twice() {
+    let site = serve(None).await;
+    let base = site.base();
+    let client = crawlee_http_client::default_client();
+    let list = format!("{base}/sitemaps/list.txt");
+    let items: Vec<ParsedSitemapItem> = parse_sitemap(
+        [SitemapSource::Url(list.clone()), SitemapSource::Url(list)],
+        client.as_ref(),
+        &SitemapOptions::default(),
+    )
+    .collect()
+    .await;
+    assert_eq!(site.hits("/sitemaps/list.txt"), 2);
+    assert_eq!(items.len() % 2, 0, "the same pages twice");
 }
 
 /// `nestedSitemapFilter` and `emitNestedSitemaps`: a filtered nested sitemap is not fetched, and

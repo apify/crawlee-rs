@@ -170,7 +170,7 @@ impl XmlState {
     fn flush_text(&mut self) {
         let text = std::mem::take(&mut self.text);
         let Some(field) = self.field else { return };
-        let trimmed = text.trim();
+        let trimmed = crate::js::trim(&text);
         match field {
             Field::Loc => match self.root {
                 Some(Root::SitemapIndex) => self.items.push(SitemapItem::Sitemap(trimmed.to_owned())),
@@ -195,7 +195,7 @@ impl XmlState {
     fn bind_prefixes(&mut self, tag: &quick_xml::events::BytesStart<'_>) {
         for attribute in tag.attributes().flatten() {
             if let Some(prefix) = attribute.key.as_ref().strip_prefix("xmlns:")
-                && SITEMAP_NAMESPACES.contains(&attribute.value.trim())
+                && SITEMAP_NAMESPACES.contains(&crate::js::trim(&attribute.value))
                 && !self.sitemap_prefixes.iter().any(|known| known == prefix)
             {
                 self.sitemap_prefixes.push(prefix.to_owned());
@@ -340,7 +340,8 @@ fn read_sitemap_txt(mut reader: impl BufRead, emit: &mut dyn FnMut(SitemapItem) 
             return Ok(());
         }
         let text = String::from_utf8_lossy(&line);
-        let loc = text.trim();
+        // JS's `trim`, which strips a byte-order mark too.
+        let loc = crate::js::trim(&text);
         if !loc.is_empty() && !emit(SitemapItem::Url(SitemapUrl { loc: loc.to_owned(), ..SitemapUrl::default() })) {
             return Ok(());
         }
@@ -633,6 +634,11 @@ mod tests {
             ]
         );
         assert_eq!(parse_sitemap_txt("https://a.test/1\r\n\n  https://a.test/2  \n").len(), 2);
+        // A byte-order mark is whitespace to JS's `trim`.
+        assert_eq!(
+            parse_sitemap_txt("\u{FEFF}https://a.test/1\n"),
+            [SitemapItem::Url(SitemapUrl { loc: "https://a.test/1".into(), ..Default::default() })]
+        );
         assert!(parse_sitemap_xml("<urlset><url><loc>x</url></urlset>").is_err());
         let Err(SitemapError::Xml { items_read, .. }) =
             parse_sitemap_xml("<urlset><url><loc>a</loc></url><url><loc>b</url></urlset>")

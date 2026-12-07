@@ -34,21 +34,22 @@ pub fn is_streaming_selector(selector: &str) -> bool {
 
 /// Extracts the `href` of every element matching `selector` and resolves it to an absolute URL.
 ///
-/// Mirrors `extractUrlsFromCheerio` in Crawlee for JS: the first `<base href>` in the document
-/// (resolved against `base_url`) takes precedence over `base_url`, empty `href`s are skipped and
+/// Mirrors `extractUrlsFromCheerio` in Crawlee for JS: the `href` of the first `<base>` in the
+/// document (resolved against `base_url`) takes precedence over `base_url`, empty `href`s are skipped and
 /// values that fail to resolve are dropped. Unlike the JS version the result contains `Url`s, and
 /// relative links can always be resolved because `base_url` is required.
 pub fn extract_links(html: &[u8], selector: &str, base_url: &Url) -> Result<Vec<Url>, LinkExtractionError> {
     let link_selector: Selector = selector.parse().map_err(|err: lol_html::errors::SelectorError| {
         LinkExtractionError::UnsupportedSelector { selector: selector.to_owned(), reason: err.to_string() }
     })?;
-    let base_selector: Selector = "base[href]".parse().expect("static selector is valid");
+    let base_selector: Selector = "base".parse().expect("static selector is valid");
     let markup_selector: Selector = MARKUP_IN_RAW_TEXT.parse().expect("static selector is valid");
 
     let collected = collect_hrefs(html, &link_selector, &base_selector, Some(&markup_selector))?;
 
     let base_url = collected
         .base
+        .flatten()
         .and_then(|base| base_url.join(decode_attribute_value(&base).trim()).ok())
         .unwrap_or_else(|| base_url.clone());
 
@@ -61,10 +62,11 @@ pub fn extract_links(html: &[u8], selector: &str, base_url: &Url) -> Result<Vec<
         .collect())
 }
 
-/// Raw (still entity-encoded) `href`s in document order, and the first `<base href>`.
+/// Raw (still entity-encoded) `href`s in document order, and the first `<base>` with its `href`,
+/// as cheerio's `$('base').attr('href')` reads it.
 struct Collected {
     hrefs: Vec<String>,
-    base: Option<String>,
+    base: Option<Option<String>>,
 }
 
 /// The elements `lol_html` tokenizes as raw text, as a browser does, whereas `htmlparser2`
@@ -85,7 +87,8 @@ fn collect_hrefs(
     markup_selector: Option<&Selector>,
 ) -> Result<Collected, LinkExtractionError> {
     let hrefs: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    let base: RefCell<Option<String>> = RefCell::new(None);
+    // The first `<base>`, and how many raw-text elements had started before it.
+    let base: RefCell<Option<(Option<String>, usize)>> = RefCell::new(None);
     // (index into `hrefs` where the element started, raw content)
     let raw_texts: RefCell<Vec<(usize, String)>> = RefCell::new(Vec::new());
 
@@ -99,7 +102,7 @@ fn collect_hrefs(
         let on_base = |el: &mut Element<'_, '_>| {
             let mut base = base.borrow_mut();
             if base.is_none() {
-                *base = el.get_attribute("href");
+                *base = Some((el.get_attribute("href"), raw_texts.borrow().len()));
             }
             Ok(())
         };
@@ -138,20 +141,23 @@ fn collect_hrefs(
     }
 
     let mut hrefs = hrefs.into_inner();
-    let mut base = base.into_inner();
+    let outer_base = base.into_inner();
+    let mut base = None;
     // Splice from the last one so earlier insertion points stay valid.
-    for (at, content) in raw_texts.into_inner().into_iter().rev() {
+    for (index, (at, content)) in raw_texts.into_inner().into_iter().enumerate().rev() {
         if !content.contains('<') {
             continue;
         }
         let inner = collect_hrefs(content.as_bytes(), link_selector, base_selector, None)?;
         hrefs.splice(at..at, inner.hrefs);
-        if base.is_none() {
+        // A `<base>` in a raw-text element comes first when that element started before the
+        // first `<base>` outside.
+        if inner.base.is_some() && outer_base.as_ref().is_none_or(|(_, before)| index < *before) {
             base = inner.base;
         }
     }
 
-    Ok(Collected { hrefs, base })
+    Ok(Collected { hrefs, base: base.or(outer_base.map(|(href, _)| href)) })
 }
 
 /// Finds a `<meta charset>` declaration in the first 1024 bytes of an HTML document, like
@@ -202,6 +208,16 @@ mod tests {
     fn honors_base_href_even_after_links() {
         let html = r#"<a href="x">X</a><base href="/root/"><base href="/ignored/">"#;
         assert_eq!(links(html, "https://example.com/dir/page"), vec!["https://example.com/root/x"]);
+    }
+
+    #[test]
+    fn the_first_base_element_applies_even_without_an_href() {
+        let html = r#"<base target="_top"><base href="/ignored/"><a href="x">X</a>"#;
+        assert_eq!(links(html, "https://example.com/dir/page"), vec!["https://example.com/dir/x"]);
+        let html = r#"<noscript><base href="/ns/"></noscript><base href="/outer/"><a href="x">X</a>"#;
+        assert_eq!(links(html, "https://example.com/"), vec!["https://example.com/ns/x"]);
+        let html = r#"<base href="/outer/"><noscript><base href="/ns/"></noscript><a href="x">X</a>"#;
+        assert_eq!(links(html, "https://example.com/"), vec!["https://example.com/outer/x"]);
     }
 
     #[test]

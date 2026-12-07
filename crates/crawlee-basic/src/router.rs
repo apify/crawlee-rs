@@ -234,7 +234,8 @@ impl<C: CrawlingContext> Router<C> {
     /// Runs `middleware` before the handler of every request (`router.use()`), in the order they
     /// were added. A middleware gets the context and hands it on, possibly changed; an error fails
     /// the request without running the handler. The route is chosen by the label the request had
-    /// before the middlewares ran, as in Crawlee for JS.
+    /// before the middlewares ran, and a typed route's `user_data` is parsed before them, as in
+    /// Crawlee for JS.
     ///
     /// ```
     /// use crawlee_basic::{BasicContext, Router};
@@ -276,9 +277,19 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
             };
         }
         let middlewares = routes.middlewares.clone();
+        // The request is checked against its typed route before the middlewares run, as in JS
+        // (`#validateRequest`): they see the parsed `user_data`, and do not run for an invalid one.
+        let validate = match label.filter(|label| routes.routes.contains_key(*label)) {
+            Some(label) => routes.validators.get(label).cloned(),
+            None => routes.default_validator.clone(),
+        };
+        let label = label.unwrap_or("undefined").to_owned();
         drop(routes);
         Box::pin(async move {
             let mut ctx = ctx;
+            if let Some(validate) = validate {
+                validate(ctx.basic_mut().request_mut()).map_err(|issues| RequestValidationError { label, issues })?;
+            }
             for middleware in middlewares {
                 ctx = middleware(ctx).await?;
             }

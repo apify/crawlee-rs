@@ -85,7 +85,7 @@ impl CrawlerShared {
     pub(crate) async fn is_allowed_by_robots(&self, url: &str) -> anyhow::Result<bool> {
         let Some(cache) = &self.robots else { return Ok(true) };
         let Some(robots) = cache.get(url, self.http_client.as_ref()).await else { return Ok(true) };
-        if let Some(delay) = robots.crawl_delay(cache.user_agent()).filter(|d| d.is_finite() && *d > 0.0) {
+        if let Some(delay) = robots.crawl_delay(cache.user_agent()).filter(|d| d.is_finite() && *d >= 0.0) {
             let signal = PacingSignal::MinInterval {
                 url: url.to_owned(),
                 interval: Duration::from_secs_f64(delay),

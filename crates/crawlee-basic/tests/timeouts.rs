@@ -176,3 +176,82 @@ async fn a_request_queue_extends_the_lock_of_a_fetched_request() {
     let unsaved = Request::new("https://b.test/");
     assert!(!queue.extend_request_processing_time(&unsaved, Duration::from_secs(60)).await.unwrap(), "no id");
 }
+
+/// The request timeout goes to the retry logic straight away, as the catch of `runTaskFunction`
+/// in JS: the error handler sees the request in the state it was in, not `ERROR_HANDLER`.
+#[tokio::test(start_paused = true)]
+async fn a_request_timeout_skips_the_state_of_the_error_handling() {
+    // The request timeout is 400 s + 60 s; the navigation takes 500 s.
+    let navigating = Navigating { delay: Duration::from_secs(500), timeout: Duration::from_secs(400) };
+    let states = Arc::new(Mutex::new(Vec::new()));
+    let seen = states.clone();
+    let crawler = BasicCrawlerBuilder::with_pipeline(navigating)
+        .services(Services::in_memory())
+        .max_request_retries(1)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .error_handler(move |ctx: BasicContext, error: Arc<anyhow::Error>| {
+            seen.lock().push((ctx.request().state(), error.to_string()));
+            async { Ok(()) }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.test/"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1, "{stats:#?}");
+    let states = states.lock();
+    assert_eq!(states.len(), 1);
+    assert_ne!(states[0].0, crawlee_core::RequestState::ErrorHandler);
+    assert!(states[0].1.starts_with("Request timed out after 460 seconds"), "{}", states[0].1);
+}
+
+/// Serves a robots.txt after 500 s.
+struct SlowRobotsClient;
+
+#[async_trait::async_trait]
+impl crawlee_http_client::HttpClient for SlowRobotsClient {
+    async fn send_request(
+        &self,
+        request: crawlee_http_client::HttpRequest,
+        _: &crawlee_http_client::SendOptions,
+    ) -> Result<crawlee_http_client::HttpResponse, crawlee_http_client::HttpClientError> {
+        tokio::time::sleep(Duration::from_secs(500)).await;
+        Ok(crawlee_http_client::HttpResponse {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+            url: request.url,
+            body: "".into(),
+        })
+    }
+}
+
+/// The robots.txt check is the first step of the context pipeline in JS, so the request timeout
+/// covers it.
+#[tokio::test(start_paused = true)]
+async fn the_request_timeout_covers_the_robots_txt_check() {
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let seen = errors.clone();
+    // A request timeout of 10 s, shorter than the 30 s the robots.txt fetch is given.
+    let configuration =
+        crawlee_core::Configuration { internal_timeout: Some(Duration::from_secs(10)), ..Default::default() };
+    let services = Services::with_configuration(configuration, Arc::new(crawlee_core::MemoryStorageBackend::new()));
+    // Added to the queue directly: the crawler's `add_requests` checks robots.txt already.
+    let queue = Arc::new(services.open_request_queue(&StorageIdentifier::alias("robots")).await.unwrap());
+    queue.add_requests(vec![Request::new("https://a.test/")], false).await.unwrap();
+    let crawler = BasicCrawler::builder()
+        .services(services.clone())
+        .request_manager(queue)
+        .request_handler_timeout(Duration::from_secs(5))
+        .respect_robots_txt_file(true)
+        .http_client(Arc::new(SlowRobotsClient))
+        .max_request_retries(1)
+        .request_handler(|_ctx: BasicContext| async move { Ok(()) })
+        .error_handler(move |_ctx: BasicContext, error: Arc<anyhow::Error>| {
+            seen.lock().push(error.to_string());
+            async { Ok(()) }
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(Vec::<String>::new()).await.unwrap();
+    assert_eq!(stats.requests_failed, 1, "{stats:#?}");
+    let errors = errors.lock();
+    assert!(errors[0].starts_with("Request timed out after 10 seconds"), "{errors:?}");
+}
