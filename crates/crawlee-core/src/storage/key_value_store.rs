@@ -849,6 +849,18 @@ mod tests {
         );
         assert_eq!(store.get_value::<serde_json::Value>("json5").await.unwrap(), Some(json!({ "a": 1, "b": "two" })));
 
+        // Valid JSON is read strictly, U+2028 and U+2029 included; hand-written JSON5 may start
+        // with a byte order mark (#4537).
+        let text = "line\u{2028}paragraph\u{2029}end";
+        store
+            .set_bytes("strict", serde_json::to_vec(&json!({ "text": text })).unwrap().into(), Some("application/json"))
+            .await
+            .unwrap();
+        assert_eq!(store.get_value::<serde_json::Value>("strict").await.unwrap(), Some(json!({ "text": text })));
+        let bom = Bytes::from("\u{FEFF}{\n  // comment\n  foo: \"bar\",\n}");
+        store.set_bytes("bom", bom, Some("application/json")).await.unwrap();
+        assert_eq!(store.get_value::<serde_json::Value>("bom").await.unwrap(), Some(json!({ "foo": "bar" })));
+
         // What is neither JSON nor JSON5 still fails, with the JSON error.
         store.set_bytes("broken", Bytes::from_static(b"{ a: "), Some("application/json")).await.unwrap();
         assert!(matches!(store.get_value::<serde_json::Value>("broken").await, Err(StorageError::Serialization(_))));

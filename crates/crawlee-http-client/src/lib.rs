@@ -644,6 +644,69 @@ mod tests {
         assert_eq!(err.to_string(), "Unexpected redirect while requesting https://example.com/start");
     }
 
+    /// A redirect body that never ends and tells when it is dropped.
+    struct EndlessBody(Arc<std::sync::atomic::AtomicBool>);
+
+    #[async_trait]
+    impl BodyStream for EndlessBody {
+        async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
+            Ok(Some(Bytes::from_static(b"<html><body>Moved <a href=\"/next\">here</a></body></html>")))
+        }
+    }
+
+    impl Drop for EndlessBody {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Answers with a redirect whose body never ends, then with a 200. Records whether the
+    /// redirect body was released before the next request.
+    #[derive(Default)]
+    struct RedirectWithBody {
+        released: Arc<std::sync::atomic::AtomicBool>,
+        released_before_next: Mutex<Option<bool>>,
+    }
+
+    #[async_trait]
+    impl Transport for RedirectWithBody {
+        async fn fetch(&self, request: HttpRequest, _: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
+            let released = self.released.load(std::sync::atomic::Ordering::SeqCst);
+            if request.url.path() == "/next" {
+                *self.released_before_next.lock() = Some(released);
+                return Ok(HttpResponse::from_bytes(StatusCode::OK, HeaderMap::new(), request.url, "done"));
+            }
+            let mut headers = HeaderMap::new();
+            headers.insert(LOCATION, HeaderValue::from_static("/next"));
+            Ok(HttpResponse {
+                status: StatusCode::FOUND,
+                headers,
+                url: request.url,
+                body: ResponseBody::from_stream(EndlessBody(self.released.clone()), None),
+            })
+        }
+    }
+
+    /// The body of a followed redirect is released before the next request (#4539); a redirect
+    /// returned with [`RedirectMode::Manual`] keeps its body readable.
+    #[tokio::test]
+    async fn the_body_of_a_followed_redirect_is_released() {
+        let start = Url::parse("https://example.com/start").unwrap();
+
+        let client = RedirectingClient::new(RedirectWithBody::default());
+        let response = client.send_request(HttpRequest::get(start.clone()), &SendOptions::default()).await.unwrap();
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(*client.transport().released_before_next.lock(), Some(true));
+
+        let client = RedirectingClient::new(RedirectWithBody::default());
+        let options = SendOptions { redirect: RedirectMode::Manual, ..Default::default() };
+        let mut response = client.send_request(HttpRequest::get(start), &options).await.unwrap();
+        assert_eq!(response.status, StatusCode::FOUND);
+        assert!(!client.transport().released.load(std::sync::atomic::Ordering::SeqCst));
+        let chunk = response.body.chunk().await.unwrap().unwrap();
+        assert!(std::str::from_utf8(&chunk).unwrap().contains("Moved"));
+    }
+
     #[tokio::test]
     async fn only_http_and_https_urls_are_requested() {
         let transport = Scripted::default();
