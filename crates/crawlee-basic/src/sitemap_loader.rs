@@ -74,7 +74,11 @@ pub struct SitemapRequestLoaderOptions {
     pub signal: Option<tokio_util::sync::CancellationToken>,
     /// Sitemaps loaded at once, nested ones included. 1 by default.
     pub concurrency: usize,
+    /// The key the loader's state is saved under (`persistStateKey`).
     pub persist_state_key: String,
+    /// Whether the state is saved on `PersistState` events (`persistenceOptions.enable`, default
+    /// `true`). As in JS, it is restored on [`open`](SitemapRequestLoader::open) and saved on
+    /// [`teardown`](SitemapRequestLoader::teardown) either way.
     pub persistence_enabled: bool,
 }
 
@@ -368,11 +372,16 @@ impl SitemapRequestLoader {
         let persistence = RecoverableState::new(
             services,
             RecoverableStateOptions::new(options.persist_state_key.clone(), || ())
-                .persistence_enabled(options.persistence_enabled)
+                .persistence_enabled(true)
                 .serialize(move |_| Ok(saving.to_record()))
                 .deserialize(move |record| restoring.restore(record)),
         );
         persistence.initialize().await?;
+        // As in JS, `persistence_enabled` only decides whether the state is saved on events: it
+        // is restored and saved on teardown either way.
+        if !options.persistence_enabled {
+            persistence.stop_persisting_on_events();
+        }
 
         let mut tasks = Vec::new();
         let loader = shared.clone();

@@ -30,8 +30,14 @@ impl TimeoutExtensions {
 
     /// A window ending `timeout` from now, plus the extensions made while it is open.
     pub fn window(self: &Arc<Self>, timeout: Duration) -> TimeoutWindow {
-        TimeoutWindow { deadline: Instant::now() + timeout, extended_at_start: self.total(), extensions: self.clone() }
+        TimeoutWindow { deadline: deadline_after(timeout), extended_at_start: self.total(), extensions: self.clone() }
     }
+}
+
+/// `timeout` from now; a timeout too long for an [`Instant`] never ends.
+fn deadline_after(timeout: Duration) -> Instant {
+    let now = Instant::now();
+    now.checked_add(timeout).unwrap_or_else(|| now + Duration::from_secs(100 * 365 * 24 * 3600))
 }
 
 /// A timeout that [`TimeoutExtensions::extend`] can push back.

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
+use futures::future::BoxFuture;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -29,16 +30,24 @@ pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// The time limit of one load or save of the state, by default (`persistenceTimeoutMillis`).
 const PERSISTENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Converts the state to the JSON record that is saved (`serialize`).
-pub type StateSerializer<T> = Arc<dyn Fn(&T) -> Result<Value, BoxError> + Send + Sync>;
+/// A conversion's result, possibly computed asynchronously (`Awaitable` in JS).
+pub type Conversion<V> = BoxFuture<'static, Result<V, BoxError>>;
+
+/// Converts the state to the JSON record that is saved (`serialize`). It reads the state while it
+/// is locked, so the future it returns must not borrow it: work that awaits goes in the future.
+pub type StateSerializer<T> = Arc<dyn Fn(&T) -> Conversion<Value> + Send + Sync>;
 /// Converts a saved JSON record back to the state, and validates it (`deserialize`). An error
 /// fails [`RecoverableState::initialize`] with a [`StateValidationError`].
-pub type StateDeserializer<T> = Arc<dyn Fn(Value) -> Result<T, BoxError> + Send + Sync>;
+pub type StateDeserializer<T> = Arc<dyn Fn(Value) -> Conversion<T> + Send + Sync>;
 
-/// Converts the state to the bytes of a record that is not JSON.
-pub type StateBytesSerializer<T> = Arc<dyn Fn(&T) -> Result<Bytes, BoxError> + Send + Sync>;
+/// Converts the state to the bytes of a record that is not JSON (see [`StateSerializer`]).
+pub type StateBytesSerializer<T> = Arc<dyn Fn(&T) -> Conversion<Bytes> + Send + Sync>;
 /// Converts the bytes of a saved record that is not JSON back to the state.
-pub type StateBytesDeserializer<T> = Arc<dyn Fn(Bytes) -> Result<T, BoxError> + Send + Sync>;
+pub type StateBytesDeserializer<T> = Arc<dyn Fn(Bytes) -> Conversion<T> + Send + Sync>;
+
+fn ready<V: Send + 'static>(result: Result<V, BoxError>) -> Conversion<V> {
+    Box::pin(std::future::ready(result))
+}
 
 /// The conversions of a state saved as a record that is not JSON (`contentType` with `serialize`
 /// and `deserialize`, which it requires): for state too large to be serialized as one JSON value,
@@ -130,23 +139,54 @@ impl<T> RecoverableStateOptions<T> {
     }
 
     /// See [`serialize`](Self::serialize).
-    pub fn serialize(mut self, serialize: impl Fn(&T) -> Result<Value, BoxError> + Send + Sync + 'static) -> Self {
+    pub fn serialize(self, serialize: impl Fn(&T) -> Result<Value, BoxError> + Send + Sync + 'static) -> Self {
+        self.serialize_async(move |state| ready(serialize(state)))
+    }
+
+    /// An asynchronous [`serialize`](Self::serialize): it reads the state, and returns a future
+    /// that doesn't borrow it.
+    pub fn serialize_async(mut self, serialize: impl Fn(&T) -> Conversion<Value> + Send + Sync + 'static) -> Self {
         self.serialize = Some(Arc::new(serialize));
         self
     }
 
     /// See [`deserialize`](Self::deserialize).
-    pub fn deserialize(mut self, deserialize: impl Fn(Value) -> Result<T, BoxError> + Send + Sync + 'static) -> Self {
+    pub fn deserialize(self, deserialize: impl Fn(Value) -> Result<T, BoxError> + Send + Sync + 'static) -> Self
+    where
+        T: Send + 'static,
+    {
+        self.deserialize_async(move |record| ready(deserialize(record)))
+    }
+
+    /// An asynchronous [`deserialize`](Self::deserialize).
+    pub fn deserialize_async(mut self, deserialize: impl Fn(Value) -> Conversion<T> + Send + Sync + 'static) -> Self {
         self.deserialize = Some(Arc::new(deserialize));
         self
     }
 
     /// See [`content_type`](Self::content_type).
     pub fn content_type(
-        mut self,
+        self,
         content_type: impl Into<String>,
         serialize: impl Fn(&T) -> Result<Bytes, BoxError> + Send + Sync + 'static,
         deserialize: impl Fn(Bytes) -> Result<T, BoxError> + Send + Sync + 'static,
+    ) -> Self
+    where
+        T: Send + 'static,
+    {
+        self.content_type_async(
+            content_type,
+            move |state| ready(serialize(state)),
+            move |bytes| ready(deserialize(bytes)),
+        )
+    }
+
+    /// [`content_type`](Self::content_type) with asynchronous conversions.
+    pub fn content_type_async(
+        mut self,
+        content_type: impl Into<String>,
+        serialize: impl Fn(&T) -> Conversion<Bytes> + Send + Sync + 'static,
+        deserialize: impl Fn(Bytes) -> Conversion<T> + Send + Sync + 'static,
     ) -> Self {
         self.content_type = Some(StateBytesCodec {
             content_type: content_type.into(),
@@ -215,10 +255,11 @@ impl<T: Send + 'static> RecoverableState<T> {
         T: Serialize + DeserializeOwned,
     {
         let serialize = options.serialize.clone().unwrap_or_else(|| {
-            Arc::new(|state: &T| serde_json::to_value(state).map_err(BoxError::from)) as StateSerializer<T>
+            Arc::new(|state: &T| ready(serde_json::to_value(state).map_err(BoxError::from))) as StateSerializer<T>
         });
         let deserialize = options.deserialize.clone().unwrap_or_else(|| {
-            Arc::new(|record: Value| serde_json::from_value(record).map_err(BoxError::from)) as StateDeserializer<T>
+            Arc::new(|record: Value| ready(serde_json::from_value(record).map_err(BoxError::from)))
+                as StateDeserializer<T>
         });
         Self::with_codec(services, options, serialize, deserialize)
     }
@@ -240,8 +281,8 @@ impl<T: Send + 'static> RecoverableState<T> {
         let (serialize, deserialize) = match (&options.serialize, &options.deserialize, &options.content_type) {
             (Some(serialize), Some(deserialize), _) => (serialize.clone(), deserialize.clone()),
             (_, _, Some(_)) => (
-                Arc::new(|_: &T| Ok(Value::Null)) as StateSerializer<T>,
-                Arc::new(|_: Value| Err::<T, BoxError>("unused".into())) as StateDeserializer<T>,
+                Arc::new(|_: &T| ready(Ok(Value::Null))) as StateSerializer<T>,
+                Arc::new(|_: Value| ready(Err::<T, BoxError>("unused".into()))) as StateDeserializer<T>,
             ),
             _ => missing(),
         };
@@ -296,13 +337,24 @@ impl<T: Send + 'static> RecoverableState<T> {
         })
     }
 
-    /// The record of the state now; `None` before it is established.
-    fn current_record(&self) -> Result<Option<Record>, BoxError> {
-        let value = self.inner.value.lock();
-        let Some(value) = value.as_ref() else { return Ok(None) };
-        Ok(Some(match &self.inner.codec {
-            Codec::Json { serialize, .. } => Record::Json(serialize(value)?),
-            Codec::Bytes(codec) => Record::Bytes((codec.serialize)(value)?),
+    /// The record of the state now; `None` before it is established. The conversion reads the
+    /// state while it is locked, and finishes after the lock is released.
+    async fn current_record(&self) -> Result<Option<Record>, BoxError> {
+        enum Pending {
+            Json(Conversion<Value>),
+            Bytes(Conversion<Bytes>),
+        }
+        let pending = {
+            let value = self.inner.value.lock();
+            let Some(value) = value.as_ref() else { return Ok(None) };
+            match &self.inner.codec {
+                Codec::Json { serialize, .. } => Pending::Json(serialize(value)),
+                Codec::Bytes(codec) => Pending::Bytes((codec.serialize)(value)),
+            }
+        };
+        Ok(Some(match pending {
+            Pending::Json(record) => Record::Json(record.await?),
+            Pending::Bytes(record) => Record::Bytes(record.await?),
         }))
     }
 
@@ -351,8 +403,8 @@ impl<T: Send + 'static> RecoverableState<T> {
             match record {
                 Some(record) => {
                     let restored = match (&self.inner.codec, &record) {
-                        (Codec::Json { deserialize, .. }, Record::Json(value)) => deserialize(value.clone()),
-                        (Codec::Bytes(codec), Record::Bytes(bytes)) => (codec.deserialize)(bytes.clone()),
+                        (Codec::Json { deserialize, .. }, Record::Json(value)) => deserialize(value.clone()).await,
+                        (Codec::Bytes(codec), Record::Bytes(bytes)) => (codec.deserialize)(bytes.clone()).await,
                         _ => unreachable!("the record is read as the codec writes it"),
                     };
                     match restored {
@@ -368,7 +420,7 @@ impl<T: Send + 'static> RecoverableState<T> {
                 // Without a record the state starts as it is, which a run would restore to as well:
                 // it is written once it changes.
                 None => {
-                    let current = self.current_record().map_err(|err| self.serialize_error(err))?;
+                    let current = self.current_record().await.map_err(|err| self.serialize_error(err))?;
                     *self.inner.saved.lock().await = current;
                 }
             }
@@ -396,6 +448,16 @@ impl<T: Send + 'static> RecoverableState<T> {
             self.inner.services.events.off(id);
         }
         self.persist_quietly().await;
+    }
+
+    /// Stops saving the state on `PersistState` events, which [`initialize`](Self::initialize)
+    /// started; [`persist_state`](Self::persist_state) and [`teardown`](Self::teardown) still
+    /// save it. (The `SitemapRequestLoader` of JS persists so with `persistenceOptions.enable`
+    /// off.)
+    pub fn stop_persisting_on_events(&self) {
+        if let Some(id) = self.inner.listener.lock().take() {
+            self.inner.services.events.off(id);
+        }
     }
 
     /// Resets the state to the default one (not the saved record).
@@ -432,7 +494,7 @@ impl<T: Send + 'static> RecoverableState<T> {
         }
         let store = self.store().await?;
         let mut saved = self.inner.saved.lock().await;
-        let Some(record) = self.current_record().map_err(|err| self.serialize_error(err))? else {
+        let Some(record) = self.current_record().await.map_err(|err| self.serialize_error(err))? else {
             return Ok(());
         };
         if saved.as_ref() == Some(&record) {
@@ -719,6 +781,37 @@ mod tests {
         assert!(matches!(err, StorageError::StateValidation(_)), "{err}");
         assert_eq!(invalid.current_value().count, 0);
         invalid.teardown().await;
+    }
+
+    /// Asynchronous conversions, as JS's `serialize` and `deserialize` may return promises.
+    #[tokio::test]
+    async fn asynchronous_conversions() {
+        let services = Services::in_memory();
+        let options = || {
+            RecoverableStateOptions::new("COUNTER", Counter::default)
+                .persistence_enabled(true)
+                .serialize_async(|counter: &Counter| {
+                    let count = counter.count;
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        Ok(Value::String(count.to_string()))
+                    })
+                })
+                .deserialize_async(|record: Value| {
+                    Box::pin(async move {
+                        tokio::task::yield_now().await;
+                        let count = record.as_str().ok_or("not a string")?.parse()?;
+                        Ok(Counter { count })
+                    })
+                })
+        };
+        let state = RecoverableState::new(&services, options());
+        state.initialize().await.unwrap();
+        state.current_value().count = 3;
+        state.teardown().await;
+        let restored = RecoverableState::new(&services, options());
+        restored.initialize().await.unwrap();
+        assert_eq!(restored.current_value().count, 3);
     }
 
     /// A state established by `reset()` before `initialize()` is kept when there is no record,

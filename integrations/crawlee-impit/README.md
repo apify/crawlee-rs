@@ -29,7 +29,7 @@ request's own headers), `with_local_address("â€¦")` and `with_vanilla_fallback(â
 
 `ImpitTransport` only does single request/response exchanges. `RedirectingClient` handles
 redirects, cookies, sessions and timeouts, as it does for the default reqwest transport. The
-impit clients of the 10 most recently used combinations of proxy, TLS mode and browser are kept,
+impit clients of the 256 most recently used combinations of proxy, TLS mode and browser are kept,
 so connections are reused.
 
 ## Why it is not part of the main workspace

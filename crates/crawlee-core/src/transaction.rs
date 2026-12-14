@@ -66,6 +66,8 @@ const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
 #[derive(Default)]
 struct Journal {
     datasets: Vec<(Dataset, Vec<DatasetItem>)>,
+    /// When each dataset was last pushed to (`recordedAt` of its last journal entry).
+    dataset_pushed_at: Vec<(Dataset, chrono::DateTime<chrono::Utc>)>,
     /// The URLs and labels of the requests added during the transaction, under either policy.
     enqueued: Vec<EnqueuedUrl>,
     key_value: Vec<KeyValueWrite>,
@@ -76,6 +78,7 @@ struct Journal {
 
 /// The requests a transaction adds to a queue when it commits: snapshots without the `id` and
 /// `handled_at` the backend owns, by unique key, each with whether it goes to the forefront.
+#[derive(Clone)]
 pub(crate) struct BufferedRequests {
     pub(crate) queue: RequestQueue,
     pub(crate) requests: IndexMap<String, (crate::Request, bool)>,
@@ -217,7 +220,22 @@ impl StorageTransaction {
             Some((last, pending)) if last.same_storage(dataset) => pending.extend(items),
             _ => journal.datasets.push((dataset.clone(), items)),
         }
+        let now = chrono::Utc::now();
+        match journal.dataset_pushed_at.iter_mut().find(|(pushed_to, _)| pushed_to.same_storage(dataset)) {
+            Some((_, at)) => *at = now,
+            None => journal.dataset_pushed_at.push((dataset.clone(), now)),
+        }
         Ok(())
+    }
+
+    /// How many items this transaction pushed to `dataset`, and when it last did; `None` when it
+    /// pushed none.
+    pub(crate) fn buffered_item_count(&self, dataset: &Dataset) -> Option<(u64, chrono::DateTime<chrono::Utc>)> {
+        let journal = self.journal.lock();
+        let (_, pushed_at) = journal.dataset_pushed_at.iter().find(|(pushed_to, _)| pushed_to.same_storage(dataset))?;
+        let pushed = journal.datasets.iter().filter(|(pushed_to, _)| pushed_to.same_storage(dataset));
+        let count = pushed.map(|(_, items)| items.len() as u64).sum::<u64>();
+        (count > 0).then_some((count, *pushed_at))
     }
 
     /// Journals a key-value write, already validated and serialized: `None` is a deletion. Fails
@@ -334,6 +352,7 @@ impl StorageTransaction {
         buffered.requests.get(unique_key).map(|(request, _)| request.clone())
     }
 
+    /// Whether the transaction recorded no writes.
     pub fn is_empty(&self) -> bool {
         let journal = self.journal.lock();
         journal.datasets.is_empty() && journal.key_value.is_empty() && journal.request_queues.is_empty()
@@ -344,8 +363,8 @@ impl StorageTransaction {
         *self.state.lock()
     }
 
-    /// What the transaction recorded so far (`StorageTransactionView`). A commit or a rollback
-    /// empties it.
+    /// What the transaction recorded (`StorageTransactionView`). It stays readable after a
+    /// commit or a rollback, until the transaction is dropped (`dispose` in JS).
     pub fn view(&self) -> TransactionView {
         let journal = self.journal.lock();
         let mut key_value_store_changes: BTreeMap<String, BTreeMap<String, KeyValueChange>> = BTreeMap::new();
@@ -396,8 +415,20 @@ impl StorageTransaction {
             }
             *state = TransactionState::Committing;
         }
-        let mut journal = std::mem::take(&mut *self.journal.lock());
-        let callbacks = std::mem::take(&mut journal.after_commit);
+        // The journal stays for `view` until the transaction is dropped; the commit replays a copy.
+        let (journal, callbacks) = {
+            let mut recorded = self.journal.lock();
+            let callbacks = std::mem::take(&mut recorded.after_commit);
+            let journal = Journal {
+                datasets: recorded.datasets.clone(),
+                dataset_pushed_at: Vec::new(),
+                enqueued: Vec::new(),
+                key_value: recorded.key_value.clone(),
+                request_queues: recorded.request_queues.clone(),
+                after_commit: Vec::new(),
+            };
+            (journal, callbacks)
+        };
         let timeout = self.commit_timeout;
         let flushed = match tokio::time::timeout(timeout, Self::flush(journal)).await {
             Ok(flushed) => flushed,
@@ -457,10 +488,13 @@ impl StorageTransaction {
                 match value {
                     Some((value, content_type)) => {
                         // As the replay through `setValue` in JS does.
-                        store.update_auto_saved(&key, || {
+                        let written = store.update_auto_saved(&key, || {
                             std::str::from_utf8(&value).ok().and_then(|text| crawlee_utils::js::from_json(text).ok())
                         });
-                        store.write_record(KeyValueStoreRecord { key, value, content_type: Some(content_type) }).await?
+                        store
+                            .write_record(KeyValueStoreRecord { key, value, content_type: Some(content_type) })
+                            .await?;
+                        KeyValueStore::mark_auto_saved(written);
                     }
                     None => store.delete_record(&key).await?,
                 }
@@ -477,8 +511,9 @@ impl StorageTransaction {
         Ok(())
     }
 
-    /// Discards the journal and the commit callbacks. A no-op unless the transaction is open, so a
-    /// rollback after a commit leaves it committed.
+    /// Drops the recorded writes: nothing is written and the commit callbacks are discarded. The
+    /// [`view`](Self::view) still shows them. A no-op unless the transaction is open, so a rollback
+    /// after a commit leaves it committed.
     pub fn rollback(&self) {
         let mut state = self.state.lock();
         if *state != TransactionState::Open {
@@ -486,7 +521,8 @@ impl StorageTransaction {
         }
         *state = TransactionState::RolledBack;
         drop(state);
-        *self.journal.lock() = Journal::default();
+        // The recorded writes stay for `view` until the transaction is dropped.
+        self.journal.lock().after_commit.clear();
     }
 }
 
@@ -611,6 +647,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_info_of_a_dataset_counts_the_buffered_items() {
+        let storage = MemoryStorageBackend::new();
+        let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let other = Dataset::open(&storage, &StorageIdentifier::name("other")).await.unwrap();
+        dataset.push_data(&json!({ "n": 0 })).await.unwrap();
+        let before = dataset.get_info().await.unwrap();
+
+        let tx = Arc::new(StorageTransaction::new());
+        let info = tx
+            .run(async {
+                dataset.push_data(&json!([{ "n": 1 }, { "n": 2 }])).await.unwrap();
+                other.push_data(&json!({ "n": 3 })).await.unwrap();
+                dataset.push_data(&json!({ "n": 4 })).await.unwrap();
+                (dataset.get_info().await.unwrap(), other.get_info().await.unwrap())
+            })
+            .await;
+        assert_eq!((info.0.item_count, info.1.item_count), (4, 1));
+        assert!(info.0.modified_at >= before.modified_at);
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 1, "outside, only what is stored");
+        tx.commit().await.unwrap();
+        assert_eq!(dataset.get_info().await.unwrap().item_count, 4);
+    }
+
+    #[tokio::test]
     async fn a_closed_transaction_keeps_its_state_and_passes_writes_through() {
         let storage = MemoryStorageBackend::new();
         let dataset = Dataset::open(&storage, &StorageIdentifier::Default).await.unwrap();
@@ -636,7 +696,7 @@ mod tests {
             store.set_value("LATE", &json!(true)).await.unwrap();
         })
         .await;
-        assert!(tx.is_empty());
+        assert_eq!(tx.view().dataset_items.len(), 1, "the view shows the writes made while it was open");
         assert_eq!(dataset.get_info().await.unwrap().item_count, 2);
         assert_eq!(store.get_value::<bool>("LATE").await.unwrap(), Some(true));
 
@@ -657,6 +717,7 @@ mod tests {
         failed.rollback();
         failed.commit().await.unwrap();
         assert_eq!(dataset.get_info().await.unwrap().item_count, 0);
+        assert_eq!(failed.view().dataset_items.len(), 1, "a rolled-back view still shows the writes");
 
         let tx = Arc::new(StorageTransaction::new());
         tx.run(async {
@@ -700,6 +761,13 @@ mod tests {
         tx.commit().await.unwrap();
         assert_eq!(tx.state(), TransactionState::Committed);
         assert!(committed.load(Ordering::SeqCst));
+        let after = tx.view();
+        assert_eq!(after.state, TransactionState::Committed);
+        assert_eq!(
+            (after.dataset_items, after.enqueued_urls, after.key_value_store_changes),
+            (view.dataset_items, view.enqueued_urls, view.key_value_store_changes),
+            "a view is valid until the transaction is dropped"
+        );
         assert_eq!(
             dataset.values::<serde_json::Value>(Default::default()).await.unwrap(),
             vec![json!({ "attempt": 2 })]

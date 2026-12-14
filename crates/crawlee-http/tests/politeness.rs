@@ -262,6 +262,36 @@ async fn crawls_the_pages_of_sitemaps() {
     assert_eq!(site.hits("/sitemaps/pages.xml.gz"), 1);
 }
 
+/// As in JS, `persistence_enabled: false` only stops saving the state on events: it is still
+/// restored on open and saved on teardown.
+#[tokio::test]
+async fn a_loader_without_persistence_on_events_restores_and_saves_its_state() {
+    let site = serve(None).await;
+    let services = Services::in_memory();
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let sitemap = format!("{}/sitemaps/a.xml", site.base());
+    let mut options = SitemapRequestLoaderOptions::new([sitemap.clone()]);
+    options.persistence_enabled = false;
+    let key = options.persist_state_key.clone();
+    let saved = serde_json::json!({
+        "urlQueue": ["https://restored.test/1"],
+        "sitemapParsingProgress": { "pendingSitemapUrls": [], "processedSitemapUrls": [sitemap] },
+    });
+    store.set_value(&key, &saved).await.unwrap();
+
+    let loader = SitemapRequestLoader::open(options, &services, crawlee_http_client::default_client()).await.unwrap();
+    let mut request = loader.fetch_next_request().await.unwrap().expect("restored");
+    assert_eq!(request.url, "https://restored.test/1");
+    loader.mark_request_as_handled(&mut request).await.unwrap();
+
+    services.events.emit(crawlee_core::Event::PersistState { is_migrating: false });
+    services.events.wait_for_all_listeners_to_complete().await;
+    let stored = || async { store.get_value::<serde_json::Value>(&key).await.unwrap().unwrap() };
+    assert_eq!(stored().await["urlQueue"], saved["urlQueue"], "not saved on events");
+    loader.teardown().await;
+    assert_eq!(stored().await["urlQueue"], serde_json::json!([]), "saved on teardown");
+}
+
 #[tokio::test]
 async fn nested_sitemaps_are_loaded_once_even_in_a_cycle() {
     let site = serve(None).await;

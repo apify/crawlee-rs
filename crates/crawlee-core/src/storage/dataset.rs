@@ -178,7 +178,7 @@ impl Dataset {
         }
         let needed = limit.map(|limit| limit - items.len());
         if needed == Some(0) {
-            let stored = usize::try_from(self.get_info().await?.item_count).unwrap_or(usize::MAX);
+            let stored = usize::try_from(self.backend.get_metadata().await?.item_count).unwrap_or(usize::MAX);
             return Ok(DatasetPage { total: stored + pushed, offset, count: items.len(), limit, desc, items });
         }
         let page: DatasetPage<T> = self
@@ -395,8 +395,16 @@ impl Dataset {
         self.backend.purge().await
     }
 
+    /// The dataset's metadata. Within a storage transaction, the items pushed in it count too, and
+    /// the last push is a modification, as in JS.
     pub async fn get_info(&self) -> StorageResult<DatasetInfo> {
-        self.backend.get_metadata().await
+        let buffered = active_storage_transaction().and_then(|transaction| transaction.buffered_item_count(self));
+        let mut info = self.backend.get_metadata().await?;
+        if let Some((count, pushed_at)) = buffered {
+            info.item_count += count;
+            info.modified_at = info.modified_at.max(pushed_at);
+        }
+        Ok(info)
     }
 
     /// Removes the dataset. Fails within a storage transaction.
