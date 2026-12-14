@@ -305,6 +305,31 @@ const robotsFiles = [
     },
     { id: 'no-rules', content: '# nothing here\nSitemap:\nfoo bar\nUser-agent: *\nCrawl-delay: soon' },
     { id: 'wildcard-only', content: 'User-agent: *\nDisallow: *\nAllow: /$' },
+    // robots-parser 3.1: only rules end a group; a user-agent line without rules still makes one
+    {
+        id: 'grouping',
+        content: [
+            'User-agent: GoodBot',
+            'Crawl-delay: 1',
+            'Sitemap: https://example.com/s.xml',
+            'User-agent: BadBot',
+            'Disallow: /private/',
+            'Unknown: x',
+            'User-agent: other-bot',
+            'Crawl-delay: 3',
+            'Allow: /private/x',
+            'User-agent: *',
+            'Disallow: /',
+            'User-agent: unknown',
+        ].join('\n'),
+    },
+    // Product tokens: letters, `_` and `-` only, so `bot1` is `bot`; `*` and a leading BOM
+    { id: 'product-tokens', content: '\uFEFFUser-agent: other-bot2\nDisallow: /search\nUser-agent: 123\nDisallow: /\nUser-agent: *x\nDisallow: /page' },
+    // Escapes: unreserved ones are decoded, specials are encoded, /robots.txt is always allowed
+    {
+        id: 'escapes',
+        content: 'User-agent: *\nDisallow: /~user\nDisallow: /a[b\nDisallow: /a b\nDisallow: /q%3fx\nDisallow: /robots\nDisallow: /%7Bc%7d',
+    },
 ];
 const robotsUrls = [
     'https://example.com/',
@@ -325,8 +350,20 @@ const robotsUrls = [
     'http://example.com/private/x',
     'https://example.com:8443/private/x',
     'https://other.com/private/x',
+    'https://example.com/robots.txt',
+    'https://example.com/robots.txt?x',
+    'https://example.com/~user',
+    'https://example.com/%7Euser',
+    'https://example.com/%7euser/x',
+    'https://example.com/a[b',
+    'https://example.com/a%5Bb',
+    'https://example.com/a%20b',
+    'https://example.com/q%3Fx',
+    'https://example.com/q?x',
+    'https://example.com/{c}',
+    'https://example.com/search?',
 ];
-const userAgents = ['*', 'GoodBot', 'goodbot/1.0', 'other-bot', 'BadBot', 'Unknown'];
+const userAgents = ['*', 'GoodBot', 'goodbot/1.0', 'other-bot', 'other-bot2', 'BadBot', 'Unknown', 'bot1', ''];
 write(
     'robots_txt',
     robotsFiles.map(({ id, content }) => {

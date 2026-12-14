@@ -215,6 +215,28 @@ impl From<bool> for RespectRobotsTxtFile {
     }
 }
 
+/// The longest timeout Node's timers take, 2<sup>31</sup> − 1 ms (about 24.8 days): Crawlee for JS
+/// limits the request handler timeout and the internal timeout to it.
+const MAX_TIMEOUT: Duration = Duration::from_millis(2_147_483_647);
+
+/// The request handler timeout a crawler uses: the default (60 s) for zero, as in JS
+/// (`requestHandlerTimeoutSecs` is read with `if (requestHandlerTimeoutSecs)`), and at most
+/// [`MAX_TIMEOUT`], with a warning.
+fn request_handler_timeout_of(timeout: Duration) -> Duration {
+    if timeout.is_zero() {
+        return Duration::from_secs(60);
+    }
+    if timeout > MAX_TIMEOUT {
+        tracing::warn!(
+            "requestHandlerTimeoutMillis {} does not fit a signed 32-bit integer. Limiting the value to {}",
+            timeout.as_millis(),
+            MAX_TIMEOUT.as_millis()
+        );
+        return MAX_TIMEOUT;
+    }
+    timeout
+}
+
 /// Crawler settings, with the defaults of Crawlee for JS where they exist.
 #[derive(Clone, Debug)]
 pub struct CrawlerOptions {
@@ -236,7 +258,9 @@ pub struct CrawlerOptions {
     pub max_requests_per_crawl: Option<u64>,
     /// Links deeper than this are not enqueued (`maxCrawlDepth`).
     pub max_crawl_depth: Option<u32>,
-    /// Timeout of the request handler alone (`requestHandlerTimeoutSecs`).
+    /// Timeout of the request handler alone (`requestHandlerTimeoutSecs`). Zero is the default,
+    /// 60 s, and a timeout longer than 2<sup>31</sup> − 1 ms (about 24.8 days) is limited to that,
+    /// with a warning, as in JS.
     pub request_handler_timeout: Duration,
     /// Identifies the crawler: [`use_state`](BasicCrawler::use_state) stores its state under
     /// `CRAWLEE_STATE_{id}`, and an explicit id also names the default statistics
@@ -918,7 +942,8 @@ where
         options
     }
 
-    pub fn build(self) -> Result<BasicCrawler<P>, BuildError> {
+    pub fn build(mut self) -> Result<BasicCrawler<P>, BuildError> {
+        self.options.request_handler_timeout = request_handler_timeout_of(self.options.request_handler_timeout);
         let concurrency_options = self.default_concurrency_options();
         // Without a request handler, requests go to the crawler's own router (`requestHandler ??
         // this.router`), which takes routes after the crawler is built.
@@ -1078,7 +1103,7 @@ where
                 // (`applyRequestManagerTimeouts`).
                 let handler_timeout =
                     inner.options.request_handler_timeout.max(inner.handler.max_timeout().unwrap_or_default());
-                let lock_time = (handler_timeout + Duration::from_secs(5)).max(Duration::from_secs(60));
+                let lock_time = handler_timeout.saturating_add(Duration::from_secs(5)).max(Duration::from_secs(60));
                 request_manager.set_expected_request_processing_time(lock_time).await?;
                 Ok::<_, anyhow::Error>(Arc::new(CrawlerShared {
                     services: inner.services.clone(),
@@ -1953,7 +1978,10 @@ where
             .services
             .configuration
             .internal_timeout
-            .unwrap_or_else(|| (self.inner.options.request_handler_timeout * 2).max(Duration::from_secs(300)))
+            .unwrap_or_else(|| {
+                self.inner.options.request_handler_timeout.saturating_mul(2).max(Duration::from_secs(300))
+            })
+            .min(MAX_TIMEOUT)
     }
 
     /// The concurrency system of the run in progress, or of the last run; `None` before the

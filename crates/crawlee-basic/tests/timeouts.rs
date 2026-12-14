@@ -255,3 +255,38 @@ async fn the_request_timeout_covers_the_robots_txt_check() {
     let errors = errors.lock();
     assert!(errors[0].starts_with("Request timed out after 10 seconds"), "{errors:?}");
 }
+
+/// As in JS (`if (requestHandlerTimeoutSecs)`), a handler timeout of zero is the default, 60 s.
+#[tokio::test(start_paused = true)]
+async fn a_zero_handler_timeout_is_the_default() {
+    let crawler = BasicCrawler::builder()
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler_timeout(Duration::ZERO)
+        .request_handler(|_ctx: BasicContext| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.test/"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 0), "{stats:#?}");
+}
+
+/// A handler timeout longer than JS's timers take (2^31 - 1 ms) is limited to that, as in JS,
+/// instead of overflowing.
+#[tokio::test(start_paused = true)]
+async fn a_huge_handler_timeout_is_limited() {
+    let crawler = BasicCrawler::builder()
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler_timeout(Duration::MAX)
+        .request_handler(|_ctx: BasicContext| async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.test/"]).await.unwrap();
+    assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 0), "{stats:#?}");
+}

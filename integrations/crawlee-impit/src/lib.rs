@@ -136,8 +136,8 @@ impl Browser {
     }
 }
 
-/// Clients kept by `ImpitHttpClient` (`LruCache({ maxLength: 10 })`).
-const CLIENT_CACHE_SIZE: usize = 10;
+/// Clients kept by `ImpitHttpClient` (`LruCache({ maxLength: 256 })`).
+const CLIENT_CACHE_SIZE: usize = 256;
 
 /// What a client is made for. Redirects are always handled by `RedirectingClient`, so impit never
 /// follows them and that option is not part of the key.
@@ -217,7 +217,7 @@ impl VersionsByFingerprint {
 
 /// A [`Transport`] backed by impit (`ImpitHttpClient`).
 ///
-/// Clients are kept for the 10 most recently used combinations of proxy, TLS verification and
+/// Clients are kept for the 256 most recently used combinations of proxy, TLS verification and
 /// browser (see [`with_max_cached_clients`](Self::with_max_cached_clients)), so connections are
 /// reused.
 pub struct ImpitTransport {
@@ -276,10 +276,10 @@ impl ImpitTransport {
         ImpitTransport { browser: Some(browser), ..Self::new() }
     }
 
-    /// How many clients to keep (extra): 10 by default, as in Crawlee for JS. A crawler whose
+    /// How many clients to keep (extra): 256 by default, as in Crawlee for JS. A crawler whose
     /// attempts each have a proxy session of their own needs about as many as it runs requests
     /// at once, or the requests of an attempt open new connections when its client was evicted
-    /// in between. [`release_proxy`](Transport::release_proxy) drops the clients of a proxy that
+    /// in between; one with many proxy sessions at once can keep fewer, to bound its memory. [`release_proxy`](Transport::release_proxy) drops the clients of a proxy that
     /// is done.
     pub fn with_max_cached_clients(self, max: usize) -> Self {
         self.clients.lock().capacity = max.max(1);
@@ -535,8 +535,10 @@ mod tests {
     }
 
     #[test]
-    fn the_ten_most_recently_used_clients_are_kept() {
+    fn the_most_recently_used_clients_are_kept() {
         let transport = ImpitTransport::new();
+        assert_eq!(transport.clients.lock().capacity, 256, "as in Crawlee for JS");
+        let transport = transport.with_max_cached_clients(10);
         let first = transport.client(&proxy(0)).unwrap();
         for n in 1..10 {
             transport.client(&proxy(n)).unwrap();

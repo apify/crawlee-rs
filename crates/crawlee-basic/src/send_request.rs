@@ -189,6 +189,9 @@ impl SendRequestOptions {
             Some(Bytes::from(crawlee_utils::js::to_json(json, false)?))
         } else if let Some(body) = &self.body {
             Some(body.clone())
+        } else if method == Method::GET || method == Method::HEAD {
+            // A GET or HEAD request has no body, so the crawled request's payload is not reused.
+            None
         } else {
             origin.payload.clone().map(Bytes::from)
         };
@@ -231,6 +234,16 @@ mod tests {
         assert_eq!(built.headers["x-origin"], "1");
         assert_eq!(built.headers["accept"], "text/html");
         assert_eq!(built.body.as_deref(), Some(&b"original body"[..]));
+    }
+
+    #[test]
+    fn a_get_or_head_leaves_out_the_payload() {
+        for method in [Method::GET, Method::HEAD] {
+            let built = SendRequestOptions::new().method(method).build_request(&origin()).unwrap();
+            assert_eq!(built.body, None);
+        }
+        let explicit = SendRequestOptions::new().method(Method::GET).body("given").build_request(&origin()).unwrap();
+        assert_eq!(explicit.body.as_deref(), Some(&b"given"[..]), "a body given for it is sent");
     }
 
     #[test]
