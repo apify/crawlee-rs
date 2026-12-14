@@ -18,7 +18,7 @@ pub use crate::errors::{
     CriticalError, NonRetryableError, RequestThrottledError, RetryRequestError, SessionError, StateValidationError,
     StorageError, StorageResult,
 };
-pub use crate::events::{Event, EventKind, EventManager, ExitOptions, StatusLevel, StatusMessage};
+pub use crate::events::{Event, EventKind, EventManager, ExitOptions, Listener, StatusLevel, StatusMessage};
 pub use crate::recoverable_state::{RecoverableState, RecoverableStateOptions};
 pub use crate::request::{Request, RequestOptions, RequestState};
 pub use crate::services::Services;
