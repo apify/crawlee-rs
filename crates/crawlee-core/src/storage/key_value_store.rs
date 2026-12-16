@@ -431,7 +431,8 @@ impl KeyValueStore {
             .filter(|(_, record, saved)| saved.lock().as_ref() != Some(record))
             .collect();
         for (key, record, saved) in records {
-            let written = match serialize_json(&record) {
+            // Through `setValue` in JS, which rejects an invalid key on every save.
+            let written = match validate_key(&key).and_then(|()| serialize_json(&record)) {
                 Ok(value) => {
                     self.write_record(KeyValueStoreRecord {
                         key: key.clone(),
@@ -450,9 +451,9 @@ impl KeyValueStore {
     }
 
     /// Points the auto-saved value of `key`, if any, at a JSON value being written. Until the
-    /// write succeeds ([`mark_auto_saved`](Self::mark_auto_saved)), and for any other write or a
-    /// deletion of the key (`value` gives `None`), the next save writes the value again, as JS
-    /// writes it on every `persistState`.
+    /// write succeeds ([`mark_auto_saved`](Self::mark_auto_saved)), and for any other write
+    /// (`value` gives `None`), the next save writes the value again, as JS writes it on every
+    /// `persistState`. A deletion empties it (`{}`).
     pub(crate) fn update_auto_saved(
         &self,
         key: &str,
@@ -522,7 +523,8 @@ impl KeyValueStore {
 
     /// Deletes a record whose key was already validated.
     pub(crate) async fn delete_record(&self, key: &str) -> StorageResult<()> {
-        self.update_auto_saved(key, || None);
+        // As `setValue(null)` in JS, which empties the cached object: the next save writes `{}`.
+        self.update_auto_saved(key, || Some(Value::Object(serde_json::Map::new())));
         self.counters.delete.fetch_add(1, Ordering::Relaxed);
         self.backend.delete_value(key).await
     }
@@ -907,30 +909,64 @@ mod tests {
     }
 
     /// As JS writes auto-saved values on every `persistState`, a record deleted or overwritten
-    /// with other data is written again at the next save, even if the value didn't change.
+    /// with other data is written again at the next save. A deletion empties the value first, as
+    /// `setValue(key, null)` empties the cached object in JS.
     #[tokio::test]
     async fn an_auto_saved_record_deleted_or_overwritten_is_saved_again() {
         let services = crate::Services::in_memory();
         let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
-        let value = store.get_auto_saved_value("STATE", || json!({ "n": 0 })).await.unwrap();
-        value.lock()["n"] = json!(1);
+        let other = store.get_auto_saved_value("OTHER", || json!({ "count": 1 })).await.unwrap();
+        let value = store.get_auto_saved_value("STATE", || json!({ "OTHER": true })).await.unwrap();
         let persist = || async {
             services.events.emit(crate::Event::PersistState { is_migrating: false });
             services.events.wait_for_all_listeners_to_complete().await;
         };
-        persist().await;
-        let stored = || async { store.get_value::<serde_json::Value>("STATE").await.unwrap() };
-        assert_eq!(stored().await, Some(json!({ "n": 1 })));
+        let store = &store;
+        let stored = |key: &'static str| async move { store.get_value::<serde_json::Value>(key).await.unwrap() };
 
         store.delete_value("STATE").await.unwrap();
-        assert_eq!(stored().await, None);
+        assert_eq!(*value.lock(), json!({}), "emptied");
+        assert_eq!(stored("STATE").await, None);
+        other.lock()["count"] = json!(2);
         persist().await;
-        assert_eq!(stored().await, Some(json!({ "n": 1 })), "written again");
+        assert_eq!(stored("STATE").await, Some(json!({})), "written again");
+        assert_eq!(stored("OTHER").await, Some(json!({ "count": 2 })), "other values are left alone");
 
+        value.lock()["n"] = json!(1);
+        persist().await;
         store.set_text("STATE", "other").await.unwrap();
         persist().await;
-        assert_eq!(stored().await, Some(json!({ "n": 1 })));
+        assert_eq!(stored("STATE").await, Some(json!({ "n": 1 })));
         assert_eq!(*value.lock(), json!({ "n": 1 }), "the value is unchanged");
+    }
+
+    /// As JS saves auto-saved values through `setValue`, one with an invalid key is never
+    /// written.
+    #[tokio::test]
+    async fn an_auto_saved_value_with_an_invalid_key_is_not_written() {
+        let services = crate::Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        let value = store.get_auto_saved_value("my state", || json!({ "n": 0 })).await.unwrap();
+        value.lock()["n"] = json!(1);
+        assert!(persist_and_read(&services, &store).await.is_empty());
+        assert!(store.backend.get_value("my state").await.unwrap().is_none());
+    }
+
+    /// A typed value that can't be empty keeps its value when its record is deleted.
+    #[tokio::test]
+    async fn an_auto_saved_value_that_cannot_be_emptied_is_kept() {
+        #[derive(Serialize, serde::Deserialize, Clone, PartialEq, Debug)]
+        struct Count {
+            n: u32,
+        }
+        let services = crate::Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        let value = store.get_auto_saved_value("STATE", || Count { n: 1 }).await.unwrap();
+        store.delete_value("STATE").await.unwrap();
+        assert_eq!(*value.lock(), Count { n: 1 });
+        services.events.emit(crate::Event::PersistState { is_migrating: false });
+        services.events.wait_for_all_listeners_to_complete().await;
+        assert_eq!(store.get_value::<serde_json::Value>("STATE").await.unwrap(), Some(json!({ "n": 1 })));
     }
 
     #[tokio::test]

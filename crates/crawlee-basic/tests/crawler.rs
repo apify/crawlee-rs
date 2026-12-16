@@ -1149,8 +1149,8 @@ async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
                     let present: Vec<bool> =
                         result.added_requests.iter().map(|added| added.was_already_present).collect();
                     assert_eq!(present, [false, true], "the second is the same request");
-                    // Not in the queue before the commit.
-                    assert_eq!(ctx.request_manager().total_count().await?, 1);
+                    // Not in the queue before the commit, but counted within the transaction.
+                    assert_eq!(ctx.request_manager().total_count().await?, 2);
                     if attempt == 0 {
                         anyhow::bail!("boom");
                     }
@@ -3572,6 +3572,8 @@ async fn crawl_over_a_saved_session_pool(persistence_enabled: bool) -> (Vec<Stri
     let key = crawler.session_pool().downcast_ref::<SessionPool>().unwrap().persist_state_key();
     let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
     store.set_value(&key, &saved).await.unwrap();
+    // As stored: numbers as JS writes them (`3`, not `3.0`).
+    let saved = store.get_value::<Value>(&key).await.unwrap().unwrap();
 
     crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
     services.events.wait_for_all_listeners_to_complete().await;

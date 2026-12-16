@@ -923,12 +923,24 @@ impl Middleware<BasicContext> for HttpPipeline {
             return Err(self.error_status(ctx.status_codes(), status, &content_type, &encoding.decode(&body)));
         }
         let mut body = body.bytes().await.map_err(|err| self.map_client_error(err))?;
+        let from_document = content_type.is_html_or_xml()
+            && content_type.charset.is_none()
+            && self.options.force_response_encoding.is_none();
         let mut encoding = self.resolve_encoding(&request_url, &content_type, &body)?;
-        // `encodeResponse`: a body of another type in an encoding Node's `Buffer` does not read is
-        // transcoded to UTF-8, and its encoding is `utf8` then.
-        if !content_type.is_html_or_xml() && !encoding.is_buffer_encoding() {
-            body = Bytes::from(encoding.decode(&body).into_owned());
-            encoding = Charset::utf_8();
+        if from_document {
+            // Decoded with the charset of its `<meta>` tag: JS reports `utf-8` then.
+            content_type.charset = Some("utf-8".to_owned());
+        } else if !encoding.is_buffer_encoding() {
+            // `encodeResponse`: a body in an encoding Node's `Buffer` does not read is transcoded
+            // to UTF-8 (only bodies of other types here: HTML and XML are kept and read as text),
+            // and its encoding is `utf8` then.
+            if !content_type.is_html_or_xml() {
+                body = Bytes::from(encoding.decode(&body).into_owned());
+                encoding = Charset::utf_8();
+            }
+            content_type.charset = Some("utf8".to_owned());
+        } else if content_type.charset.is_none() && self.options.suggest_response_encoding.is_none() {
+            // No charset to go by: `utf8`, as `encodeResponse` falls back to.
             content_type.charset = Some("utf8".to_owned());
         }
 

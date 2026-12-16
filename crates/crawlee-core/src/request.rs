@@ -429,7 +429,8 @@ impl RequestOptions {
         if method == "GET" && self.payload.as_deref().is_some_and(|p| !p.is_empty()) {
             return Err(RequestError::GetWithPayload);
         }
-        if self.unique_key.is_some() && self.always_enqueue {
+        // An empty unique key is none, as JS tests it for truthiness.
+        if self.unique_key.as_deref().is_some_and(|key| !key.is_empty()) && self.always_enqueue {
             return Err(RequestError::AlwaysEnqueueWithUniqueKey);
         }
 
@@ -450,7 +451,8 @@ impl RequestOptions {
         let explicit = CrawleeRequestData {
             skip_navigation: self.skip_navigation,
             crawl_depth: self.crawl_depth,
-            session_id: self.session_id,
+            // An empty one is none, as in JS.
+            session_id: self.session_id.filter(|id| !id.is_empty()),
             max_retries: self.max_retries,
             enqueue_strategy: self.enqueue_strategy,
             ..CrawleeRequestData::default()
@@ -470,7 +472,8 @@ impl RequestOptions {
             _ => explicit,
         };
 
-        if let Some(label) = self.label {
+        // An empty label is none, as in JS.
+        if let Some(label) = self.label.filter(|label| !label.is_empty()) {
             user_data.insert("label".to_owned(), Value::String(label));
         }
 
@@ -824,6 +827,17 @@ fn order_user_data(data: &mut Map<String, Value>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the JS constructor tests them for truthiness, an empty label, session id or unique key
+    /// is none.
+    #[test]
+    fn empty_options_are_none() {
+        let request = Request::builder("https://a.dev/").label("").session_id("").build().unwrap();
+        assert_eq!((request.label(), request.session_id()), (None, None));
+        let first = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
+        let second = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
+        assert_ne!(first.unique_key, second.unique_key, "a random key each");
+    }
 
     #[test]
     fn the_builder_accepts_only_http_and_https_urls() {

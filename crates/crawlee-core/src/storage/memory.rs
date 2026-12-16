@@ -198,17 +198,10 @@ impl MemoryDataset {
     }
 }
 
-fn gone(kind: &str, key: &StorageKey) -> StorageError {
-    StorageError::NotFound(format!("{kind} '{}' was dropped", key.name.as_deref().unwrap_or(&key.id)))
-}
-
 #[async_trait]
 impl DatasetBackend for MemoryDataset {
     async fn get_metadata(&self) -> StorageResult<DatasetInfo> {
         let mut state = self.state.lock();
-        if state.dropped {
-            return Err(gone("Dataset", &self.key));
-        }
         state.timestamps.touch(false);
         Ok(DatasetInfo {
             id: self.key.id.clone(),
@@ -235,9 +228,6 @@ impl DatasetBackend for MemoryDataset {
 
     async fn push_data(&self, items: Vec<DatasetItem>) -> StorageResult<()> {
         let mut state = self.state.lock();
-        if state.dropped {
-            return Err(gone("Dataset", &self.key));
-        }
         state.items.extend(items);
         state.timestamps.touch(true);
         Ok(())
@@ -245,12 +235,10 @@ impl DatasetBackend for MemoryDataset {
 
     async fn get_data(&self, options: DatasetListOptions) -> StorageResult<PaginatedList<DatasetItem>> {
         let mut state = self.state.lock();
-        if state.dropped {
-            return Err(gone("Dataset", &self.key));
-        }
         state.timestamps.touch(false);
         let total = state.items.len();
-        let limit = options.limit.unwrap_or(usize::MAX);
+        // At most `LIST_ITEMS_LIMIT`, which is also the limit reported without one, as in JS.
+        let limit = options.limit.unwrap_or(LIST_ITEMS_LIMIT).min(LIST_ITEMS_LIMIT);
         let items: Vec<DatasetItem> = if options.desc {
             state.items.iter().rev().skip(options.offset).take(limit).cloned().collect()
         } else {
@@ -260,12 +248,15 @@ impl DatasetBackend for MemoryDataset {
             total,
             count: items.len(),
             offset: options.offset,
-            limit: options.limit,
+            limit: Some(limit),
             desc: options.desc,
             items,
         })
     }
 }
+
+/// The most items a page of the in-memory dataset holds (`LIST_ITEMS_LIMIT`).
+const LIST_ITEMS_LIMIT: usize = if usize::BITS >= 64 { 999_999_999_999u64 as usize } else { usize::MAX };
 
 // ---------------------------------------------------------------------------------------------
 // Key-value store
@@ -305,9 +296,6 @@ impl MemoryKeyValueStore {
 impl KeyValueStoreBackend for MemoryKeyValueStore {
     async fn get_metadata(&self) -> StorageResult<KeyValueStoreInfo> {
         let mut state = self.state.lock();
-        if state.dropped {
-            return Err(gone("Key-value store", &self.key));
-        }
         state.timestamps.touch(false);
         Ok(KeyValueStoreInfo {
             id: self.key.id.clone(),
@@ -339,9 +327,6 @@ impl KeyValueStoreBackend for MemoryKeyValueStore {
 
     async fn set_value(&self, record: KeyValueStoreRecord) -> StorageResult<()> {
         let mut state = self.state.lock();
-        if state.dropped {
-            return Err(gone("Key-value store", &self.key));
-        }
         state.records.insert(record.key.clone(), record);
         state.timestamps.touch(true);
         Ok(())
@@ -707,6 +692,23 @@ mod tests {
 
     async fn queue() -> Arc<dyn RequestQueueBackend> {
         MemoryStorageBackend::new().create_request_queue_backend(&StorageIdentifier::Default).await.unwrap()
+    }
+
+    /// As JS's memory client: a dataset page without a limit reports `LIST_ITEMS_LIMIT`, and a
+    /// dropped dataset is emptied and evicted, but its handle still works.
+    #[tokio::test]
+    async fn a_dataset_follows_js_without_a_limit_and_after_a_drop() {
+        let backend = MemoryStorageBackend::new();
+        let dataset = backend.create_dataset_backend(&StorageIdentifier::Default).await.unwrap();
+        let item = || serde_json::value::RawValue::from_string("{\"a\":1}".to_owned()).unwrap();
+        dataset.push_data(vec![item()]).await.unwrap();
+        let page = dataset.get_data(DatasetListOptions::default()).await.unwrap();
+        assert_eq!((page.count, page.limit), (1, Some(999_999_999_999)));
+
+        dataset.drop_storage().await.unwrap();
+        assert_eq!(dataset.get_metadata().await.unwrap().item_count, 0);
+        dataset.push_data(vec![item()]).await.unwrap();
+        assert_eq!(dataset.get_data(DatasetListOptions::default()).await.unwrap().count, 1);
     }
 
     /// As JS's memory client: all keys without a limit, and an unknown start key is an error.

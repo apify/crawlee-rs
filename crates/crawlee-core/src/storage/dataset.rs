@@ -521,7 +521,8 @@ impl DatasetExportOptions {
 
 /// Items as CSV, as `csv-stringify` writes them with its defaults: a header row, `,` between
 /// fields, `\n` after every row, a field quoted when it holds `,`, `"`, `\n` or `\r`, `true` as
-/// `1`, `false`, `null` and missing fields empty, and objects as JSON.
+/// `1`, `false`, `null` and missing fields empty, numbers as JavaScript writes them, and objects
+/// as JSON.
 pub fn items_to_csv(items: &[Value], collect_all_keys: bool) -> String {
     let Some(first) = items.first() else {
         return String::new();
@@ -550,12 +551,21 @@ pub fn items_to_csv(items: &[Value], collect_all_keys: bool) -> String {
     };
     write_row(&mut keys.iter().map(|key| (*key).to_owned()));
     for item in items {
-        write_row(&mut keys.iter().map(|key| match item.get(*key) {
-            None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
-            Some(Value::Bool(true)) => "1".to_owned(),
-            Some(Value::String(text)) => text.clone(),
-            Some(Value::Number(number)) => number.to_string(),
-            Some(other) => other.to_string(),
+        write_row(&mut keys.iter().map(|key| {
+            match item.get(*key) {
+                None | Some(Value::Null) | Some(Value::Bool(false)) => String::new(),
+                Some(Value::Bool(true)) => "1".to_owned(),
+                Some(Value::String(text)) => text.clone(),
+                Some(Value::Number(number)) => match number.as_f64() {
+                    // A float as JavaScript writes the number; integers exactly.
+                    Some(float) if number.is_f64() => crawlee_utils::js::number_to_string(float),
+                    _ => number.to_string(),
+                },
+                Some(other) => crawlee_utils::js::to_json(other, false)
+                    .ok()
+                    .and_then(|json| String::from_utf8(json).ok())
+                    .unwrap_or_else(|| other.to_string()),
+            }
         }));
     }
     out
@@ -783,6 +793,12 @@ fn not_an_object(json: &str) -> StorageError {
 mod tests {
     use super::*;
     use crate::storage::backend::StorageIdentifier;
+
+    #[test]
+    fn csv_numbers_are_written_as_javascript_does() {
+        let items = [serde_json::json!({ "a": 1.0, "b": 1e21, "c": 7, "d": { "x": 2.0 } })];
+        assert_eq!(items_to_csv(&items, false), "a,b,c,d\n1,1e+21,7,\"{\"\"x\"\":2}\"\n");
+    }
 
     #[test]
     fn items_have_their_keys_in_javascript_order() {
