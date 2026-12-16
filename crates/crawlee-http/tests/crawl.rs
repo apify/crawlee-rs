@@ -93,6 +93,14 @@ async fn serve() -> (SocketAddr, Hits) {
             }),
         )
         .route(
+            "/czech-header",
+            get(|| async {
+                let (bytes, _, _) =
+                    encoding_rs::WINDOWS_1250.encode("<html><head><title>Žluťoučký kůň</title></head></html>");
+                ([(header::CONTENT_TYPE, "text/html; charset=windows-1250")], bytes.into_owned())
+            }),
+        )
+        .route(
             "/czech.json",
             get(|| async {
                 let (bytes, _, _) = encoding_rs::WINDOWS_1250.encode("\"Žluťoučký kůň\"");
@@ -536,6 +544,32 @@ async fn bodies_of_other_types_are_transcoded_to_utf8_unless_node_reads_their_en
     );
 }
 
+/// As `parseResponse` in JS, the charset of a decoded page is `utf-8` when its `<meta>` tag gave
+/// it, and `utf8` when its header named one Node's `Buffer` does not read.
+#[tokio::test]
+async fn the_charset_of_a_decoded_page_is_the_one_of_js() {
+    let (addr, _hits) = serve().await;
+    let crawler = HtmlCrawler::builder()
+        .services(Services::in_memory())
+        .max_request_retries(0)
+        .request_handler(|ctx: HtmlContext| async move {
+            let title = ctx.with_html(|doc| doc.title()).await?;
+            ctx.push_data(&json!({ "title": title, "charset": ctx.content_type().charset, "path": ctx.url().path() }))
+                .await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let stats = crawler.run([format!("http://{addr}/czech"), format!("http://{addr}/czech-header")]).await.unwrap();
+    assert_eq!(stats.requests_failed, 0, "{stats:#?}");
+    let items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
+    assert!(items.contains(&json!({ "title": "Žluťoučký kůň", "charset": "utf-8", "path": "/czech" })), "{items:?}");
+    assert!(
+        items.contains(&json!({ "title": "Žluťoučký kůň", "charset": "utf8", "path": "/czech-header" })),
+        "{items:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strategy() {
     // As in JS, the enqueue strategy is checked last, after the blocked-page check: a block is
@@ -642,7 +676,7 @@ async fn error_snapshots_save_the_failed_page() {
 }
 
 /// `FileDownload`: the handler reads the body as it streams; no status fails the request; a
-/// redirect gives the request the URL the file came from.
+/// redirect keeps the requested URL and sets the loaded URL to the one the file came from.
 #[tokio::test]
 async fn file_download_streams_files() {
     use crawlee_http::{FileDownload, FileDownloadContext};
@@ -680,6 +714,7 @@ async fn file_download_streams_files() {
             }
             ctx.push_data(&json!({
                 "url": ctx.request().url,
+                "loaded_url": ctx.request().loaded_url,
                 "status": ctx.status().as_u16(),
                 "type": ctx.content_type().mime,
                 "size": size,
@@ -702,8 +737,11 @@ async fn file_download_streams_files() {
     let mut items: Vec<Value> = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
     items.sort_by_key(|item| item["status"].as_u64());
     assert_eq!(items.len(), 3);
+    let mut urls: Vec<&str> = items[..2].iter().map(|item| item["url"].as_str().unwrap()).collect();
+    urls.sort();
+    assert_eq!(urls, [format!("{base}/file.bin"), format!("{base}/moved")], "a redirect keeps the requested URL");
     for item in &items[..2] {
-        assert_eq!(item["url"], format!("{base}/file.bin"), "a redirect leaves the URL of the file");
+        assert_eq!(item["loaded_url"], format!("{base}/file.bin"));
         assert_eq!((item["size"].as_u64(), item["digest"].as_u64()), (Some(100_000), Some(expected)));
         assert_eq!(item["type"], "application/octet-stream");
     }

@@ -352,6 +352,16 @@ impl StorageTransaction {
         buffered.requests.get(unique_key).map(|(request, _)| request.clone())
     }
 
+    /// How many requests this transaction adds to `queue` when it commits.
+    pub(crate) fn buffered_request_count(&self, queue: &RequestQueue) -> u64 {
+        let journal = self.journal.lock();
+        journal
+            .request_queues
+            .iter()
+            .find(|buffered| buffered.queue.same_storage(queue))
+            .map_or(0, |buffered| buffered.requests.len() as u64)
+    }
+
     /// Whether the transaction recorded no writes.
     pub fn is_empty(&self) -> bool {
         let journal = self.journal.lock();
@@ -644,6 +654,45 @@ mod tests {
         rolled_back.run(queue.add_request(later.clone(), true)).await.unwrap();
         rolled_back.rollback();
         assert!(queue.get_request(&later.unique_key).await.unwrap().is_none());
+    }
+
+    /// As in JS, the requests a deferred transaction adds count as pending from its point of
+    /// view: in the queue's info, its counts and its readiness.
+    #[tokio::test]
+    async fn a_queue_counts_the_deferred_adds_within_their_transaction() {
+        use crate::storage::request_loader::{RequestLoader, RequestSourceStatus};
+        use crate::storage::request_queue::RequestQueue;
+
+        let storage = MemoryStorageBackend::new();
+        let queue = RequestQueue::open(&storage, &StorageIdentifier::Default).await.unwrap();
+        let options = StorageTransactionOptions {
+            policy: StorageWritePolicy { request_queue: StorageWriteMode::Deferred },
+            ..Default::default()
+        };
+        let tx = Arc::new(StorageTransaction::with_options(options));
+        let (info, total, pending, readiness) = tx
+            .run(async {
+                queue
+                    .add_requests(
+                        vec![crate::Request::new("https://a.dev/1"), crate::Request::new("https://a.dev/2")],
+                        false,
+                    )
+                    .await
+                    .unwrap();
+                let info = queue.get_info().await.unwrap();
+                (
+                    info,
+                    queue.total_count().await.unwrap(),
+                    queue.pending_count().await.unwrap(),
+                    queue.check_readiness().await.unwrap(),
+                )
+            })
+            .await;
+        assert_eq!((info.total_request_count, info.pending_request_count), (2, 2));
+        assert_eq!((total, pending), (2, 2));
+        assert_eq!(readiness, RequestSourceStatus::Ready);
+        assert_eq!(queue.get_info().await.unwrap().total_request_count, 0, "outside, only what is stored");
+        assert_eq!(queue.check_readiness().await.unwrap(), RequestSourceStatus::Finished);
     }
 
     #[tokio::test]

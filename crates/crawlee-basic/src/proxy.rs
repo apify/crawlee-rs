@@ -176,7 +176,7 @@ impl ProxyConfiguration {
     }
 
     /// Awaits `new_url` for the URL of each new proxy (`newUrlFunction` returning a promise):
-    /// `None` means no proxy, and an error, or a URL that does not parse, fails the session
+    /// `None` (or an empty URL) means no proxy, and an error, or a URL that does not parse, fails the session
     /// being created, and with it the request.
     pub fn with_async_new_url_function<F, Fut>(new_url: F) -> Self
     where
@@ -190,7 +190,8 @@ impl ProxyConfiguration {
     /// async new-URL function fails or gives a URL that does not parse.
     pub async fn new_url(&self) -> anyhow::Result<Option<String>> {
         match &self.urls {
-            Urls::AsyncFunction(new_url) => match new_url().await? {
+            // An empty URL is no proxy too, as JS checks only a truthy one.
+            Urls::AsyncFunction(new_url) => match new_url().await?.filter(|url| !url.is_empty()) {
                 None => Ok(None),
                 Some(url) => match Url::parse(&url) {
                     Ok(_) => Ok(Some(url)),
@@ -327,7 +328,8 @@ mod tests {
                 match n {
                     0 => Ok(Some("http://user:pass@p0:8000".to_owned())),
                     1 => Ok(None),
-                    2 => Ok(Some("not a url".to_owned())),
+                    2 => Ok(Some(String::new())),
+                    3 => Ok(Some("not a url".to_owned())),
                     _ => anyhow::bail!("the proxy service is down"),
                 }
             }
@@ -335,9 +337,10 @@ mod tests {
         let first = config.new_proxy_info(None).await.unwrap().unwrap();
         assert_eq!((first.hostname.as_str(), first.username.as_str()), ("p0", "user"));
         assert!(config.new_proxy_info(None).await.unwrap().is_none(), "None means no proxy");
+        assert!(config.new_proxy_info(None).await.unwrap().is_none(), "so does an empty URL");
         let invalid = config.new_proxy_info(None).await.unwrap_err().to_string();
         assert!(invalid.starts_with("The provided newUrlFunction did not return a valid URL.\nCause: "), "{invalid}");
         assert_eq!(config.new_url().await.unwrap_err().to_string(), "the proxy service is down");
-        assert_eq!(calls.load(Ordering::Relaxed), 4);
+        assert_eq!(calls.load(Ordering::Relaxed), 5);
     }
 }

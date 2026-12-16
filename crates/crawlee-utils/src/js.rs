@@ -359,11 +359,65 @@ pub fn may_have_index_keys(json: &[u8]) -> bool {
     false
 }
 
-/// `value` as JSON, its object keys in [JavaScript's order](order_keys), as `JSON.stringify`
-/// writes a JavaScript object; `pretty` indents by two spaces, as `JSON.stringify(value, null, 2)`.
+/// A JSON formatter that writes floats as JavaScript does (`1` for `1.0`, `1e+21`), delegating
+/// the rest to `F`.
+struct JsNumbers<F>(F);
+
+impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for JsNumbers<F> {
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f64) -> std::io::Result<()> {
+        writer.write_all(number_to_string(value).as_bytes())
+    }
+    fn write_f32<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, value: f32) -> std::io::Result<()> {
+        // The shortest digits of the `f32`, as the number JavaScript would read them as.
+        let value: f64 = value.to_string().parse().unwrap_or(f64::from(value));
+        writer.write_all(number_to_string(value).as_bytes())
+    }
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.begin_array(writer)
+    }
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.end_array(writer)
+    }
+    fn begin_array_value<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        self.0.begin_array_value(writer, first)
+    }
+    fn end_array_value<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.end_array_value(writer)
+    }
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.begin_object(writer)
+    }
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.end_object(writer)
+    }
+    fn begin_object_key<W: ?Sized + std::io::Write>(&mut self, writer: &mut W, first: bool) -> std::io::Result<()> {
+        self.0.begin_object_key(writer, first)
+    }
+    fn end_object_key<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.end_object_key(writer)
+    }
+    fn begin_object_value<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.begin_object_value(writer)
+    }
+    fn end_object_value<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.0.end_object_value(writer)
+    }
+}
+
+/// `value` as JSON, its object keys in [JavaScript's order](order_keys) and its floats written
+/// as JavaScript writes numbers, as `JSON.stringify` writes a JavaScript object; `pretty`
+/// indents by two spaces, as `JSON.stringify(value, null, 2)`.
 pub fn to_json<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
     fn write<T: serde::Serialize + ?Sized>(value: &T, pretty: bool) -> serde_json::Result<Vec<u8>> {
-        if pretty { serde_json::to_vec_pretty(value) } else { serde_json::to_vec(value) }
+        let mut out = Vec::with_capacity(128);
+        if pretty {
+            let formatter = JsNumbers(serde_json::ser::PrettyFormatter::new());
+            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, formatter))?;
+        } else {
+            let formatter = JsNumbers(serde_json::ser::CompactFormatter);
+            value.serialize(&mut serde_json::Serializer::with_formatter(&mut out, formatter))?;
+        }
+        Ok(out)
     }
     let json = write(value, pretty)?;
     if !may_have_index_keys(&json) {
@@ -460,6 +514,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn json_numbers_are_written_as_javascript_does() {
+        let value = serde_json::json!({ "a": 1.0, "b": 1e21, "c": 0.1, "d": 1.5e-7, "e": 1e20, "f": 7, "g": -0.0 });
+        let compact = String::from_utf8(to_json(&value, false).unwrap()).unwrap();
+        assert_eq!(compact, r#"{"a":1,"b":1e+21,"c":0.1,"d":1.5e-7,"e":100000000000000000000,"f":7,"g":0}"#);
+        let pretty = String::from_utf8(to_json(&serde_json::json!({ "a": [1.0, 2.5] }), true).unwrap()).unwrap();
+        assert_eq!(pretty, "{\n  \"a\": [\n    1,\n    2.5\n  ]\n}");
+        assert_eq!(String::from_utf8(to_json(&0.1f32, false).unwrap()).unwrap(), "0.1");
+        assert_eq!(String::from_utf8(to_json(&f64::NAN, false).unwrap()).unwrap(), "null");
+    }
 
     #[test]
     fn lone_surrogate_escapes_parse_as_replacement_characters() {

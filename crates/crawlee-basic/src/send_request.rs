@@ -193,7 +193,12 @@ impl SendRequestOptions {
             // A GET or HEAD request has no body, so the crawled request's payload is not reused.
             None
         } else {
-            origin.payload.clone().map(Bytes::from)
+            let payload = origin.payload.clone().map(Bytes::from);
+            // The payload is a string, for which fetch adds this content type when none is set.
+            if payload.is_some() && !headers.contains_key(CONTENT_TYPE) {
+                headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/plain;charset=UTF-8"));
+            }
+            payload
         };
 
         if self.username.is_some() || self.password.is_some() {
@@ -234,6 +239,29 @@ mod tests {
         assert_eq!(built.headers["x-origin"], "1");
         assert_eq!(built.headers["accept"], "text/html");
         assert_eq!(built.body.as_deref(), Some(&b"original body"[..]));
+    }
+
+    /// As `new Request(url, { body: payload })` in JS, a reused string payload is sent as
+    /// `text/plain;charset=UTF-8` unless the request sets a content type; a body or `json` given
+    /// to `send_request` doesn't get it.
+    #[test]
+    fn a_reused_payload_is_plain_text_unless_typed() {
+        let untyped = Request::builder("https://a.dev/").method("POST").payload("plain text").build().unwrap();
+        let built = SendRequestOptions::new().build_request(&untyped).unwrap();
+        assert_eq!(built.headers[CONTENT_TYPE], "text/plain;charset=UTF-8");
+        let json = SendRequestOptions::new().json(&serde_json::json!({ "foo": "bar" })).unwrap();
+        assert_eq!(json.build_request(&untyped).unwrap().headers[CONTENT_TYPE], "application/json");
+        let get = SendRequestOptions::new().method(Method::GET).build_request(&untyped).unwrap();
+        assert!(!get.headers.contains_key(CONTENT_TYPE));
+
+        let typed = Request::builder("https://a.dev/")
+            .method("POST")
+            .payload("{}")
+            .header("content-type", "application/vnd.api+json")
+            .build()
+            .unwrap();
+        let built = SendRequestOptions::new().build_request(&typed).unwrap();
+        assert_eq!(built.headers[CONTENT_TYPE], "application/vnd.api+json");
     }
 
     #[test]

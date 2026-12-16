@@ -128,8 +128,8 @@ impl Middleware<BasicContext> for FileDownloadPipeline {
         let HttpResponse { status, headers, url, body, .. } =
             ctx.http_client().send_request(request, &send_options).await?;
         let content_type = ContentType::from_response(&headers, &url);
-        // As in JS, the request takes the URL the response came from.
-        ctx.request_mut().url = url.to_string();
+        // As in JS, the URL the response came from is the request's loaded URL.
+        ctx.request_mut().loaded_url = Some(url.to_string());
         Ok(FileDownloadContext { basic: ctx, status, headers, url, content_type, body })
     }
 }

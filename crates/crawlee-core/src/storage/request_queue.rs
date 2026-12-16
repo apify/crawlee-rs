@@ -17,7 +17,7 @@ use super::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, RequestStream, drain_request_batches,
 };
 use crate::errors::{StorageError, StorageResult};
-use crate::events::{EventKind, EventManager};
+use crate::events::{EventKind, EventManager, ListenerId};
 use crate::recoverable_state::BoxError;
 use crate::request::{Request, RequestError, unique_key_to_request_id};
 use crate::services::CacheLink;
@@ -495,6 +495,9 @@ pub struct RequestQueue {
     in_progress_batches: InProgressBatches,
     /// Set on the `Migrating` event: nothing is fetched any more (`#queuePausedForMigration`).
     paused_for_migration: Arc<AtomicBool>,
+    /// The `Migrating` listener [`with_events`](Self::with_events) registered, which
+    /// [`drop_storage`](Self::drop_storage) removes (`#onMigrating`).
+    migration_listener: Arc<Mutex<Option<(EventManager, ListenerId)>>>,
 }
 
 impl std::fmt::Debug for RequestQueue {
@@ -528,6 +531,7 @@ impl RequestQueue {
             url_list_proxy: Arc::default(),
             in_progress_batches: InProgressBatches::default(),
             paused_for_migration: Arc::default(),
+            migration_listener: Arc::default(),
         }
     }
 
@@ -547,10 +551,13 @@ impl RequestQueue {
     /// its events.
     pub fn with_events(self, events: &EventManager) -> Self {
         let paused = self.paused_for_migration.clone();
-        events.on(EventKind::Migrating, move |_| {
+        let id = events.on(EventKind::Migrating, move |_| {
             paused.store(true, Ordering::Release);
             async {}
         });
+        if let Some((events, id)) = self.migration_listener.lock().replace((events.clone(), id)) {
+            events.off(id);
+        }
         self
     }
 
@@ -577,6 +584,7 @@ impl RequestQueue {
         forefront: bool,
     ) -> StorageResult<RequestQueueOperationInfo> {
         let request = request.into();
+        reject_request_with_id(&request)?;
         let (url, unique_key) = (request.url.clone(), request.unique_key.clone());
         let mut result = self.add_requests(vec![request], forefront).await?;
         let processed = result.processed_requests.pop().ok_or_else(|| {
@@ -753,8 +761,19 @@ impl RequestQueue {
         self.backend.get_request(unique_key).await
     }
 
+    /// The queue's metadata. Within a storage transaction, the requests it adds when it commits
+    /// count as pending, as in JS.
     pub async fn get_info(&self) -> StorageResult<RequestQueueInfo> {
-        self.backend.get_metadata().await
+        let mut info = self.backend.get_metadata().await?;
+        let buffered = self.buffered_request_count();
+        info.total_request_count += buffered;
+        info.pending_request_count += buffered;
+        Ok(info)
+    }
+
+    /// The requests the current task's storage transaction adds to this queue when it commits.
+    fn buffered_request_count(&self) -> u64 {
+        active_storage_transaction().map_or(0, |transaction| transaction.buffered_request_count(self))
     }
 
     /// Removes every request, and forgets what this client cached about them, so the queue behaves
@@ -830,8 +849,24 @@ impl RequestQueue {
         reject_operation_in_transaction("RequestQueue::drop_storage()", None)?;
         self.added.lock().clear();
         self.backend.drop_storage().await?;
+        // The event manager outlives the queue, as in JS, which removes its listener here too.
+        if let Some((events, id)) = self.migration_listener.lock().take() {
+            events.off(id);
+        }
         self.cache_link.evict(Arc::as_ptr(&self.backend) as *const ());
         Ok(())
+    }
+}
+
+/// A request that has an id already is one of a queue (`addRequest` and `addRequestsBatched`
+/// reject it in JS; `addRequests` doesn't).
+fn reject_request_with_id(request: &Request) -> StorageResult<()> {
+    match request.id {
+        Some(_) => Err(StorageError::InvalidArgument(format!(
+            "Request options are not valid, the 'id' property must not be present. Input: {}",
+            serde_json::to_string(request).unwrap_or_else(|_| request.url.clone())
+        ))),
+        None => Ok(()),
     }
 }
 
@@ -877,7 +912,8 @@ impl RequestLoader for RequestQueue {
     }
 
     async fn check_readiness(&self) -> StorageResult<RequestSourceStatus> {
-        if !self.backend.is_empty().await? {
+        // The requests the transaction adds are pending from its point of view.
+        if self.buffered_request_count() > 0 || !self.backend.is_empty().await? {
             return Ok(RequestSourceStatus::Ready);
         }
         // Not finished while requests are still being added in the background.
@@ -892,11 +928,11 @@ impl RequestLoader for RequestQueue {
     }
 
     async fn total_count(&self) -> StorageResult<u64> {
-        Ok(self.backend.get_metadata().await?.total_request_count)
+        Ok(self.get_info().await?.total_request_count)
     }
 
     async fn pending_count(&self) -> StorageResult<u64> {
-        let info = self.backend.get_metadata().await?;
+        let info = self.get_info().await?;
         Ok(info.total_request_count.saturating_sub(info.handled_request_count))
     }
 }
@@ -930,6 +966,7 @@ impl RequestManager for RequestQueue {
         drain_request_batches(requests, &options, &self.in_progress_batches, move |chunk, _is_initial| {
             let queue = queue.clone();
             async move {
+                chunk.iter().try_for_each(reject_request_with_id)?;
                 let added = queue.add_requests(chunk, forefront).await?;
                 // What the backend reports as unprocessed is a rejection, not a transient failure
                 // (the backend retries those): warned about and skipped.
@@ -1367,6 +1404,34 @@ mod tests {
         assert!(queue.fetch_next_request().await.unwrap().is_none());
         assert_eq!(queue.stats().head_item_read_count, 0);
         assert!(queue.check_readiness().await.unwrap() != RequestSourceStatus::Finished);
+    }
+
+    /// As `addRequest` and `addRequestsBatched` in JS, a request with an id is rejected;
+    /// `add_requests` (`addRequests`) takes it.
+    #[tokio::test]
+    async fn a_request_with_an_id_is_rejected() {
+        let services = crate::Services::in_memory();
+        let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+        let mut request = Request::new("https://example.com/a");
+        request.id = Some(unique_key_to_request_id(&request.unique_key));
+        let err = queue.add_request(request.clone(), false).await.unwrap_err();
+        assert!(err.to_string().contains("the 'id' property must not be present"), "{err}");
+        let batched =
+            queue.add_requests_batched(vec![request.clone()].into(), AddRequestsBatchedOptions::default()).await;
+        assert!(batched.is_err());
+        assert_eq!(queue.add_requests(vec![request], false).await.unwrap().processed_requests.len(), 1);
+    }
+
+    /// As JS, dropping a queue removes its `Migrating` listener from the event manager, which
+    /// outlives it.
+    #[tokio::test]
+    async fn a_dropped_queue_stops_listening_for_migration() {
+        let services = crate::Services::in_memory();
+        let before = services.events.listener_count(EventKind::Migrating);
+        let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+        assert_eq!(services.events.listener_count(EventKind::Migrating), before + 1);
+        queue.drop_storage().await.unwrap();
+        assert_eq!(services.events.listener_count(EventKind::Migrating), before);
     }
 
     #[tokio::test]

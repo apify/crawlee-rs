@@ -543,6 +543,46 @@ async fn sitemaps_are_discovered() {
     assert!(found.is_empty());
 }
 
+/// A well-known path robots.txt already lists is not probed with HEAD, as in JS; the others are.
+#[tokio::test]
+async fn well_known_sitemaps_listed_in_robots_txt_are_not_probed() {
+    async fn discover(listed: &[&str], existing: &'static [&'static str]) -> (Vec<String>, Vec<String>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let robots: String = listed.iter().map(|path| format!("Sitemap: {base}{path}\n")).collect();
+        let probed = Arc::new(Mutex::new(Vec::new()));
+        let seen = probed.clone();
+        let app = AxumRouter::new().route("/robots.txt", get(move || async move { robots })).fallback(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().push(format!("{method} {}", uri.path()));
+                    if existing.contains(&uri.path()) { StatusCode::OK } else { StatusCode::NOT_FOUND }
+                }
+            },
+        );
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crawlee_http_client::default_client();
+        let options = DiscoverSitemapsOptions::default();
+        let found: Vec<String> =
+            discover_valid_sitemaps(std::slice::from_ref(&base), client.as_ref(), &options).unwrap().collect().await;
+        let found = found.iter().map(|url| url.trim_start_matches(&base).to_owned()).collect();
+        let probed = probed.lock().clone();
+        (found, probed)
+    }
+
+    let (found, probed) = discover(&["/sitemap.xml"], &["/sitemap_index.xml"]).await;
+    assert_eq!(found, ["/sitemap.xml", "/sitemap_index.xml"]);
+    let mut probed = probed;
+    probed.sort();
+    assert_eq!(probed, ["HEAD /sitemap.txt", "HEAD /sitemap_index.xml"]);
+
+    let all = ["/sitemap.xml", "/sitemap.txt", "/sitemap_index.xml"];
+    let (found, probed) = discover(&all, &[]).await;
+    assert_eq!(found, all);
+    assert!(probed.is_empty(), "{probed:?}");
+}
+
 /// When the timeout (or the signal) ends the discovery, the sitemaps robots.txt listed stay, and
 /// the pending probes count as failed, as in JS.
 #[tokio::test]

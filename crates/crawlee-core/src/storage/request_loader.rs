@@ -167,7 +167,11 @@ impl RequestManagerTandem {
         let Some(mut request) = self.loader.fetch_next_request().await? else {
             return Ok(true);
         };
-        let added = self.manager().await?.add_request(request.clone(), true).await;
+        // Without the id a queue loader gives it, which the manager would reject (as JS does,
+        // dropping every request of a queue loader); it gets the id of its unique key again.
+        let mut transferred = request.clone();
+        transferred.id = None;
+        let added = self.manager().await?.add_request(transferred, true).await;
         // Handled either way, so that it does not stay in progress in the loader.
         self.loader.mark_request_as_handled(&mut request).await?;
         if let Err(err) = added {

@@ -380,61 +380,74 @@ impl<T: Send + 'static> RecoverableState<T> {
         if !self.inner.persistence_enabled {
             return Ok(());
         }
-        let store = self.store().await?;
+        // As in JS, a store that can't be opened leaves the state uninitialized.
+        let store = match self.store().await {
+            Ok(store) => store,
+            Err(err) => {
+                self.inner.initialized.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
 
         // Load first, then listen: an event arriving in between would otherwise save the
         // initial state over the record before it is read.
-        let mut invalid = None;
-        if !self.inner.loaded.swap(true, Ordering::AcqRel) {
-            let record = match &self.inner.codec {
-                // The record is whatever `serialize` wrote; it is handed back as it is.
-                Codec::Bytes(_) => self
-                    .with_timeout(store.get_record(&self.inner.key))
-                    .await
-                    .map_err(|_| self.timeout_error("Loading"))??
-                    .map(|record| Record::Bytes(record.value)),
-                Codec::Json { .. } => self
-                    .with_timeout(store.get_value::<Value>(&self.inner.key))
-                    .await
-                    .map_err(|_| self.timeout_error("Loading"))??
-                    .filter(|record| !record.is_null())
-                    .map(Record::Json),
-            };
-            match record {
-                Some(record) => {
-                    let restored = match (&self.inner.codec, &record) {
-                        (Codec::Json { deserialize, .. }, Record::Json(value)) => deserialize(value.clone()).await,
-                        (Codec::Bytes(codec), Record::Bytes(bytes)) => (codec.deserialize)(bytes.clone()).await,
-                        _ => unreachable!("the record is read as the codec writes it"),
-                    };
-                    match restored {
-                        Ok(state) => {
-                            *self.inner.value.lock() = Some(state);
-                            *self.inner.saved.lock().await = Some(record);
-                        }
-                        Err(source) => {
-                            invalid = Some(StateValidationError { persist_state_key: self.inner.key.clone(), source })
+        let loaded: StorageResult<Option<StateValidationError>> = async {
+            let mut invalid = None;
+            if !self.inner.loaded.swap(true, Ordering::AcqRel) {
+                let record = match &self.inner.codec {
+                    // The record is whatever `serialize` wrote; it is handed back as it is.
+                    Codec::Bytes(_) => self
+                        .with_timeout(store.get_record(&self.inner.key))
+                        .await
+                        .map_err(|_| self.timeout_error("Loading"))??
+                        .map(|record| Record::Bytes(record.value)),
+                    Codec::Json { .. } => self
+                        .with_timeout(store.get_value::<Value>(&self.inner.key))
+                        .await
+                        .map_err(|_| self.timeout_error("Loading"))??
+                        .filter(|record| !record.is_null())
+                        .map(Record::Json),
+                };
+                match record {
+                    Some(record) => {
+                        let restored = match (&self.inner.codec, &record) {
+                            (Codec::Json { deserialize, .. }, Record::Json(value)) => deserialize(value.clone()).await,
+                            (Codec::Bytes(codec), Record::Bytes(bytes)) => (codec.deserialize)(bytes.clone()).await,
+                            _ => unreachable!("the record is read as the codec writes it"),
+                        };
+                        match restored {
+                            Ok(state) => {
+                                *self.inner.value.lock() = Some(state);
+                                *self.inner.saved.lock().await = Some(record);
+                            }
+                            Err(source) => {
+                                invalid =
+                                    Some(StateValidationError { persist_state_key: self.inner.key.clone(), source })
+                            }
                         }
                     }
-                }
-                // Without a record the state starts as it is, which a run would restore to as well:
-                // it is written once it changes.
-                None => {
-                    let current = self.current_record().await.map_err(|err| self.serialize_error(err))?;
-                    *self.inner.saved.lock().await = current;
+                    // Without a record the state starts as it is, which a run would restore to as well:
+                    // it is written once it changes.
+                    None => {
+                        let current = self.current_record().await.map_err(|err| self.serialize_error(err))?;
+                        *self.inner.saved.lock().await = current;
+                    }
                 }
             }
+            Ok(invalid)
         }
+        .await;
 
+        // Listening whether the load succeeded or not, as JS registers its listener first.
         let this = self.clone();
         let id = self.inner.services.events.on(EventKind::PersistState, move |_| {
             let this = this.clone();
             async move { this.persist_quietly().await }
         });
         *self.inner.listener.lock() = Some(id);
-        // As in JS, a record that cannot be restored fails the initialization, leaving the state
-        // initialized (and saved on events) with its default value.
-        match invalid {
+        // As in JS, a record that cannot be restored (or read) fails the initialization, leaving
+        // the state initialized (and saved on events) with its default value.
+        match loaded? {
             Some(err) => Err(err.into()),
             None => Ok(()),
         }
@@ -824,6 +837,26 @@ mod tests {
         state.current_value().count = 3;
         state.initialize().await.unwrap();
         assert_eq!(state.current_value().count, 3);
+    }
+
+    /// As JS listens before it loads, a record that can't be read still leaves the state saved
+    /// on events.
+    #[tokio::test]
+    async fn a_failed_load_keeps_saving_on_events() {
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        store.set_bytes("COUNTER", bytes::Bytes::from_static(b"{not json"), Some("application/json")).await.unwrap();
+        let state = RecoverableState::new(
+            &services,
+            RecoverableStateOptions::new("COUNTER", Counter::default).persistence_enabled(true),
+        );
+        let before = services.events.listener_count(EventKind::PersistState);
+        assert!(state.initialize().await.is_err());
+        assert_eq!(services.events.listener_count(EventKind::PersistState), before + 1);
+        state.current_value().count = 2;
+        services.events.emit(crate::Event::PersistState { is_migrating: false });
+        services.events.wait_for_all_listeners_to_complete().await;
+        assert_eq!(store.get_value::<Value>("COUNTER").await.unwrap().unwrap()["count"], 2);
     }
 
     /// A key-value store whose writes never finish.

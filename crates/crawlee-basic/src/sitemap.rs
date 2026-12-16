@@ -535,14 +535,24 @@ async fn abortable<T>(
     }
 }
 
+/// The sitemaps given so far, as parsed URLs, shared by the sites (`canonicalSitemapUrls`).
+type GivenSitemaps = Arc<parking_lot::Mutex<HashSet<String>>>;
+
+/// `url` as parsed, or as written if it doesn't parse (`canonicalizeSitemapUrl`).
+fn canonical_sitemap_url(url: &str) -> String {
+    Url::parse(url).map_or_else(|_| url.to_owned(), String::from)
+}
+
 /// The sitemaps of one site, found from `urls` of it: those its robots.txt lists as soon as it
-/// is read, then the URL that names a sitemap or the well-known paths that exist.
+/// is read, then the URL that names a sitemap or the well-known paths that exist. A well-known
+/// path already given (by its robots.txt, or another site's) is not checked again.
 fn discover_for_site<'a>(
     hostname: String,
     urls: Vec<String>,
     client: &'a dyn HttpClient,
     options: &'a DiscoverSitemapsOptions,
     deadline: tokio::time::Instant,
+    given: GivenSitemaps,
 ) -> BoxStream<'a, String> {
     let send_options = SendOptions {
         proxy_url: options.proxy_url.clone(),
@@ -579,7 +589,11 @@ fn discover_for_site<'a>(
                 first.set_path(path);
                 first.to_string()
             })
+            .filter(|url| !given.lock().contains(url))
             .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let exists = futures::future::join_all(candidates.iter().map(|url| async move {
             abortable(url_exists(url.clone(), client, options), deadline, options).await.unwrap_or(false)
         }))
@@ -606,12 +620,20 @@ pub fn discover_valid_sitemaps<'a>(
         sites.entry(hostname).or_default().push(url.clone());
     }
     let deadline = tokio::time::Instant::now() + options.timeout;
+    let given = GivenSitemaps::default();
     let per_site = sites
         .into_iter()
         .filter(|(hostname, _)| !hostname.is_empty())
-        .map(|(hostname, urls)| discover_for_site(hostname, urls, client, options, deadline));
+        .map(|(hostname, urls)| discover_for_site(hostname, urls, client, options, deadline, given.clone()))
+        .collect::<Vec<_>>();
     let mut seen = HashSet::new();
-    let discovered = stream::select_all(per_site).filter(move |url| std::future::ready(seen.insert(url.clone())));
+    let discovered = stream::select_all(per_site).filter(move |url| {
+        let new = seen.insert(url.clone());
+        if new {
+            given.lock().insert(canonical_sitemap_url(url));
+        }
+        std::future::ready(new)
+    });
     Ok(discovered.boxed())
 }
 
