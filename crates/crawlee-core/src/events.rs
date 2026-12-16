@@ -118,7 +118,8 @@ impl Event {
 }
 
 type BoxFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-type Listener = Arc<dyn Fn(Event) -> BoxFuture + Send + Sync>;
+/// A listener added with [`EventManager::on`], as [`EventManager::listeners`] returns it.
+pub type Listener = Arc<dyn Fn(Event) -> BoxFuture + Send + Sync>;
 
 /// Returned by [`EventManager::on`]; pass it to [`EventManager::off`] to remove the listener.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -238,18 +239,23 @@ impl EventManager {
         self.inner.listeners.lock().iter().filter(|registered| registered.kind == kind).count()
     }
 
+    /// The listeners of `kind`, in the order they were added (`listeners`, internal in JS): for
+    /// calling them directly and waiting for those calls only, as the Apify SDK does before a
+    /// reboot.
+    pub fn listeners(&self, kind: EventKind) -> Vec<Listener> {
+        let listeners = self.inner.listeners.lock();
+        listeners
+            .iter()
+            .filter(|registered| registered.kind == kind)
+            .map(|registered| registered.listener.clone())
+            .collect()
+    }
+
     /// Runs every listener of the event's kind. Returns right away; the listeners run as tasks.
     /// Outside a tokio runtime, the event is dropped.
     pub fn emit(&self, event: Event) {
         let kind = event.kind();
-        let listeners: Vec<Listener> = self
-            .inner
-            .listeners
-            .lock()
-            .iter()
-            .filter(|registered| registered.kind == kind)
-            .map(|registered| registered.listener.clone())
-            .collect();
+        let listeners = self.listeners(kind);
         if listeners.is_empty() {
             return;
         }
@@ -418,6 +424,28 @@ mod tests {
         events.off_all(EventKind::PersistState);
         assert_eq!(events.listener_count(EventKind::PersistState), 0);
         assert_eq!(events.listener_count(EventKind::SystemInfo), 1);
+    }
+
+    /// Listeners called directly run in the caller, outside the in-flight count.
+    #[tokio::test]
+    async fn listeners_can_be_called_directly() {
+        let events = EventManager::new(Duration::from_secs(60));
+        let calls = Arc::new(AtomicUsize::new(0));
+        for _ in 0..2 {
+            let calls = calls.clone();
+            events.on(EventKind::Migrating, move |event| {
+                let calls = calls.clone();
+                async move {
+                    assert_eq!(event.kind(), EventKind::Migrating);
+                    calls.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+        }
+        events.on(EventKind::PersistState, |_| async {});
+        let listeners = events.listeners(EventKind::Migrating);
+        assert_eq!(listeners.len(), 2);
+        futures::future::join_all(listeners.iter().map(|listener| listener(Event::Migrating))).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test(start_paused = true)]
