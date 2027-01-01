@@ -41,6 +41,7 @@ use crate::request::Request;
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
 type TargetFactory = Arc<dyn Fn() -> BoxFuture<StorageResult<Arc<dyn RequestQueueBackend>>> + Send + Sync>;
+type RequestCheck = Arc<dyn Fn(&Request) -> StorageResult<()> + Send + Sync>;
 type SpillHook = Arc<dyn Fn() -> BoxFuture<StorageResult<()>> + Send + Sync>;
 
 /// How long a [`SpillingRequestQueueBackend`] keeps its requests in memory by default.
@@ -72,6 +73,7 @@ pub struct SpillingRequestQueueBackend {
     memory: MemoryRequestQueue,
     factory: TargetFactory,
     on_spilled: Option<SpillHook>,
+    request_check: Option<RequestCheck>,
     options: SpillingOptions,
     /// The id the queue reports before the switch.
     id: Option<String>,
@@ -124,6 +126,7 @@ impl SpillingRequestQueueBackend {
             memory: MemoryRequestQueue::standalone(),
             factory: Arc::new(move || Box::pin(create_target())),
             on_spilled: None,
+            request_check: None,
             options,
             id: None,
             created_at: Instant::now(),
@@ -143,6 +146,21 @@ impl SpillingRequestQueueBackend {
     {
         self.on_spilled = Some(Arc::new(move || Box::pin(hook())));
         self
+    }
+
+    /// Checks the requests written to the memory (added, reclaimed or marked as handled): a call
+    /// with one that `check` refuses fails, as it would on the target. For what the target does not
+    /// accept (requests over its size limit, say), which would otherwise fail the switch each time.
+    pub fn with_request_check<F>(mut self, check: F) -> Self
+    where
+        F: Fn(&Request) -> StorageResult<()> + Send + Sync + 'static,
+    {
+        self.request_check = Some(Arc::new(check));
+        self
+    }
+
+    fn check(&self, request: &Request) -> StorageResult<()> {
+        self.request_check.as_ref().map_or(Ok(()), |check| check(request))
     }
 
     /// The id [`get_metadata`](RequestQueueBackend::get_metadata) reports before the switch (that
@@ -169,7 +187,8 @@ impl SpillingRequestQueueBackend {
 
     /// Moves to the target now, unless the queue has moved already. Calls made meanwhile wait for
     /// it. On failure, the queue stays in memory, and what was committed stays in the target (a
-    /// switch tried again adds it again, which the target deduplicates).
+    /// switch tried again adds it again, which the target deduplicates, and marks the requests
+    /// handled meanwhile).
     pub async fn spill(&self) -> StorageResult<()> {
         if self.is_spilled() {
             return Ok(());
@@ -243,8 +262,21 @@ impl SpillingRequestQueueBackend {
         let committed = snapshot.handled.len() + snapshot.pending.len() + snapshot.in_progress.len();
 
         if !snapshot.handled.is_empty() {
-            let handled = snapshot.handled.into_iter().map(without_id).collect();
-            warn_unprocessed(&target.add_batch_of_requests(handled, false).await?);
+            let handled: Vec<Request> = snapshot.handled.into_iter().map(without_id).collect();
+            let added = target.add_batch_of_requests(handled.clone(), false).await?;
+            warn_unprocessed(&added);
+            // Committed as pending by a switch that failed after, and handled since.
+            let mut handled: HashMap<String, Request> =
+                handled.into_iter().map(|request| (request.unique_key.clone(), request)).collect();
+            for processed in added.processed_requests {
+                if processed.was_already_present
+                    && !processed.was_already_handled
+                    && let Some(mut request) = handled.remove(&processed.unique_key)
+                {
+                    request.id = Some(processed.request_id);
+                    target.mark_request_as_handled(&request).await?;
+                }
+            }
         }
         let (front, back): (Vec<_>, Vec<_>) = snapshot.pending.into_iter().partition(|(_, forefront)| *forefront);
         if !front.is_empty() {
@@ -429,7 +461,10 @@ impl RequestQueueBackend for SpillingRequestQueueBackend {
     ) -> StorageResult<BatchAddRequestsResult> {
         match self.route().await {
             Route::Target(spilled) => spilled.target.add_batch_of_requests(requests, forefront).await,
-            Route::Memory(_guard) => self.memory.add_batch_of_requests(requests, forefront).await,
+            Route::Memory(_guard) => {
+                requests.iter().try_for_each(|request| self.check(request))?;
+                self.memory.add_batch_of_requests(requests, forefront).await
+            }
         }
     }
 
@@ -450,14 +485,20 @@ impl RequestQueueBackend for SpillingRequestQueueBackend {
     async fn mark_request_as_handled(&self, request: &Request) -> StorageResult<Option<QueueOperationInfo>> {
         match self.route().await {
             Route::Target(spilled) => spilled.finish(request, None).await,
-            Route::Memory(_guard) => self.memory.mark_request_as_handled(request).await,
+            Route::Memory(_guard) => {
+                self.check(request)?;
+                self.memory.mark_request_as_handled(request).await
+            }
         }
     }
 
     async fn reclaim_request(&self, request: &Request, forefront: bool) -> StorageResult<Option<QueueOperationInfo>> {
         match self.route().await {
             Route::Target(spilled) => spilled.finish(request, Some(forefront)).await,
-            Route::Memory(_guard) => self.memory.reclaim_request(request, forefront).await,
+            Route::Memory(_guard) => {
+                self.check(request)?;
+                self.memory.reclaim_request(request, forefront).await
+            }
         }
     }
 
@@ -519,6 +560,8 @@ mod tests {
         batches: Mutex<Vec<Batch>>,
         extended: Mutex<Vec<String>>,
         expected_times: Mutex<Vec<Duration>>,
+        /// The batch add to fail, counted from 1.
+        failing_batch: AtomicUsize,
     }
 
     impl Observed {
@@ -531,6 +574,7 @@ mod tests {
                 batches: Mutex::default(),
                 extended: Mutex::default(),
                 expected_times: Mutex::default(),
+                failing_batch: AtomicUsize::new(0),
             })
         }
 
@@ -582,7 +626,14 @@ mod tests {
             self.call("add_batch_of_requests");
             assert!(requests.iter().all(|request| request.id.is_none()), "added with an id: {requests:?}");
             let keys = requests.iter().map(|r| (r.unique_key.clone(), r.handled_at.is_some())).collect();
-            self.batches.lock().push((keys, forefront));
+            let batch = {
+                let mut batches = self.batches.lock();
+                batches.push((keys, forefront));
+                batches.len()
+            };
+            if batch == self.failing_batch.load(Ordering::SeqCst) {
+                return Err(StorageError::Backend("forbidden".into()));
+            }
             let mut result = self.inner.add_batch_of_requests(requests, forefront).await?;
             for processed in &mut result.processed_requests {
                 processed.request_id = format!("t-{}", processed.request_id);
@@ -976,6 +1027,50 @@ mod tests {
         assert!(queue.is_spilled());
         assert_eq!(counts(&*target).await, (3, 0, 3));
         assert!(queue.spill().await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn requests_handled_after_a_switch_that_failed_halfway_are_not_served_again() {
+        let target = Observed::new().await;
+        let (queue, _) = spilling(&target, SpillingOptions::default());
+        add(&queue, &["running", "a", "b"], false).await;
+        let running = fetch(&queue).await.unwrap();
+        // The pending requests are committed, the one in progress is not.
+        target.failing_batch.store(2, Ordering::SeqCst);
+        assert!(queue.spill().await.is_err());
+        let a = fetch(&queue).await.unwrap();
+        for request in [&running, &a] {
+            queue.mark_request_as_handled(request).await.unwrap().unwrap();
+        }
+
+        queue.spill().await.unwrap();
+        assert_eq!(counts(&queue).await, (3, 2, 1));
+        assert_eq!(paths(&fetch_all(&queue).await), ["b"]);
+    }
+
+    /// The call fails as it does on the target, and the other requests still move to it.
+    #[tokio::test]
+    async fn a_request_the_target_does_not_accept_fails_the_call_writing_it() {
+        let target = Observed::new().await;
+        let (queue, _) = spilling(&target, SpillingOptions::default());
+        let queue = queue.with_request_check(|request| {
+            let too_large = request.user_data.contains_key("large");
+            if too_large { Err(StorageError::Backend("too large".into())) } else { Ok(()) }
+        });
+        let large = || {
+            let mut request = request("large");
+            request.user_data.insert("large".to_owned(), true.into());
+            request
+        };
+        assert!(queue.add_batch_of_requests(vec![request("x"), large()], false).await.is_err());
+        add(&queue, &["a"], false).await;
+        let mut a = fetch(&queue).await.unwrap();
+        a.user_data.insert("large".to_owned(), true.into());
+        assert!(queue.reclaim_request(&a, false).await.is_err());
+        assert!(queue.mark_request_as_handled(&a).await.is_err());
+
+        queue.spill().await.unwrap();
+        assert_eq!(counts(&*target).await, (1, 0, 1));
     }
 
     #[tokio::test]

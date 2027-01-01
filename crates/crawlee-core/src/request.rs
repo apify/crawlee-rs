@@ -459,8 +459,8 @@ impl RequestOptions {
         };
         let crawlee = match user_data.remove("__crawlee") {
             // `__crawlee` passed in user data (e.g. copied from another request) is honored.
-            Some(bag @ Value::Object(_)) => {
-                let mut merged: CrawleeRequestData = serde_json::from_value(bag).unwrap_or_default();
+            Some(Value::Object(bag)) => {
+                let mut merged = crawlee_request_data(bag);
                 merged.skip_navigation = explicit.skip_navigation.or(merged.skip_navigation);
                 merged.max_retries = explicit.max_retries.or(merged.max_retries);
                 merged.session_id = explicit.session_id.or(merged.session_id);
@@ -837,6 +837,17 @@ mod tests {
         let first = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
         let second = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
         assert_ne!(first.unique_key, second.unique_key, "a random key each");
+    }
+
+    /// One bad field of a `__crawlee` bag does not drop the others.
+    #[test]
+    fn a_bag_passed_in_user_data_is_read_field_by_field() {
+        let mut options = Request::builder("https://a.dev/");
+        let bag = json!({ "maxRetries": -1, "skipNavigation": true, "sessionId": "abc" });
+        options.user_data.insert("__crawlee".to_owned(), bag);
+        let request = options.build().unwrap();
+        assert!(request.skip_navigation());
+        assert_eq!((request.session_id(), request.max_retries()), (Some("abc"), None));
     }
 
     #[test]

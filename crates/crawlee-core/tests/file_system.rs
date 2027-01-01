@@ -8,7 +8,8 @@ use std::path::Path;
 use crawlee_core::storage::backend::StorageKind;
 use crawlee_core::storage::request_loader::RequestSourceStatus;
 use crawlee_core::{
-    Dataset, FileSystemStorageBackend, KeyValueStore, RequestLoader, RequestQueue, StorageBackend, StorageIdentifier,
+    Configuration, Dataset, FileSystemStorageBackend, KeyValueStore, RequestLoader, RequestQueue, Services,
+    StorageBackend, StorageIdentifier,
 };
 use serde_json::{Value, json};
 
@@ -187,4 +188,43 @@ async fn storages_are_cached_and_found_by_id() {
     assert!(!dir.path().join("datasets/Products").exists());
     let recreated = Dataset::open(&backend, &StorageIdentifier::name("Products")).await.unwrap();
     assert_ne!(recreated.get_info().await.unwrap().id, id);
+}
+
+/// Two crawlers with a configuration each have a backend each, over the same directory.
+#[tokio::test]
+async fn backends_over_one_directory_share_its_storages() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = |path: &str| {
+        let configuration = Configuration { storage_dir: dir.path().join(path), ..Configuration::builtin_defaults() };
+        Services::from_configuration(configuration)
+    };
+    let (first, second) = (open("storage"), open("other/../storage"));
+
+    let (ours, theirs) = (first.open_dataset("items").await.unwrap(), second.open_dataset("items").await.unwrap());
+    for n in 0..3 {
+        ours.push_data(&json!({ "first": n })).await.unwrap();
+        theirs.push_data(&json!({ "second": n })).await.unwrap();
+    }
+    assert_eq!(ours.get_info().await.unwrap().item_count, 6);
+    let items: Vec<Value> = ours.values(Default::default()).await.unwrap();
+    assert_eq!(items.len(), 6, "{items:?}");
+
+    let queue = first.open_request_queue("work").await.unwrap();
+    queue.add_requests(vec!["https://e.com/".into()], false).await.unwrap();
+    assert!(queue.fetch_next_request().await.unwrap().is_some());
+    let other = second.open_request_queue("work").await.unwrap();
+    assert!(other.fetch_next_request().await.unwrap().is_none(), "in progress already");
+}
+
+#[tokio::test]
+async fn empty_identifiers_are_the_default_storage_and_names_ignore_case() {
+    let dir = tempfile::tempdir().unwrap();
+    let configuration = Configuration { storage_dir: dir.path().to_owned(), ..Configuration::builtin_defaults() };
+    let services = Services::from_configuration(configuration);
+    let default = services.open_dataset(StorageIdentifier::Default).await.unwrap();
+    for empty in [StorageIdentifier::name(""), StorageIdentifier::alias(""), StorageIdentifier::id("")] {
+        assert_eq!(services.open_dataset(&empty).await.unwrap().id(), default.id(), "{empty:?}");
+    }
+    let named = services.open_dataset("\u{dc}ni").await.unwrap();
+    assert_eq!(services.open_dataset("\u{fc}ni").await.unwrap().id(), named.id());
 }

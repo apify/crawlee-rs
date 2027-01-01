@@ -16,8 +16,8 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -34,7 +34,7 @@ use super::backend::{
     BatchAddRequestsResult, DatasetBackend, DatasetInfo, DatasetItem, DatasetListOptions, KeyValueStoreBackend,
     KeyValueStoreInfo, KeyValueStoreItemData, KeyValueStoreListKeysOptions, KeyValueStoreListKeysResult,
     KeyValueStoreRecord, PaginatedList, ProcessedRequest, QueueOperationInfo, RequestQueueBackend, RequestQueueInfo,
-    StorageBackend, StorageIdentifier, StorageKind, UnprocessedRequest,
+    StorageBackend, StorageIdentifier, StorageKind, UnprocessedRequest, same_name,
 };
 use crate::errors::{StorageError, StorageResult};
 use crate::request::Request;
@@ -86,8 +86,8 @@ struct CacheEntry {
 impl CacheEntry {
     fn matches(&self, key: &str) -> bool {
         self.id == key
-            || self.name.as_deref().is_some_and(|name| name.eq_ignore_ascii_case(key))
-            || self.cache_key.eq_ignore_ascii_case(key)
+            || self.name.as_deref().is_some_and(|name| same_name(name, key))
+            || same_name(&self.cache_key, key)
     }
 }
 
@@ -130,17 +130,55 @@ fn find_cached<T: Cached>(cache: &mut Vec<Arc<T>>, key: &str) -> Option<Arc<T>> 
     cache.iter().find(|storage| storage.entry().matches(key)).cloned()
 }
 
+/// The storages opened under a directory.
+// Held across the `open` of a storage, so that two tasks opening the same storage get the same
+// client instead of racing two clients onto one directory.
+#[derive(Default)]
+struct OpenedStorages {
+    datasets: Mutex<Vec<Arc<FsDataset>>>,
+    key_value_stores: Mutex<Vec<Arc<FsKeyValueStore>>>,
+    request_queues: Mutex<Vec<Arc<FsRequestQueue>>>,
+}
+
+/// The storages opened under `storage_dir`, shared by all the backends of the process over it (as
+/// JS's `StorageInstanceManager` shares them, by `getStorageBackendCacheKey`): each client numbers
+/// the items it adds and tracks the requests in progress by itself, so two over one storage would
+/// overwrite each other's items and hand out each other's requests.
+fn opened_storages(storage_dir: &Path) -> Arc<OpenedStorages> {
+    static OPENED: std::sync::Mutex<Vec<(PathBuf, Weak<OpenedStorages>)>> = std::sync::Mutex::new(Vec::new());
+    let directory = resolve_path(storage_dir);
+    let mut opened = OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    opened.retain(|(_, storages)| storages.strong_count() > 0);
+    if let Some(shared) = opened.iter().find(|(path, _)| *path == directory).and_then(|(_, s)| s.upgrade()) {
+        return shared;
+    }
+    let storages = Arc::new(OpenedStorages::default());
+    opened.push((directory, Arc::downgrade(&storages)));
+    storages
+}
+
+/// `path` as an absolute path without `.` and `..` (`path.resolve()` in Node.js).
+fn resolve_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let mut resolved = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                resolved.pop();
+            }
+            component => resolved.push(component),
+        }
+    }
+    resolved
+}
+
 /// Storages as files under a local directory (`./storage` by default).
 pub struct FileSystemStorageBackend {
     storage_dir: PathBuf,
     request_queue_access: RequestQueueAccess,
     /// See [`with_input_keys`](Self::with_input_keys).
     input_keys: Vec<String>,
-    // Held across the `open` of a storage, so that two tasks opening the same storage get the
-    // same client instead of racing two clients onto one directory.
-    datasets: Mutex<Vec<Arc<FsDataset>>>,
-    key_value_stores: Mutex<Vec<Arc<FsKeyValueStore>>>,
-    request_queues: Mutex<Vec<Arc<FsRequestQueue>>>,
+    opened: Arc<OpenedStorages>,
 }
 
 impl std::fmt::Debug for FileSystemStorageBackend {
@@ -155,14 +193,9 @@ impl FileSystemStorageBackend {
     }
 
     pub fn with_request_queue_access(storage_dir: impl Into<PathBuf>, access: RequestQueueAccess) -> Self {
-        FileSystemStorageBackend {
-            storage_dir: storage_dir.into(),
-            request_queue_access: access,
-            input_keys: Vec::new(),
-            datasets: Mutex::default(),
-            key_value_stores: Mutex::default(),
-            request_queues: Mutex::default(),
-        }
+        let storage_dir = storage_dir.into();
+        let opened = opened_storages(&storage_dir);
+        FileSystemStorageBackend { storage_dir, request_queue_access: access, input_keys: Vec::new(), opened }
     }
 
     /// Keys of the default key-value store that hold the input of a run (an Actor input, for
@@ -193,7 +226,7 @@ impl FileSystemStorageBackend {
 
     async fn open_dataset(&self, identifier: &StorageIdentifier) -> StorageResult<Arc<FsDataset>> {
         let resolved = resolve(identifier);
-        let mut cache = self.datasets.lock().await;
+        let mut cache = self.opened.datasets.lock().await;
         if let Some(found) = find_cached(&mut cache, &resolved.cache_key) {
             return Ok(found);
         }
@@ -212,7 +245,7 @@ impl FileSystemStorageBackend {
 
     async fn open_key_value_store(&self, identifier: &StorageIdentifier) -> StorageResult<Arc<FsKeyValueStore>> {
         let resolved = resolve(identifier);
-        let mut cache = self.key_value_stores.lock().await;
+        let mut cache = self.opened.key_value_stores.lock().await;
         if let Some(found) = find_cached(&mut cache, &resolved.cache_key) {
             return Ok(found);
         }
@@ -256,7 +289,7 @@ impl FileSystemStorageBackend {
 
     async fn open_request_queue(&self, identifier: &StorageIdentifier) -> StorageResult<Arc<FsRequestQueue>> {
         let resolved = resolve(identifier);
-        let mut cache = self.request_queues.lock().await;
+        let mut cache = self.opened.request_queues.lock().await;
         if let Some(found) = find_cached(&mut cache, &resolved.cache_key) {
             return Ok(found);
         }
@@ -348,9 +381,9 @@ impl StorageBackend for FileSystemStorageBackend {
 
     async fn storage_exists(&self, id: &str, kind: StorageKind) -> StorageResult<bool> {
         let cached = match kind {
-            StorageKind::Dataset => self.datasets.lock().await.iter().any(|s| s.entry.id == id),
-            StorageKind::KeyValueStore => self.key_value_stores.lock().await.iter().any(|s| s.entry.id == id),
-            StorageKind::RequestQueue => self.request_queues.lock().await.iter().any(|s| s.entry.id == id),
+            StorageKind::Dataset => self.opened.datasets.lock().await.iter().any(|s| s.entry.id == id),
+            StorageKind::KeyValueStore => self.opened.key_value_stores.lock().await.iter().any(|s| s.entry.id == id),
+            StorageKind::RequestQueue => self.opened.request_queues.lock().await.iter().any(|s| s.entry.id == id),
         };
         // A directory named `id` is not enough: directories are named after the name or alias
         // too, so the id is read from the metadata.
@@ -376,7 +409,7 @@ impl StorageBackend for FileSystemStorageBackend {
     /// Persists the state of every open request queue, so requests fetched but not handled are
     /// not stuck for the next consumer of the queue.
     async fn teardown(&self) -> StorageResult<()> {
-        let queues: Vec<_> = self.request_queues.lock().await.clone();
+        let queues: Vec<_> = self.opened.request_queues.lock().await.clone();
         for queue in queues {
             queue.client.persist_state().await;
         }

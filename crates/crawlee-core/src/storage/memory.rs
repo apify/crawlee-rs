@@ -63,9 +63,7 @@ impl StorageKey {
     }
 
     fn matches(&self, key: &str) -> bool {
-        self.id == key
-            || self.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(key))
-            || self.cache_key.eq_ignore_ascii_case(key)
+        self.id == key || self.name.as_deref().is_some_and(|n| same_name(n, key)) || same_name(&self.cache_key, key)
     }
 
     fn is_run_scoped(&self) -> bool {

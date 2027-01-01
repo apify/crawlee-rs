@@ -164,8 +164,13 @@ fn unescape_mount_path(path: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whether an environment variable is set, and not empty (JS tests it for truthiness).
+fn env_is_set(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
+}
+
 fn is_lambda() -> bool {
-    std::env::var_os("AWS_LAMBDA_FUNCTION_MEMORY_SIZE").is_some()
+    env_is_set("AWS_LAMBDA_FUNCTION_MEMORY_SIZE")
 }
 
 /// Whether the process runs in Docker or Kubernetes, detected like Crawlee for JS does.
@@ -175,7 +180,7 @@ pub(crate) fn is_containerized() -> bool {
     }
     Path::new("/.dockerenv").exists()
         || std::fs::read_to_string("/proc/self/cgroup").is_ok_and(|content| content.contains("docker"))
-        || std::env::var_os("KUBERNETES_SERVICE_HOST").is_some()
+        || env_is_set("KUBERNETES_SERVICE_HOST")
 }
 
 fn read_trimmed(path: &Path) -> std::io::Result<String> {
@@ -444,7 +449,8 @@ impl SystemInfoSampler {
         self.system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
-            ProcessRefreshKind::nothing().with_memory(),
+            // On Linux, threads would be listed as child processes, each with the memory of the process.
+            ProcessRefreshKind::nothing().with_memory().without_tasks(),
         );
         let processes = self.system.processes();
         let mut tree: HashSet<Pid> = HashSet::from([pid]);
@@ -502,6 +508,28 @@ impl SystemInfoSampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each thread would count as a process of the same memory.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_memory_of_a_process_is_counted_once_whatever_its_threads() {
+        let (release, threads) = (std::sync::Arc::new(std::sync::Barrier::new(9)), 8);
+        let threads: Vec<_> = (0..threads)
+            .map(|_| {
+                let release = release.clone();
+                std::thread::spawn(move || {
+                    release.wait();
+                })
+            })
+            .collect();
+        let used = SystemInfoSampler::new(None, 1.0).process_tree_memory().unwrap();
+        release.wait();
+        threads.into_iter().for_each(|thread| thread.join().unwrap());
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let resident = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+        let resident: u64 = resident.trim().trim_end_matches(" kB").parse().unwrap();
+        assert!(used < resident * 1024 * 2, "{used} of {resident} kB");
+    }
 
     /// Like `os.cpus().length` in JS, the container's share of the host is scaled by the host's
     /// cores, not by the (quota-limited) parallelism available to the process.

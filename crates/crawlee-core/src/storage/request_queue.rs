@@ -205,19 +205,24 @@ impl From<Regex> for UrlRegex {
     }
 }
 
-/// Every match of `regex` (default [`URL_NO_COMMAS_REGEX`]) in `text`, line by line
-/// (`extractUrls` in JS).
 /// A request a backend handed out (`fetch_next_request`) as stored, read into a [`Request`]. When
-/// the record cannot be read, the error is logged and `Err` holds the record to mark as handled
+/// the record cannot be read or its URL is not an `http(s)` one, the error is logged and `Err` holds the record to mark as handled
 /// instead, with the error added to its `errorMessages` and a `handledAt`: the backend handed it
 /// out, so it would otherwise stay in progress forever (`Request.fromSchema` failing in
 /// `fetchNextRequest` of JS). The fetch then returns no request.
 pub fn read_fetched_request(stored: Value) -> Result<Request, Value> {
-    match serde_json::from_value::<Request>(stored.clone()) {
+    let read = serde_json::from_value::<Request>(stored.clone()).map_err(|err| err.to_string()).and_then(|request| {
+        if crawlee_utils::is_allowed_url_scheme(&request.url) {
+            Ok(request)
+        } else {
+            Err(RequestError::UnsupportedScheme(request.url).to_string())
+        }
+    });
+    match read {
         Ok(request) => Ok(request),
         Err(error) => {
             let mut stored = stored;
-            let message = error.to_string();
+            let message = error;
             tracing::error!(
                 "Request {} could not be loaded and is marked as handled: {message}",
                 stored.get("url").and_then(|url| url.as_str()).unwrap_or("(without a URL)")
@@ -236,6 +241,8 @@ pub fn read_fetched_request(stored: Value) -> Result<Request, Value> {
     }
 }
 
+/// Every match of `regex` (default [`URL_NO_COMMAS_REGEX`]) in `text`, line by line
+/// (`extractUrls` in JS).
 pub fn extract_urls(text: &str, regex: Option<&UrlRegex>) -> Vec<String> {
     match regex {
         Some(regex) => text.split('\n').flat_map(|line| regex.find_all(line)).collect(),
@@ -327,6 +334,13 @@ const DEDUP_CACHE_MIN_SLOTS: usize = 1 << 10;
 /// about 3.1 million, more than the 2 million requests of the `requestCache` of JS.
 const DEDUP_CACHE_MAX_SLOTS: usize = 1 << 22;
 
+/// What [`DedupCache`] keeps about a request besides its key.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CachedRequest {
+    handled: bool,
+    forefront: bool,
+}
+
 /// A cache of unique keys this client has already added, so repeated adds of the same URL (the
 /// common case when every page links to the same navigation) skip the backend. It also remembers
 /// whether each request was handled, as the backend last reported it, and whether it last went to
@@ -340,13 +354,6 @@ const DEDUP_CACHE_MAX_SLOTS: usize = 1 << 22;
 /// probe. A fingerprint collision would make the cache report an unseen request as present; with
 /// 62-bit fingerprints and n keys cached, that is a chance of about n × 2^-62 a lookup (about
 /// 2^-40 at 3M keys).
-/// What [`DedupCache`] keeps about a request besides its key.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct CachedRequest {
-    handled: bool,
-    forefront: bool,
-}
-
 struct DedupCache {
     /// Empty slots are zero. A power of two long, or empty before the first add.
     slots: Box<[u64]>,
@@ -810,13 +817,14 @@ impl RequestQueue {
         let fetcher = self.url_list_fetcher.lock().clone();
         let proxy_url = self.url_list_proxy.lock().clone().and_then(|proxy_url| proxy_url());
         let requests = source.fetch_requests(fetcher.as_deref(), proxy_url.as_deref()).await?;
-        if requests.is_empty() {
-            return Ok(Vec::new());
-        }
         let fetched_count = requests.len();
         let sample = source.sample(&requests);
-        let options = AddRequestsBatchedOptions { forefront, ..Default::default() };
-        let added = self.add_requests_batched(requests.into(), options).await?.added_requests;
+        let added = if requests.is_empty() {
+            Vec::new()
+        } else {
+            let options = AddRequestsBatchedOptions { forefront, ..Default::default() };
+            self.add_requests_batched(requests.into(), options).await?.added_requests
+        };
         tracing::info!(
             requests_from_url = source.requests_from_url,
             regex = ?source.regex,
@@ -995,12 +1003,12 @@ impl RequestManager for RequestQueue {
         Ok(Some(RequestQueueOperationInfo::new(info, request.unique_key.clone(), forefront)))
     }
 
-    /// Passed on to the backend only when it raises the highest time so far.
     async fn extend_request_processing_time(&self, request: &Request, by: Duration) -> StorageResult<bool> {
         let Some(id) = &request.id else { return Ok(false) };
         self.backend.extend_request_processing_time(id, by).await
     }
 
+    /// Passed on to the backend only when it raises the highest time so far.
     async fn set_expected_request_processing_time(&self, duration: Duration) -> StorageResult<()> {
         {
             let mut expected = self.expected_processing_time.lock();
@@ -1056,6 +1064,10 @@ mod tests {
         assert_eq!(handled["errorMessages"].as_array().unwrap().len(), 2);
         assert!(handled["handledAt"].is_string());
         assert_eq!(handled["url"], "https://a.dev/");
+
+        let ftp = serde_json::json!({ "url": "ftp://a.dev/", "uniqueKey": "ftp://a.dev/" });
+        let handled = read_fetched_request(ftp).unwrap_err();
+        assert!(handled["errorMessages"][0].as_str().unwrap().contains("unsupported URL scheme"), "{handled}");
     }
 
     #[tokio::test]
