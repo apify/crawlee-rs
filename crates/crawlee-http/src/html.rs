@@ -195,6 +195,8 @@ impl Document {
         Element(self.html.root_element())
     }
 
+    /// The `scraper` document. Its own `select` returns the elements in a `<noscript>` after all the
+    /// others, unlike [`select`](Self::select).
     pub fn inner(&self) -> &scraper::Html {
         &self.html
     }
@@ -948,6 +950,21 @@ mod tests {
         let doc = Document::parse(html);
         assert_eq!(doc.select("head > title, head > noscript").unwrap().len(), 2);
         assert_eq!(doc.select("img").unwrap().len(), 1);
+    }
+
+    /// The elements of a `noscript`, parsed after the page, are selected at their place in it.
+    #[test]
+    fn noscript_elements_are_in_document_order() {
+        let html = "<body><noscript><p id=n><b id=i></b></p></noscript><p id=p></p><b id=b></b></body>";
+        for doc in [Document::parse(html), Document::parse_fragment(html)] {
+            assert_eq!(doc.select_first("p").unwrap().unwrap().attr("id"), Some("n"));
+            assert_eq!(doc.select_first("b:first").unwrap().unwrap().attr("id"), Some("i"));
+            for css in ["p, b", "p:lt(2), b"] {
+                let found = doc.select(css).unwrap();
+                let ids: Vec<_> = found.iter().filter_map(|el| el.attr("id")).collect();
+                assert_eq!(ids, ["n", "i", "p", "b"], "{css}");
+            }
+        }
     }
 
     #[test]
