@@ -28,6 +28,12 @@ pub trait RequestHandler<C>: Send + Sync + 'static {
         None
     }
 
+    /// The sorted labels of the routes (`getLabels` of a [`Router`](crate::Router)), which tell
+    /// crawlers without an id apart. A handler that is not a router has none.
+    fn labels(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Checks the `user_data` of requests being added against what their route expects (a
     /// [`Router`](crate::Router) with typed handlers does), so that a bad request fails when it is
     /// added rather than when it is handled, and replaces it with the parsed value. `None`:

@@ -330,6 +330,37 @@ const robotsFiles = [
         id: 'escapes',
         content: 'User-agent: *\nDisallow: /~user\nDisallow: /a[b\nDisallow: /a b\nDisallow: /q%3fx\nDisallow: /robots\nDisallow: /%7Bc%7d',
     },
+    // robots-parser 3.1.3: names without a product token match only themselves, a group repeated or shared
+    {
+        id: 'names-without-a-token',
+        urls: ['/private/x', '/page', '/search', '/q', '/xzzy'],
+        agents: ['*', 'GoodBot', ' GoodBot (x)', '360spider/2', '123bot', '*bot', '/'],
+        content: [
+            'User-agent: 360Spider/1.0',
+            'User-agent: GoodBot',
+            'User-agent: GoodBot',
+            'Crawl-delay: 1',
+            'Crawl-delay: 4',
+            'Disallow: /private/',
+            'Disallow: /page',
+            'User-agent: *bot extra',
+            'Disallow: /search',
+            'User-agent: GoodBot',
+            'Disallow: /q',
+            'User-agent: *',
+            'Disallow: /xzzy',
+        ].join('\n'),
+    },
+    // robots-parser 3.1.3: a `*` or `$` of a URL is literal, `'` is encoded and an empty query kept
+    {
+        id: 'literal-specials',
+        urls: [
+            ...['/page', '/search', '/search?', '/search?#x', '/search?q', "/it's", '/it%27s', "/?it's"],
+            ...['/star*', '/star%2a', '/star', '/cash$', '/cash', '/a$b', '/a%24b', '/a'],
+        ],
+        agents: ['*'],
+        content: "User-agent: *\nDisallow: /*?$\nDisallow: /it's\nDisallow: /star%2A\nDisallow: /cash%24\nDisallow: /a$b\nDisallow: /p*$",
+    },
 ];
 const robotsUrls = [
     'https://example.com/',
@@ -366,14 +397,15 @@ const robotsUrls = [
 const userAgents = ['*', 'GoodBot', 'goodbot/1.0', 'other-bot', 'other-bot2', 'BadBot', 'Unknown', 'bot1', ''];
 write(
     'robots_txt',
-    robotsFiles.map(({ id, content }) => {
+    robotsFiles.map(({ id, content, urls, agents = userAgents }) => {
+        const checked = urls?.map((path) => `https://example.com${path}`) ?? robotsUrls;
         const robots = RobotsTxtFile.from('https://example.com/robots.txt', content);
         return {
             id,
             content,
             sitemaps: robots.getSitemaps(),
-            crawlDelay: Object.fromEntries(userAgents.map((ua) => [ua, robots.getCrawlDelay(ua) ?? null])),
-            allowed: robotsUrls.flatMap((url) => userAgents.map((ua) => ({ url, ua, allowed: robots.isAllowed(url, ua) }))),
+            crawlDelay: Object.fromEntries(agents.map((ua) => [ua, robots.getCrawlDelay(ua) ?? null])),
+            allowed: checked.flatMap((url) => agents.map((ua) => ({ url, ua, allowed: robots.isAllowed(url, ua) }))),
         };
     }),
 );
@@ -562,6 +594,7 @@ const socialTexts = [
     'Not emails: @example.com, a@b, a@.com, a..b@example.com',
     'Call +420 775 123 456, (303) 494-2320 or 1 (413) 555-2378.',
     'Phones: 775123456, 413-577-1234-564, 413.577.1234, 00420775123456, 123 4567',
+    '(51) 5667-9987 or (19)94138-9398 or 1(262) 955-95-79 or 1(262)955.95.79 or (29) 5674-24332 or (303) 494-2320',
     'Not phones: 2018-11-10, 12-34, 1.5, 123',
     'Mixed 6HTeva@example.com text',
 ];

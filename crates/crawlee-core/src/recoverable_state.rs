@@ -22,6 +22,7 @@ use crate::events::{EventKind, ListenerId};
 use crate::services::Services;
 use crate::storage::backend::StorageIdentifier;
 use crate::storage::key_value_store::KeyValueStore;
+use crate::storage::ordered_names::{OrderedOwner, claim_ordered_name};
 use crate::transaction::with_direct_storage_access;
 
 /// Why a state could not be converted.
@@ -88,6 +89,10 @@ pub struct RecoverableStateOptions<T> {
     /// Saves the state as a record of this content type, with its own conversions, instead of
     /// JSON (`contentType`).
     pub content_type: Option<StateBytesCodec<T>>,
+    /// The owner of a [`persist_state_key`](Self::persist_state_key) that comes from a creation
+    /// order (`orderedKeyOwner`). The key is claimed for it before the record is first loaded, so
+    /// that it is never read or written by another owner after a restart.
+    pub ordered_key_owner: Option<OrderedOwner>,
 }
 
 impl<T> Clone for RecoverableStateOptions<T> {
@@ -101,6 +106,7 @@ impl<T> Clone for RecoverableStateOptions<T> {
             serialize: self.serialize.clone(),
             deserialize: self.deserialize.clone(),
             content_type: self.content_type.clone(),
+            ordered_key_owner: self.ordered_key_owner.clone(),
         }
     }
 }
@@ -117,6 +123,7 @@ impl<T> RecoverableStateOptions<T> {
             serialize: None,
             deserialize: None,
             content_type: None,
+            ordered_key_owner: None,
         }
     }
 
@@ -135,6 +142,12 @@ impl<T> RecoverableStateOptions<T> {
     /// See [`persistence_timeout`](Self::persistence_timeout).
     pub fn persistence_timeout(mut self, timeout: Duration) -> Self {
         self.persistence_timeout = timeout;
+        self
+    }
+
+    /// See [`ordered_key_owner`](Self::ordered_key_owner).
+    pub fn ordered_key_owner(mut self, owner: Option<OrderedOwner>) -> Self {
+        self.ordered_key_owner = owner;
         self
     }
 
@@ -228,6 +241,8 @@ struct Inner<T> {
     saved: tokio::sync::Mutex<Option<Record>>,
     /// The time limit of one load or save (`persistenceTimeoutMillis`).
     timeout: Duration,
+    /// Whom the key is claimed for, when it comes from a creation order.
+    ordered_key_owner: Option<OrderedOwner>,
 }
 
 /// State saved under a key in a key-value store, on the `PersistState` events of its services.
@@ -317,6 +332,7 @@ impl<T: Send + 'static> RecoverableState<T> {
                 loaded: AtomicBool::new(false),
                 saved: tokio::sync::Mutex::new(None),
                 timeout: options.persistence_timeout,
+                ordered_key_owner: options.ordered_key_owner,
             }),
         }
     }
@@ -370,6 +386,18 @@ impl<T: Send + 'static> RecoverableState<T> {
     pub async fn initialize(&self) -> StorageResult<()> {
         if self.inner.initialized.swap(true, Ordering::AcqRel) {
             return Ok(());
+        }
+        // Before anything is registered or opened, so that a failed claim leaves nothing behind that
+        // could write the key.
+        if let Some(owner) = &self.inner.ordered_key_owner
+            && self.inner.persistence_enabled
+            && !self.inner.loaded.load(Ordering::Acquire)
+        {
+            let key = |_: &_| self.inner.key.clone();
+            if let Err(err) = claim_ordered_name(&self.inner.services, &owner.describe(), key).await {
+                self.inner.initialized.store(false, Ordering::Release);
+                return Err(err);
+            }
         }
         {
             let mut value = self.inner.value.lock();
@@ -453,6 +481,13 @@ impl<T: Send + 'static> RecoverableState<T> {
         }
     }
 
+    /// Whether [`initialize`](Self::initialize) has set the state up, and
+    /// [`teardown`](Self::teardown) was not called since. Not after the store could not be opened,
+    /// or a key that comes from a creation order not claimed: the next `initialize` tries again.
+    pub fn is_initialized(&self) -> bool {
+        self.inner.initialized.load(Ordering::Acquire)
+    }
+
     /// Stops saving on events and saves one last time, warning when that fails. The state is
     /// kept, and [`initialize`](Self::initialize) starts saving it again.
     pub async fn teardown(&self) {
@@ -503,6 +538,10 @@ impl<T: Send + 'static> RecoverableState<T> {
     /// or [`reset`](Self::reset), there is no state to save yet, as in JS.
     pub async fn persist_state(&self) -> StorageResult<()> {
         if !self.inner.persistence_enabled || self.inner.value.lock().is_none() {
+            return Ok(());
+        }
+        // An unclaimed ordered key may still belong to another owner.
+        if self.inner.ordered_key_owner.is_some() && !self.inner.loaded.load(Ordering::Acquire) {
             return Ok(());
         }
         let store = self.store().await?;
@@ -599,6 +638,36 @@ mod tests {
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 6 }));
         state.reset_store().await.unwrap();
         assert!(!store.record_exists("COUNTER").await.unwrap());
+    }
+
+    /// A key that comes from a creation order is claimed before the record is loaded, and not
+    /// written until then (crawlee #4541).
+    #[tokio::test]
+    async fn an_ordered_key_of_another_owner_is_neither_read_nor_written() {
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        store.set_value("ORDERED_0", &Counter { count: 42 }).await.unwrap();
+        let state = |owner: &'static str| {
+            RecoverableState::new(
+                &services,
+                RecoverableStateOptions::new("ORDERED_0", Counter::default)
+                    .persistence_enabled(true)
+                    .ordered_key_owner(Some(OrderedOwner::new(move || owner.to_owned()))),
+            )
+        };
+        let first = state("Statistics of crawler A");
+        first.initialize().await.unwrap();
+        assert_eq!(first.current_value().count, 42);
+
+        let other = state("Statistics created on its own");
+        let err = other.initialize().await.unwrap_err().to_string();
+        assert!(err.contains("'ORDERED_0' belongs to the Statistics of crawler A"), "{err}");
+        assert!(!other.is_initialized());
+        other.reset();
+        other.current_value().count = 1;
+        other.persist_state().await.unwrap();
+        other.teardown().await;
+        assert_eq!(store.get_value::<Counter>("ORDERED_0").await.unwrap(), Some(Counter { count: 42 }));
     }
 
     /// The state is loaded and saved outside any storage transaction (crawlee #4431): one saved

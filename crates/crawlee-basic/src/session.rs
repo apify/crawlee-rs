@@ -21,11 +21,13 @@ use crawlee_core::Services;
 use crawlee_core::errors::{StateValidationError, StorageError, StorageResult};
 use crawlee_core::recoverable_state::{BoxError, RecoverableState, RecoverableStateOptions};
 use crawlee_core::storage::backend::StorageIdentifier;
+use crawlee_core::storage::ordered_names::OrderedOwner;
 use crawlee_http_client::{
     CookieJar, FingerprintBrowser as Browser, FingerprintDevice as Device, FingerprintPlatform as Platform,
     MemoryCookieJar, SessionFingerprint,
 };
 
+use crate::crawler::{CrawlerDescription, component_owner};
 use crate::proxy::{ProxyInfo, ProxySource};
 
 /// What a new session starts from (`SessionOptions`), with the defaults of Crawlee for JS: its
@@ -659,6 +661,8 @@ impl SessionSource for SessionPool {
 /// [`SessionReuseStrategy`], replacing sessions that are no longer usable.
 pub struct SessionPool {
     id: String,
+    /// Whom the record is claimed for, when its key comes from the creation order.
+    ordered_owner: Option<OrderedOwner>,
     options: SessionPoolOptions,
     /// Shared with the conversions of the pool's [`RecoverableState`].
     state: Arc<Mutex<PoolState>>,
@@ -682,12 +686,24 @@ impl SessionPool {
     /// A pool with the next process-wide id: `"0"` for the first pool, as in JS.
     pub fn new(options: SessionPoolOptions) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        Self::with_id(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string(), options)
+        let ordered_owner = options.persist_state_key.is_none().then(|| component_owner("SessionPool", None));
+        let pool = Self::with_id(NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string(), options);
+        SessionPool { ordered_owner, ..pool }
+    }
+
+    /// Marks the pool as built by `crawler` (`markBuiltBy`), which its record is then claimed for
+    /// when its key comes from the creation order.
+    pub(crate) fn built_by(mut self, crawler: &CrawlerDescription) -> Self {
+        if self.ordered_owner.is_some() {
+            self.ordered_owner = Some(component_owner("SessionPool", Some(crawler)));
+        }
+        self
     }
 
     pub fn with_id(id: impl Into<String>, options: SessionPoolOptions) -> Self {
         SessionPool {
             id: id.into(),
+            ordered_owner: None,
             options,
             state: Arc::default(),
             queue: tokio::sync::Mutex::new(()),
@@ -728,9 +744,11 @@ impl SessionPool {
                 self.persistence.lock().get_or_insert(state).clone()
             }
         };
-        // Set up even when the record cannot be restored: the pool goes on without it.
-        *initialized = true;
-        state.initialize().await?;
+        // Set up even when the record cannot be restored: the pool goes on without it. Not when its
+        // key belongs to another owner, which the next use then reports again.
+        let restored = state.initialize().await;
+        *initialized = state.is_initialized();
+        restored?;
         self.finish_restore().await.map_err(|source| {
             StorageError::StateValidation(StateValidationError {
                 persist_state_key: self.persist_state_key(),
@@ -751,7 +769,8 @@ impl SessionPool {
     /// The pool's state as saved: its record, from the pool's sessions.
     async fn recoverable_state(&self, services: &Services) -> StorageResult<RecoverableState<()>> {
         let mut options = RecoverableStateOptions::new(self.persist_state_key(), || ())
-            .persistence_enabled(self.persistence_enabled());
+            .persistence_enabled(self.persistence_enabled())
+            .ordered_key_owner(self.ordered_owner.clone());
         if self.persistence_enabled() && self.options.persist_state_key_value_store_id.is_some() {
             options = options.key_value_store(services.open_key_value_store(&self.persist_state_store()).await?);
         }
@@ -1209,7 +1228,7 @@ mod tests {
             }
         });
         let options = SessionPoolOptions { max_pool_size: 2, ..Default::default() };
-        let pool = SessionPool::with_id("p", with_proxies(options, proxies));
+        let pool = SessionPool::with_id("async-proxies", with_proxies(options, proxies));
         let first = pool.get_session().await.unwrap();
         assert_eq!(first.proxy_info().unwrap().hostname, "p0");
         assert_eq!(pool.get_session().await.unwrap_err().to_string(), "no proxy available");
@@ -1453,12 +1472,12 @@ mod tests {
     #[tokio::test]
     async fn sessions_get_a_default_fingerprint_that_is_saved() {
         crate::session::memory_globals();
-        let pool = SessionPool::with_id("0", SessionPoolOptions::default());
+        let pool = SessionPool::with_id("default-fingerprint", SessionPoolOptions::default());
         let session = pool.get_session().await.unwrap();
         let fingerprint = *session.fingerprint().expect("the pool gives every session a fingerprint");
         assert!(PROFILES.contains(&fingerprint));
 
-        let restored = SessionPool::with_id("0", SessionPoolOptions::default());
+        let restored = SessionPool::with_id("default-fingerprint", SessionPoolOptions::default());
         let record = pool_record(&pool.state.lock());
         restore(&restored, record).await;
         assert_eq!(

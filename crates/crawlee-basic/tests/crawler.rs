@@ -4453,3 +4453,100 @@ async fn typed_routes_store_the_parsed_user_data() {
     crawler.run(Vec::<String>::new()).await.unwrap();
     assert_eq!(*seen.lock(), [("USD".to_owned(), parsed)]);
 }
+
+/// An abort the event manager replays when the run starts listening pauses the run before it starts
+/// any request (crawlee#4609, apify-sdk-js#967).
+#[tokio::test]
+#[allow(deprecated)]
+async fn a_replayed_abort_or_migration_starts_no_request() {
+    use crawlee_core::{Event, EventKind};
+
+    for event in [Event::Migrating, Event::Aborting] {
+        let services = services();
+        services.events.replay_to_late_listeners([EventKind::Migrating, EventKind::Aborting]);
+        services.events.emit(event);
+        let list = crawlee_core::RequestList::open(&services, None, ["https://a.dev/1", "https://a.dev/2"]);
+        let processed = Arc::new(AtomicUsize::new(0));
+        let counter = processed.clone();
+        let crawler = BasicCrawler::builder()
+            .services(services.clone())
+            .request_list(Arc::new(list.await.unwrap()))
+            .request_handler(move |_ctx: BasicContext| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        let run = tokio::spawn({
+            let crawler = crawler.clone();
+            async move { crawler.run(Vec::<Request>::new()).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!run.is_finished());
+        assert_eq!(processed.load(Ordering::SeqCst), 0);
+        crawler.teardown().await;
+        run.await.unwrap().unwrap();
+        assert_eq!(processed.load(Ordering::SeqCst), 0);
+    }
+}
+
+/// A run paused or ended while it checks for a ready request starts none once the check returns
+/// (crawlee#4639).
+#[tokio::test]
+async fn no_request_starts_after_a_pause_or_teardown_during_the_readiness_check() {
+    use crawlee_basic::crawler::TaskLoopOptions;
+
+    for pause in [true, false] {
+        let (checking, finish_check) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Semaphore::new(0)));
+        let processed = Arc::new(AtomicUsize::new(0));
+        let counter = processed.clone();
+        let is_task_ready = {
+            let (checking, finish_check) = (checking.clone(), finish_check.clone());
+            move || {
+                let (checking, finish_check) = (checking.clone(), finish_check.clone());
+                Box::pin(async move {
+                    checking.notify_one();
+                    let _permit = finish_check.acquire().await?;
+                    Ok(true)
+                }) as crawlee_basic::handler::BoxFuture<anyhow::Result<bool>>
+            }
+        };
+        let crawler = BasicCrawler::builder()
+            .services(services())
+            .task_loop_options(TaskLoopOptions { is_task_ready: Some(Arc::new(is_task_ready)), ..Default::default() })
+            .request_handler(move |_ctx: BasicContext| {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .build()
+            .unwrap();
+        let run = tokio::spawn({
+            let crawler = crawler.clone();
+            async move { crawler.run(["https://a.dev/1"]).await }
+        });
+        checking.notified().await;
+        if pause {
+            crawler.pause(None).await.unwrap();
+        } else {
+            crawler.teardown().await;
+        }
+        finish_check.add_permits(1);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(processed.load(Ordering::SeqCst), 0);
+        if pause {
+            // Pausing does not wedge the run.
+            crawler.resume().await.unwrap();
+            while processed.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            crawler.teardown().await;
+        }
+        run.await.unwrap().unwrap();
+    }
+}

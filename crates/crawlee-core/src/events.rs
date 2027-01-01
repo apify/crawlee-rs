@@ -138,8 +138,26 @@ struct SystemInfoOptions {
     max_used_cpu_ratio: f64,
 }
 
+/// The listeners, and the events replayed to those that come later. Under one lock, so that a
+/// listener added while an event is emitted gets it exactly once.
+#[derive(Default)]
+struct Listeners {
+    registered: Vec<Registered>,
+    /// See [`EventManager::replay_to_late_listeners`].
+    replayed_kinds: Vec<EventKind>,
+    /// The last event of each of those kinds.
+    replayed: Vec<Event>,
+}
+
+impl Listeners {
+    fn of(&self, kind: EventKind) -> Vec<Listener> {
+        let registered = self.registered.iter().filter(|registered| registered.kind == kind);
+        registered.map(|registered| registered.listener.clone()).collect()
+    }
+}
+
 struct Inner {
-    listeners: Mutex<Vec<Registered>>,
+    listeners: Mutex<Listeners>,
     next_id: AtomicU64,
     /// Listener invocations that have not finished yet.
     in_flight: AtomicUsize,
@@ -172,7 +190,7 @@ impl EventManager {
     fn with_options(persist_state_interval: Duration, system_info: Option<SystemInfoOptions>) -> Self {
         EventManager {
             inner: Arc::new(Inner {
-                listeners: Mutex::new(Vec::new()),
+                listeners: Mutex::default(),
                 next_id: AtomicU64::new(0),
                 in_flight: AtomicUsize::new(0),
                 idle: Notify::new(),
@@ -219,43 +237,67 @@ impl EventManager {
     {
         let id = ListenerId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let listener: Listener = Arc::new(move |event| Box::pin(listener(event)));
-        self.inner.listeners.lock().push(Registered { id, kind, listener });
+        let replayed = {
+            let mut listeners = self.inner.listeners.lock();
+            listeners.registered.push(Registered { id, kind, listener: listener.clone() });
+            listeners.replayed.iter().find(|event| event.kind() == kind).cloned()
+        };
         self.start();
+        if let Some(event) = replayed {
+            self.call(vec![listener], event);
+        }
         id
     }
 
+    /// Remembers the last event of each of `kinds`, and calls the listeners added after it with it,
+    /// until [`close`](Self::close). A listener is called within [`on`](Self::on), its future runs as
+    /// a task. For the events of a platform that announce the fate of the run (`Migrating`,
+    /// `Aborting`): they may come as soon as the connection opens, while a crawler listens only once
+    /// it runs (`PlatformEventManager` of the Apify SDK for JS).
+    pub fn replay_to_late_listeners(&self, kinds: impl IntoIterator<Item = EventKind>) {
+        self.inner.listeners.lock().replayed_kinds.extend(kinds);
+    }
+
     pub fn off(&self, id: ListenerId) {
-        self.inner.listeners.lock().retain(|registered| registered.id != id);
+        self.inner.listeners.lock().registered.retain(|registered| registered.id != id);
         self.stop_system_info_if_unheard();
     }
 
     /// Removes every listener of `kind` (`off(event)` without a listener in JS).
     pub fn off_all(&self, kind: EventKind) {
-        self.inner.listeners.lock().retain(|registered| registered.kind != kind);
+        self.inner.listeners.lock().registered.retain(|registered| registered.kind != kind);
         self.stop_system_info_if_unheard();
     }
 
     pub fn listener_count(&self, kind: EventKind) -> usize {
-        self.inner.listeners.lock().iter().filter(|registered| registered.kind == kind).count()
+        self.inner.listeners.lock().registered.iter().filter(|registered| registered.kind == kind).count()
     }
 
     /// The listeners of `kind`, in the order they were added (`listeners`, internal in JS): for
     /// calling them directly and waiting for those calls only, as the Apify SDK does before a
     /// reboot.
     pub fn listeners(&self, kind: EventKind) -> Vec<Listener> {
-        let listeners = self.inner.listeners.lock();
-        listeners
-            .iter()
-            .filter(|registered| registered.kind == kind)
-            .map(|registered| registered.listener.clone())
-            .collect()
+        self.inner.listeners.lock().of(kind)
     }
 
     /// Runs every listener of the event's kind. Returns right away; the listeners run as tasks.
     /// Outside a tokio runtime, the event is dropped.
     pub fn emit(&self, event: Event) {
         let kind = event.kind();
-        let listeners = self.listeners(kind);
+        let listeners = {
+            let mut listeners = self.inner.listeners.lock();
+            if listeners.replayed_kinds.contains(&kind) {
+                listeners.replayed.retain(|replayed| replayed.kind() != kind);
+                listeners.replayed.push(event.clone());
+            }
+            listeners.of(kind)
+        };
+        self.call(listeners, event);
+    }
+
+    /// Runs `listeners` with `event`, as tasks the manager waits for.
+    fn call(&self, listeners: Vec<Listener>, event: Event) {
+        let kind = event.kind();
         if listeners.is_empty() {
             return;
         }
@@ -361,6 +403,7 @@ impl EventManager {
     /// Stops the periodic events, emits a final `PersistState` and waits for all listeners.
     /// Does nothing when the manager has not started. The next [`on`](Self::on) starts it again.
     pub async fn close(&self) {
+        self.inner.listeners.lock().replayed.clear();
         if !self.stop() {
             return;
         }
@@ -414,6 +457,37 @@ impl Drop for InFlightGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What the Apify SDK asks for (apify-sdk-js#967).
+    #[tokio::test]
+    async fn the_last_lifecycle_event_is_replayed_to_later_listeners() {
+        let events = EventManager::new(Duration::from_secs(60));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let listen = |kind, name: &'static str| {
+            let calls = calls.clone();
+            events.on(kind, move |event| {
+                calls.lock().push((name, event));
+                async {}
+            })
+        };
+        events.emit(Event::Migrating);
+        listen(EventKind::Migrating, "not replayed by default");
+        assert!(calls.lock().is_empty());
+
+        events.replay_to_late_listeners([EventKind::Migrating, EventKind::Aborting]);
+        events.emit(Event::Aborting);
+        events.emit(Event::Exit(ExitOptions::default()));
+        listen(EventKind::Aborting, "late");
+        assert_eq!(*calls.lock(), [("late", Event::Aborting)], "called before `on` returns");
+        listen(EventKind::Exit, "late");
+        listen(EventKind::Migrating, "late");
+        assert_eq!(calls.lock().len(), 1, "other kinds, and those without an event yet, are not replayed");
+        events.wait_for_all_listeners_to_complete().await;
+
+        events.close().await;
+        listen(EventKind::Aborting, "after close");
+        assert_eq!(calls.lock().len(), 1);
+    }
 
     #[test]
     fn off_all_removes_every_listener_of_a_kind() {

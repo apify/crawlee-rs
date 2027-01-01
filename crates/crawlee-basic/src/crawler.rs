@@ -12,12 +12,15 @@ use tracing::Instrument as _;
 
 use crate::telemetry::{self, RequestSpan};
 
+use crawlee_core::services::DEFAULT_STORAGE_ALIAS;
 use crawlee_core::storage::backend::{StorageBackend, StorageRef};
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
+use crawlee_core::storage::ordered_names::{OrderedOwner, claim_ordered_name};
 use crawlee_core::{
     AutoSavedValue, Configuration, CriticalError, Dataset, DatasetExportOptions, Event, EventKind, PacingScope,
-    PacingSignal, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestSourceStatus, RequestState,
-    Services, StatusLevel, StatusMessage, StorageIdentifier, StorageTransaction, StorageTransactionOptions,
+    PacingSignal, Request, RequestLoader, RequestManager, RequestManagerTandem, RequestQueue, RequestSourceStatus,
+    RequestState, Services, StatusLevel, StatusMessage, StorageIdentifier, StorageTransaction,
+    StorageTransactionOptions,
 };
 use crawlee_http_client::HttpClient;
 use serde::Serialize;
@@ -38,7 +41,7 @@ use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
 use crate::session::{CrawlerSession, SessionPool, SessionPoolOptions, SessionSource, proxied_session_function};
 use crate::statistics::{FinalStatistics, StatisticState, Statistics, StatisticsRecorder};
-use crate::throttling::{ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+use crate::throttling::{InnerFactory, ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
@@ -176,16 +179,63 @@ fn is_valid_key(key: &str) -> bool {
         && key.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '!' | '-' | '_' | '.' | '\'' | '(' | ')'))
 }
 
-/// Records that the crawler `id`, which has no explicit id, calls `use_state()`. True the first
-/// time a second such crawler does: their state keys then depend on the order they were created
-/// in, which JS warns about once.
-fn anonymous_use_state(id: &str) -> bool {
-    static CRAWLERS: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
-    static WARNED: AtomicBool = AtomicBool::new(false);
-    let mut crawlers = CRAWLERS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let crawlers = crawlers.get_or_insert_with(std::collections::HashSet::new);
-    crawlers.insert(id.to_owned());
-    crawlers.len() > 1 && !WARNED.swap(true, Ordering::Relaxed)
+/// How a crawler is described as the owner of what it persists, as it is now: its id, or its class
+/// and the labels of its routes (`#describe`).
+#[derive(Clone)]
+pub(crate) struct CrawlerDescription(Arc<dyn Fn() -> String + Send + Sync>);
+
+impl CrawlerDescription {
+    /// The crawler as the owner of its `record`.
+    fn owner(&self, record: &'static str) -> OrderedOwner {
+        let describe = self.0.clone();
+        OrderedOwner::new(move || format!("{record} of {}", describe()))
+    }
+}
+
+/// A component with a generated id, as the owner of what it persists (`describeComponent`): built by
+/// `crawler`, or created on its own.
+pub(crate) fn component_owner(class: &'static str, crawler: Option<&CrawlerDescription>) -> OrderedOwner {
+    match crawler {
+        Some(crawler) => crawler.owner(class),
+        None => OrderedOwner::new(move || format!("{class} created on its own")),
+    }
+}
+
+/// The request queue of a crawler given none (`#openOwnedRequestQueue`).
+#[derive(Clone)]
+struct OwnQueue {
+    services: Services,
+    id: String,
+    has_explicit_id: bool,
+    instance_index: u64,
+    owner: OrderedOwner,
+}
+
+impl OwnQueue {
+    /// The first crawler of the process uses the default queue, the others queues of their own, so
+    /// that they do not collide. A crawler with an id reopens the queue recorded for that id,
+    /// wherever its creation order puts it now.
+    async fn open(&self) -> crawlee_core::StorageResult<RequestQueue> {
+        let owner = self.owner.describe();
+        let alias = claim_ordered_name(&self.services, &owner, |owners| {
+            let recorded = owners.iter().find(|(_, recorded)| **recorded == owner);
+            match recorded.filter(|_| self.has_explicit_id) {
+                Some((alias, _)) => alias.clone(),
+                None if self.instance_index == 0
+                    && !(self.has_explicit_id && owners.contains_key(DEFAULT_STORAGE_ALIAS)) =>
+                {
+                    DEFAULT_STORAGE_ALIAS.to_owned()
+                }
+                None => format!("__default_{}__", self.id),
+            }
+        })
+        .await?;
+        let identifier = match alias.as_str() {
+            DEFAULT_STORAGE_ALIAS => StorageIdentifier::Default,
+            _ => StorageIdentifier::Alias(alias),
+        };
+        self.services.open_request_queue(&identifier).await
+    }
 }
 
 /// Whether a crawler respects robots.txt (`respectRobotsTxtFile`): not at all, with the rules
@@ -265,8 +315,10 @@ pub struct CrawlerOptions {
     /// Identifies the crawler: [`use_state`](BasicCrawler::use_state) stores its state under
     /// `CRAWLEE_STATE_{id}`, and an explicit id also names the default statistics
     /// (`CRAWLEE_CRAWLER_STATISTICS_{id}`), session pool and throttler. Defaults to the crawler's
-    /// instantiation index in the process: `"0"` for the first one. To find its state again after
-    /// a restart (an Apify migration, say), give each crawler a stable, unique id.
+    /// instantiation index in the process: `"0"` for the first one. To find its queue and state again
+    /// after a restart (an Apify migration, say), give each crawler a stable, unique id. Without one,
+    /// a crawler is recognized only by its class and route labels, and fails when a restart that
+    /// creates crawlers in another order would give it a queue or a record of another one.
     ///
     /// Two live crawlers cannot share an id: [`build`](BasicCrawlerBuilder::build) fails with
     /// [`BuildError::DuplicateId`] until the other crawler is dropped. Explicit ids share one
@@ -553,9 +605,12 @@ struct Inner<P: Middleware<BasicContext>> {
     /// The explicit id, or the instantiation index; held until the crawler is dropped.
     identity: CrawlerIdentity,
     services: Services,
+    /// The supplied request manager, or the pacer the crawler built (around the supplied one, or its
+    /// own queue). `None`: the crawler's own queue.
     request_manager: Option<Arc<dyn RequestManager>>,
-    /// The supplied request manager took `same_domain_delay`, so the crawler adds no pacer.
-    delay_floor_taken: bool,
+    own_queue: OwnQueue,
+    /// What the `use_state` record is claimed for without an explicit id.
+    state_owner: OrderedOwner,
     request_list: Option<Arc<dyn RequestLoader>>,
     http_client: Arc<dyn HttpClient>,
     /// Where the sessions come from: the crawler's own pool, or the source supplied.
@@ -988,6 +1043,55 @@ where
             Some(services) => services.with_parts(self.configuration, self.storage_backend),
             None => Services::scoped(self.configuration, self.storage_backend),
         };
+        let description = {
+            // Weakly: a handler may hold on to the statistics or the session pool of the crawler, which
+            // hold on to this.
+            let handler = Arc::downgrade(&handler);
+            let id = self.options.id.clone();
+            CrawlerDescription(Arc::new(move || match &id {
+                Some(id) => format!("crawler '{id}'"),
+                None => {
+                    let labels = handler.upgrade().map(|handler| handler.labels()).unwrap_or_default();
+                    format!("{} without an id with routes [{}]", crawler_name::<P::Out>(), labels.join(", "))
+                }
+            }))
+        };
+        let own_queue = OwnQueue {
+            services: services.clone(),
+            id: identity.id.clone(),
+            has_explicit_id: identity.has_explicit_id,
+            instance_index: identity.instance_index,
+            owner: description.owner("request queue"),
+        };
+        let state_owner = description.owner("useState() state");
+        // A supplied manager was offered the delay above; the crawler's own queue does not pace, so a
+        // pacer is added around it. Built here, as its generated id is its place in the creation order.
+        let request_manager = if delay.is_zero() || delay_floor_taken {
+            request_manager
+        } else {
+            let options = ThrottlingOptions {
+                domains: ThrottledDomains::All,
+                throttle_by: ThrottleBy::RegistrableDomain,
+                min_crawl_delay: delay,
+                // Only an explicit id: the instantiation index would collide with the manager's own
+                // generated ids.
+                id: self.options.id.clone(),
+                ..ThrottlingOptions::default()
+            };
+            let own_queue = own_queue.clone();
+            let inner: InnerFactory = Arc::new(move || {
+                let (supplied, own_queue) = (request_manager.clone(), own_queue.clone());
+                Box::pin(async move {
+                    Ok(match supplied {
+                        Some(manager) => manager,
+                        None => Arc::new(own_queue.open().await?),
+                    })
+                })
+            });
+            let pacer = ThrottlingRequestManager::built_by(&description, options, &services, inner)
+                .map_err(|err| BuildError::InvalidOptions(err.into()))?;
+            Some(Arc::new(pacer) as Arc<dyn RequestManager>)
+        };
         let owns_session_pool = self.session_pool.is_none();
         // The pool and the statistics take only an explicit id, as the instantiation index would
         // collide with their own generated ids.
@@ -996,10 +1100,11 @@ where
             // configuration, which gets the proxy a session was given or saved with.
             let create = self.proxies.clone().map(proxied_session_function);
             let options = SessionPoolOptions { create_session_function: create, ..Default::default() };
-            let pool = Arc::new(match &self.options.id {
+            let pool = match &self.options.id {
                 Some(id) => SessionPool::with_id(id.clone(), options),
                 None => SessionPool::new(options),
-            });
+            };
+            let pool = Arc::new(pool.built_by(&description));
             (pool.clone(), Some(pool))
         });
         let (statistics, owned_statistics): (Arc<dyn StatisticsRecorder>, _) = match self.statistics {
@@ -1010,7 +1115,7 @@ where
                     Some(id) => Statistics::with_id(id.clone()),
                     None => Statistics::new(),
                 };
-                let statistics = Arc::new(statistics.with_log_message(message));
+                let statistics = Arc::new(statistics.with_log_message(message).built_by(&description));
                 (statistics.clone(), Some(statistics))
             }
         };
@@ -1028,7 +1133,8 @@ where
                 identity,
                 services,
                 request_manager,
-                delay_floor_taken,
+                own_queue,
+                state_owner,
                 request_list: self.request_list,
                 http_client: self.http_client.unwrap_or_else(crawlee_http_client::default_client),
                 sessions,
@@ -1063,35 +1169,8 @@ where
                 inner.services.purge_on_start().await?;
                 let mut request_manager: Arc<dyn RequestManager> = match &inner.request_manager {
                     Some(manager) => manager.clone(),
-                    // The first crawler of the process uses the default queue, the others queues of
-                    // their own, so that they do not collide.
-                    None => {
-                        let identifier = match inner.identity.instance_index {
-                            0 => StorageIdentifier::Default,
-                            _ => StorageIdentifier::Alias(format!("__default_{}__", inner.identity.id)),
-                        };
-                        let queue = inner.services.open_request_queue(&identifier).await?;
-                        Arc::new(queue)
-                    }
+                    None => Arc::new(inner.own_queue.open().await?),
                 };
-                let delay = inner.options.same_domain_delay;
-                if !delay.is_zero() {
-                    // A supplied manager was offered the delay at build; the crawler's own queue
-                    // does not pace, so a pacer is added around it.
-                    if !inner.delay_floor_taken {
-                        let options = ThrottlingOptions {
-                            domains: ThrottledDomains::All,
-                            throttle_by: ThrottleBy::RegistrableDomain,
-                            min_crawl_delay: delay,
-                            // Only an explicit id: the instantiation index would collide with the
-                            // manager's own generated ids.
-                            id: inner.identity.has_explicit_id.then(|| inner.identity.id.clone()),
-                            ..ThrottlingOptions::default()
-                        };
-                        request_manager =
-                            Arc::new(ThrottlingRequestManager::new(options, &inner.services, request_manager)?);
-                    }
-                }
                 // The list is read first, while new requests still have somewhere writable to go.
                 if let Some(list) = &inner.request_list {
                     request_manager = Arc::new(RequestManagerTandem::new(list.clone(), request_manager));
@@ -1118,6 +1197,8 @@ where
                     user_data_validator: inner.handler.user_data_validator(),
                     requests_added: Notify::new(),
                     state_key: format!("{CRAWLEE_STATE_KEY}_{}", inner.identity.id),
+                    state_owner: (!inner.identity.has_explicit_id).then(|| inner.state_owner.clone()),
+                    state_claimed: OnceCell::new(),
                     in_flight: AtomicUsize::new(0),
                     drained: Notify::new(),
                     robots: inner
@@ -1213,17 +1294,7 @@ where
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
-        let shared = self.shared().await?;
-        if !self.inner.identity.has_explicit_id && anonymous_use_state(&self.inner.identity.id) {
-            tracing::warn!(
-                "Multiple crawler instances are calling use_state() without an explicit `id` option. \n\
-                 The crawler states are separate, but Crawlee cannot ensure correct storage mapping in case of a \
-                 reboot or storage reuse. \n\
-                 To fix this, provide a unique `id` option to each crawler instance. \n\
-                 Example: BasicCrawler::builder().id(\"my-crawler-1\")"
-            );
-        }
-        Ok(self.inner.services.auto_saved_value(&shared.state_key, default).await?)
+        self.shared().await?.use_state(default).await
     }
 
     /// Logs a status message and emits it as [`Event::StatusMessage`] (which the Apify SDK
@@ -1255,10 +1326,15 @@ where
             tracing::warn!("Cannot pause a crawler that is not running.");
             return Ok(());
         };
-        let shared = self.shared().await?;
         if run.paused.swap(true, Ordering::AcqRel) {
             return Ok(());
         }
+        self.wait_for_running_tasks(timeout).await
+    }
+
+    /// Waits until no request is processed; with a `timeout`, fails once it passes first.
+    async fn wait_for_running_tasks(&self, timeout: Option<Duration>) -> anyhow::Result<()> {
+        let shared = self.shared().await?;
         match timeout.filter(|timeout| !timeout.is_zero()) {
             Some(timeout) => tokio::time::timeout(timeout, shared.wait_until_drained()).await.map_err(|_| {
                 anyhow::anyhow!(
@@ -1334,16 +1410,15 @@ where
         self.inner.run.lock().clone()
     }
 
-    /// On a migration or abort: let running requests finish, then save the statistics.
-    /// Pauses the crawl until the running requests finished (for at most `SAFE_MIGRATION_WAIT`),
-    /// then saves every state after them, all at once: the statistics, the sessions, a request
+    /// On a migration or abort, after the run was paused (`was_paused` if it was paused before):
+    /// waits until the running requests finished (for at most `SAFE_MIGRATION_WAIT`), then saves every state after them, all at once: the statistics, the sessions, a request
     /// list, `use_state` and any other `RecoverableState`. In JS, the state is saved as the
     /// migration or abort starts, while requests still run, and only the statistics after them; a
     /// request that finished meanwhile stayed in progress in a saved request list and was crawled
     /// again. The saves are not awaited here, in a listener: whoever waits for the listeners (the
     /// Apify SDK's exit and reboot) waits for them too.
-    async fn pause_on_migration(&self, is_migrating: bool) {
-        if self.pause(Some(SAFE_MIGRATION_WAIT)).await.is_err() {
+    async fn pause_on_migration(&self, was_paused: bool, is_migrating: bool) {
+        if !was_paused && self.wait_for_running_tasks(Some(SAFE_MIGRATION_WAIT)).await.is_err() {
             tracing::error!(
                 "The crawler was paused due to migration to another host, but some requests did not finish in \
                  time. Those requests' results may be duplicated."
@@ -1626,10 +1701,13 @@ where
         );
 
         let pause_listeners = [EventKind::Migrating, EventKind::Aborting].map(|kind| {
-            let crawler = self.clone();
+            let (crawler, run) = (self.clone(), run.clone());
             events.on(kind, move |_| {
+                // Right away, not in the task of the listener: an event from before the run, which the
+                // event manager replays here, keeps the run from starting any request.
+                let was_paused = run.paused.swap(true, Ordering::AcqRel);
                 let crawler = crawler.clone();
-                async move { crawler.pause_on_migration(kind == EventKind::Migrating).await }
+                async move { crawler.pause_on_migration(was_paused, kind == EventKind::Migrating).await }
             })
         });
         let sigint = sigint::listen();
@@ -1640,7 +1718,8 @@ where
                 tracing::warn!(
                     "Pausing... Press CTRL+C again to force exit. To resume, do: CRAWLEE_PURGE_ON_START=0 cargo run"
                 );
-                crawler.pause_on_migration(false).await;
+                let was_paused = run.paused.swap(true, Ordering::AcqRel);
+                crawler.pause_on_migration(was_paused, false).await;
                 crawler.inner.services.events.wait_for_all_listeners_to_complete().await;
                 run.abort();
             })
@@ -1792,8 +1871,14 @@ where
                     && self.is_task_ready(shared, run, &mut wake_at).await.inspect_err(|err| {
                         tracing::error!(error = %format!("{err:#}"), "isTaskReadyFunction failed");
                     })?;
+                // The run may have been ended or paused during the check: then nothing starts, and
+                // whether the crawl is finished is not asked.
+                if run.aborted.load(Ordering::Acquire) {
+                    continue;
+                }
+                let paused = run.paused.load(Ordering::Acquire);
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
-                if ready && concurrency.try_register_task_start(consumer, &task_id) {
+                if ready && !paused && concurrency.try_register_task_start(consumer, &task_id) {
                     let crawler = self.clone();
                     let shared = shared.clone();
                     let slot =
@@ -1816,7 +1901,7 @@ where
                         tracing::error!(error = %format!("{err:#}"), "isFinishedFunction failed.");
                     })
                 };
-                if !ready && tasks.is_empty() && finished().await? {
+                if !ready && !paused && tasks.is_empty() && finished().await? {
                     return Ok(());
                 }
             }
@@ -2833,13 +2918,5 @@ mod tests {
             .collect();
         assert_eq!(keys[0], keys[1]);
         assert_ne!(keys[0], keys[2]);
-    }
-
-    #[test]
-    fn a_second_crawler_without_an_id_calling_use_state_warns_once() {
-        assert!(!anonymous_use_state("use-state-test-a"));
-        assert!(!anonymous_use_state("use-state-test-a"), "the same crawler again");
-        assert!(anonymous_use_state("use-state-test-b"));
-        assert!(!anonymous_use_state("use-state-test-c"), "only once");
     }
 }

@@ -307,6 +307,12 @@ impl<C: CrawlingContext> RequestHandler<C> for Router<C> {
         }
     }
 
+    fn labels(&self) -> Vec<String> {
+        let mut labels: Vec<String> = self.inner.read().routes.keys().cloned().collect();
+        labels.sort();
+        labels
+    }
+
     fn max_timeout(&self) -> Option<Duration> {
         self.inner.read().timeouts.values().copied().max()
     }

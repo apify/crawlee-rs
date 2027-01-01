@@ -19,7 +19,10 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
-use http::header::{AUTHORIZATION, COOKIE, LOCATION, PROXY_AUTHORIZATION, SET_COOKIE};
+use http::header::{
+    AUTHORIZATION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH, CONTENT_LOCATION, CONTENT_TYPE, COOKIE,
+    LOCATION, PROXY_AUTHORIZATION, SET_COOKIE,
+};
 use http::{HeaderMap, HeaderValue, Method, StatusCode};
 use url::Url;
 
@@ -386,6 +389,12 @@ impl<T: Transport> RedirectingClient<T> {
 
             let mut next = current.clone();
             if switch_to_get {
+                // A GET that stays one keeps its headers; a rewrite drops the body and its headers.
+                if next.method != Method::GET {
+                    for header in [CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LOCATION, CONTENT_TYPE, CONTENT_LENGTH] {
+                        next.headers.remove(header);
+                    }
+                }
                 next.method = Method::GET;
                 next.body = None;
             }
@@ -567,6 +576,30 @@ mod tests {
             request.method = method.clone();
             client.send_request(request, &SendOptions::default()).await.unwrap();
             assert_eq!(client.transport().seen.lock()[1].method, expected, "{method} after a 303");
+        }
+    }
+
+    /// The headers of a body go with it once a redirect turns the request into a GET (crawlee#4601),
+    /// for the redirects after it too; a redirect that keeps the method keeps them.
+    #[tokio::test]
+    async fn a_rewrite_to_get_drops_the_headers_of_the_body() {
+        for (statuses, kept) in [(&[302][..], false), (&[307], true), (&[302, 307], false)] {
+            let transport = Scripted::default();
+            *transport.responses.lock() =
+                statuses.iter().map(|status| (*status, vec![("location", "/next")])).chain([(200, vec![])]).collect();
+            let client = RedirectingClient::new(transport);
+            let mut request = HttpRequest::get(Url::parse("https://example.com/start").unwrap());
+            request.method = Method::POST;
+            request.body = Some(Bytes::from_static(b"hello"));
+            request.headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-crawlee-test"));
+            request.headers.insert("x-other", HeaderValue::from_static("1"));
+            client.send_request(request, &SendOptions::default()).await.unwrap();
+
+            let seen = client.transport().seen.lock();
+            let last = seen.last().unwrap();
+            assert_eq!(last.headers.contains_key(CONTENT_TYPE), kept, "{statuses:?}");
+            assert_eq!(last.body.is_some(), kept, "{statuses:?}");
+            assert!(last.headers.contains_key("x-other"));
         }
     }
 
