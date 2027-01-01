@@ -123,7 +123,7 @@ fn default_url_list_fetcher() -> &'static HttpUrlListFetcher {
 /// The URLs [`RequestsFromUrl`] finds by default (`URL_NO_COMMAS_REGEX` of `@crawlee/utils`).
 pub static URL_NO_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"https?://(www\.)?([\p{L}0-9]|[\p{L}0-9][-\p{L}\p{M}0-9@:%._+~#=]{0,254}[\p{L}\p{M}0-9])\.(xn--[a-z0-9-]{1,59}|[a-z]{2,63}|[\p{L}\p{M}]{2,63})(:[0-9]{1,5})?(/[-\p{L}\p{M}0-9@:%_+.~#?&/=()'*]*)?",
+        r"https?://(www\.)?([\p{L}0-9]|[\p{L}0-9][-\p{L}\p{M}0-9@:%._+~#=]{0,254}[\p{L}\p{M}0-9])\.(xn--[a-z0-9-]{1,59}|[a-z]{2,63}|[\p{L}\p{M}]{2,63})(:[0-9]{1,5})?(/[-\p{L}\p{M}0-9@:%_+.~#?&/=()'*]*|[?#][-\p{L}\p{M}0-9@:%_+.~#?&/=()'*]+)?",
     )
     .case_insensitive(true)
     .size_limit(64 << 20)
@@ -136,7 +136,7 @@ pub static URL_NO_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
 /// URL.
 pub static URL_WITH_COMMAS_REGEX: LazyLock<Regex> = LazyLock::new(|| {
     RegexBuilder::new(
-        r"https?://(www\.)?([\p{L}0-9]|[\p{L}0-9][-\p{L}\p{M}0-9@:%._+~#=]{0,254}[\p{L}\p{M}0-9])\.(xn--[a-z0-9-]{1,59}|[a-z]{2,63}|[\p{L}\p{M}]{2,63})(:[0-9]{1,5})?(/[-\p{L}\p{M}0-9@:%_+,.~#?&/=()'*]*)?",
+        r"https?://(www\.)?([\p{L}0-9]|[\p{L}0-9][-\p{L}\p{M}0-9@:%._+~#=]{0,254}[\p{L}\p{M}0-9])\.(xn--[a-z0-9-]{1,59}|[a-z]{2,63}|[\p{L}\p{M}]{2,63})(:[0-9]{1,5})?(/[-\p{L}\p{M}0-9@:%_+,.~#?&/=()'*]*|[?#][-\p{L}\p{M}0-9@:%_+,.~#?&/=()'*]+)?",
     )
     .case_insensitive(true)
     .size_limit(64 << 20)
@@ -1476,6 +1476,20 @@ mod tests {
         );
         let only_b: UrlRegex = regex::Regex::new("https://b[^,]+").unwrap().into();
         assert_eq!(extract_urls(text, Some(&only_b)), ["https://b.com/y"]);
+    }
+
+    /// crawlee#4622.
+    #[test]
+    fn extracts_a_query_or_fragment_right_after_the_host() {
+        let urls = [
+            "https://example.com?q=crawlee&page=2",
+            "https://example.com#section",
+            "https://example.com:8080?q=crawlee",
+        ];
+        let text = urls.join("\n");
+        assert_eq!(extract_urls(&text, None), urls);
+        assert_eq!(extract_urls(&text, Some(&URL_WITH_COMMAS_REGEX.clone().into())), urls);
+        assert_eq!(extract_urls("Have you seen https://example.com? It is great.", None), ["https://example.com"]);
     }
 
     #[test]

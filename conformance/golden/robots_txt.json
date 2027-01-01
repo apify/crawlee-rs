@@ -1325,7 +1325,7 @@
       {
         "url": "https://example.com/search?",
         "ua": "*",
-        "allowed": true
+        "allowed": false
       },
       {
         "url": "https://example.com/search?",
@@ -1355,17 +1355,17 @@
       {
         "url": "https://example.com/search?",
         "ua": "Unknown",
-        "allowed": true
+        "allowed": false
       },
       {
         "url": "https://example.com/search?",
         "ua": "bot1",
-        "allowed": true
+        "allowed": false
       },
       {
         "url": "https://example.com/search?",
         "ua": "",
-        "allowed": true
+        "allowed": false
       }
     ]
   },
@@ -7177,17 +7177,17 @@
       {
         "url": "https://example.com/page",
         "ua": "*",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
         "ua": "GoodBot",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
         "ua": "goodbot/1.0",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
@@ -7202,22 +7202,22 @@
       {
         "url": "https://example.com/page",
         "ua": "BadBot",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
         "ua": "Unknown",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
         "ua": "bot1",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/page",
         "ua": "",
-        "allowed": false
+        "allowed": true
       },
       {
         "url": "https://example.com/caf%C3%A9",
@@ -9575,6 +9575,287 @@
       {
         "url": "https://example.com/search?",
         "ua": "",
+        "allowed": true
+      }
+    ]
+  },
+  {
+    "id": "names-without-a-token",
+    "content": "User-agent: 360Spider/1.0\nUser-agent: GoodBot\nUser-agent: GoodBot\nCrawl-delay: 1\nCrawl-delay: 4\nDisallow: /private/\nDisallow: /page\nUser-agent: *bot extra\nDisallow: /search\nUser-agent: GoodBot\nDisallow: /q\nUser-agent: *\nDisallow: /xzzy",
+    "sitemaps": [],
+    "crawlDelay": {
+      "*": null,
+      "GoodBot": 4,
+      " GoodBot (x)": 4,
+      "360spider/2": 4,
+      "123bot": null,
+      "*bot": null,
+      "/": null
+    },
+    "allowed": [
+      {
+        "url": "https://example.com/private/x",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": "GoodBot",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": " GoodBot (x)",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": "360spider/2",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": "123bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": "*bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/private/x",
+        "ua": "/",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "GoodBot",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": " GoodBot (x)",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "360spider/2",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "123bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "*bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/page",
+        "ua": "/",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "GoodBot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": " GoodBot (x)",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "360spider/2",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "123bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "*bot",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "/",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "GoodBot",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": " GoodBot (x)",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "360spider/2",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "123bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "*bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/q",
+        "ua": "/",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "GoodBot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": " GoodBot (x)",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "360spider/2",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "123bot",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "*bot",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/xzzy",
+        "ua": "/",
+        "allowed": false
+      }
+    ]
+  },
+  {
+    "id": "literal-specials",
+    "content": "User-agent: *\nDisallow: /*?$\nDisallow: /it's\nDisallow: /star%2A\nDisallow: /cash%24\nDisallow: /a$b\nDisallow: /p*$",
+    "sitemaps": [],
+    "crawlDelay": {
+      "*": null
+    },
+    "allowed": [
+      {
+        "url": "https://example.com/page",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/search",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/search?",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/search?#x",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/search?q",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/it's",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/it%27s",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/?it's",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/star*",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/star%2a",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/star",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/cash$",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/cash",
+        "ua": "*",
+        "allowed": true
+      },
+      {
+        "url": "https://example.com/a$b",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/a%24b",
+        "ua": "*",
+        "allowed": false
+      },
+      {
+        "url": "https://example.com/a",
+        "ua": "*",
         "allowed": true
       }
     ]

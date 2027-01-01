@@ -15,11 +15,13 @@ use crawlee_core::KeyValueStore;
 use crawlee_core::Services;
 use crawlee_core::errors::StorageResult;
 use crawlee_core::recoverable_state::{BoxError, RecoverableState, RecoverableStateOptions};
+use crawlee_core::storage::ordered_names::OrderedOwner;
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::crawler::{CrawlerDescription, component_owner};
 use crate::error_tracker::{ErrorTracker, ErrorTrackerOptions};
 
 /// How often the statistics are logged by default (`logIntervalSecs`).
@@ -32,6 +34,8 @@ const DEFAULT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// [`BasicCrawlerBuilder::statistics`](crate::BasicCrawlerBuilder::statistics).
 pub struct Statistics {
     id: String,
+    /// Whom the record is claimed for, when the id comes from the creation order.
+    ordered_owner: Option<OrderedOwner>,
     log_interval: Duration,
     log_message: String,
     persistence_enabled: bool,
@@ -86,7 +90,10 @@ impl Default for Statistics {
     /// Statistics with the next process-wide id: `"0"` for the first one, as in JS.
     fn default() -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Statistics::with_id(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string())
+        let mut statistics =
+            Statistics::with_id(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed).to_string());
+        statistics.ordered_owner = Some(component_owner("Statistics", None));
+        statistics
     }
 }
 
@@ -243,6 +250,7 @@ impl Statistics {
     pub fn with_id(id: impl Into<String>) -> Self {
         Statistics {
             id: id.into(),
+            ordered_owner: None,
             log_interval: DEFAULT_LOG_INTERVAL,
             log_message: "Statistics".to_owned(),
             persistence_enabled: true,
@@ -265,6 +273,15 @@ impl Statistics {
             requests_in_progress: Mutex::default(),
             logger: Mutex::new(None),
         }
+    }
+
+    /// Marks the statistics as built by `crawler` (`markBuiltBy`), which their record is then
+    /// claimed for when the id comes from the creation order.
+    pub(crate) fn built_by(mut self, crawler: &CrawlerDescription) -> Self {
+        if self.ordered_owner.is_some() {
+            self.ordered_owner = Some(component_owner("Statistics", Some(crawler)));
+        }
+        self
     }
 
     /// Starts a run's capture (`startCapturing`): restores the saved record the first time, saves
@@ -293,6 +310,7 @@ impl Statistics {
         let (saving, restoring) = (Arc::downgrade(self), Arc::downgrade(self));
         let mut options = RecoverableStateOptions::new(self.persist_state_key(), || ())
             .persistence_enabled(self.persistence_enabled)
+            .ordered_key_owner(self.ordered_owner.clone())
             .serialize(move |_| saving.upgrade().map_or(Ok(Value::Null), |statistics| statistics.to_record()))
             .deserialize(move |record| {
                 if let Some(statistics) = restoring.upgrade() {

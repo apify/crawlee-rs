@@ -39,11 +39,14 @@ use crawlee_core::storage::backend::{ProcessedRequest, RequestQueueOperationInfo
 use crawlee_core::storage::batched_adds::{
     AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, RequestStream, drain_request_batches,
 };
+use crawlee_core::storage::ordered_names::{OrderedOwner, claim_ordered_name};
 use crawlee_core::{
     KeyValueStore, PacingScope, PacingSignal, Request, RequestLoader, RequestManager, RequestQueue,
     RequestSourceStatus, Services, StorageError, StorageIdentifier, StorageResult,
 };
 use crawlee_utils::{encode_uri_component, registrable_domain};
+
+use crate::crawler::{CrawlerDescription, component_owner};
 
 const STATE_KEY: &str = "CRAWLEE_THROTTLED_DOMAINS";
 /// Requests of held-back domains moved out of the inner manager per fetch, at most.
@@ -192,6 +195,8 @@ struct Shared {
     id: String,
     /// [`ThrottlingOptions::persist_state_key`], or the default.
     persist_state_key: String,
+    /// Whom the id is claimed for, when it comes from the creation order.
+    ordered_owner: Option<OrderedOwner>,
     services: Services,
     /// The wrapped manager, once opened.
     inner_manager: OnceCell<Arc<dyn RequestManager>>,
@@ -256,6 +261,26 @@ impl ThrottlingRequestManager {
         services: &Services,
         factory: InnerFactory,
     ) -> StorageResult<Self> {
+        Self::build(options, services, factory, None)
+    }
+
+    /// [`with_inner_factory`](Self::with_inner_factory) for the manager that `crawler` builds
+    /// (`markBuiltBy`).
+    pub(crate) fn built_by(
+        crawler: &CrawlerDescription,
+        options: ThrottlingOptions,
+        services: &Services,
+        factory: InnerFactory,
+    ) -> StorageResult<Self> {
+        Self::build(options, services, factory, Some(crawler))
+    }
+
+    fn build(
+        options: ThrottlingOptions,
+        services: &Services,
+        factory: InnerFactory,
+        crawler: Option<&CrawlerDescription>,
+    ) -> StorageResult<Self> {
         let mut state = Inner {
             states: IndexMap::new(),
             listed: HashSet::new(),
@@ -287,10 +312,12 @@ impl ThrottlingRequestManager {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = options.id.clone().unwrap_or_else(|| NEXT_ID.fetch_add(1, Ordering::Relaxed).to_string());
         let persist_state_key = options.persist_state_key.clone().unwrap_or_else(|| format!("{STATE_KEY}_{id}"));
+        let ordered_owner = options.id.is_none().then(|| component_owner("ThrottlingRequestManager", crawler));
         Ok(ThrottlingRequestManager(Arc::new(Shared {
             options,
             id,
             persist_state_key,
+            ordered_owner,
             services: services.clone(),
             inner_manager: OnceCell::new(),
             inner_factory: factory,
@@ -349,6 +376,11 @@ impl Shared {
     async fn ensure_ready(&self) -> StorageResult<()> {
         self.ready
             .get_or_try_init(|| async {
+                // The queues of the domains are named by the id as well, not just the record.
+                if let Some(owner) = &self.ordered_owner {
+                    let name = |_: &_| format!("{STATE_KEY}_{}", self.id);
+                    claim_ordered_name(&self.services, &owner.describe(), name).await?;
+                }
                 let store = if self.throttles_every_domain() {
                     let store = self.services.open_key_value_store(&StorageIdentifier::Default).await?;
                     let saved: Vec<String> = store.get_value(&self.persist_state_key).await?.unwrap_or_default();

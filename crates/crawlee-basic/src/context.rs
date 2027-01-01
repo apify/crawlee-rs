@@ -17,6 +17,7 @@ use tokio::sync::Notify;
 use crawlee_core::request::crypto_random_object_id;
 use crawlee_core::storage::backend::StorageIdentifier;
 use crawlee_core::storage::batched_adds::AddRequestsBatchedResult;
+use crawlee_core::storage::ordered_names::{OrderedOwner, claim_ordered_name};
 use crawlee_core::{
     Dataset, KeyValueStore, PacingScope, PacingSignal, Request, RequestManager, Services, StorageRef,
     StorageTransaction,
@@ -51,6 +52,10 @@ pub struct CrawlerShared {
     pub requests_added: Notify,
     /// Key of [`BasicContext::use_state`]: `CRAWLEE_STATE_{id}`.
     pub(crate) state_key: String,
+    /// Whom that key is claimed for, when it comes from the creation order.
+    pub(crate) state_owner: Option<OrderedOwner>,
+    /// Set once the key is claimed.
+    pub(crate) state_claimed: tokio::sync::OnceCell<()>,
     /// Requests being processed right now.
     pub(crate) in_flight: AtomicUsize,
     /// Woken when `in_flight` drops to zero.
@@ -68,6 +73,23 @@ fn hostname_of(url: &str) -> String {
 }
 
 impl CrawlerShared {
+    /// See [`BasicContext::use_state`]. Without an explicit id, the key is claimed first.
+    pub(crate) async fn use_state<T>(
+        &self,
+        default: impl Fn() -> T + Send + Sync + 'static,
+    ) -> anyhow::Result<Arc<crawlee_core::AutoSavedValue<T>>>
+    where
+        T: Serialize + DeserializeOwned + Send + Sync + 'static,
+    {
+        if let Some(owner) = &self.state_owner {
+            let claim = || async {
+                claim_ordered_name(&self.services, &owner.describe(), |_| self.state_key.clone()).await.map(drop)
+            };
+            self.state_claimed.get_or_try_init(claim).await?;
+        }
+        Ok(self.services.auto_saved_value(&self.state_key, default).await?)
+    }
+
     fn warn_once(&self, key: String, message: impl FnOnce() -> String) {
         if self.warned.lock().insert(key) {
             tracing::warn!("{}", message());
@@ -594,7 +616,7 @@ impl BasicContext {
     where
         T: Serialize + DeserializeOwned + Send + Sync + 'static,
     {
-        Ok(self.scope.shared.services.auto_saved_value(&self.scope.shared.state_key, default).await?)
+        self.scope.shared.use_state(default).await
     }
 
     /// See [`CrawlerShared::record_domain_rate_limit`].

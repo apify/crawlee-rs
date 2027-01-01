@@ -1,4 +1,4 @@
-//! robots.txt parsing and matching, a port of the `robots-parser` package (3.1) that Crawlee for
+//! robots.txt parsing and matching, a port of the `robots-parser` package (3.1.3) that Crawlee for
 //! JS uses (`RobotsTxtFile`).
 //!
 //! - **Groups.** A group is the `User-agent` lines before its rules; only an `Allow` or `Disallow`
@@ -6,21 +6,23 @@
 //!   `Crawl-delay` keeps the older grouping, where any other line ends the `User-agent` lines.
 //!   The group of the user agent's product token applies, otherwise the `*` group.
 //! - **Product tokens.** Lowercased, and only the leading letters, `_` and `-`: `MyBot/1.0` and
-//!   `mybot2` are both `mybot`. A name starting with `*` is `*`.
+//!   `mybot2` are both `mybot`. A name that does not start with one (`360Spider`, `*bot`) is kept up
+//!   to its version or first space, and matches only itself.
 //! - **Matching.** The longest matching pattern wins, and `Allow` wins a tie. Patterns support
-//!   `*` wildcards and a trailing `$` anchor. `/robots.txt` itself is always allowed.
+//!   `*` wildcards and a trailing `$` anchor; a `*` or `$` in a URL is literal, and matches `%2A`
+//!   or `%24` of a pattern (RFC 9309, 2.2.3). `/robots.txt` itself is always allowed.
 //! - **Normalization.** Patterns and paths alike: escapes of unreserved characters are decoded
 //!   (`%7E` is `~`), other escapes uppercased, and non-ASCII, controls, space and
-//!   `` "<>\^`{|} `` percent-encoded.
+//!   `` "'<>\^`{|} `` percent-encoded.
 //! - **Other origins.** A URL of another origin (scheme, host or port) is not covered by the file,
 //!   and counts as allowed.
 //! - **Size.** Only the first 2,097,152 UTF-16 units of the file are read.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use url::Url;
 
-use crate::js::{number, trim};
+use crate::js::{is_whitespace, number, trim};
 use crate::url::{EnqueueStrategy, filter_url};
 
 /// How much of a file is read, in UTF-16 units (`contents.substring(0, 2097152)`).
@@ -33,9 +35,12 @@ struct Rule {
     allow: bool,
 }
 
+/// What applies to one user agent.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Group {
-    rules: Vec<Rule>,
+    /// Indexes into [`RobotsTxt::rules`]. The user agents of a group share its rules, as copies
+    /// would take user agents times rules of memory.
+    rules: Vec<usize>,
     crawl_delay: Option<f64>,
 }
 
@@ -45,6 +50,8 @@ pub struct RobotsTxt {
     url: String,
     origin: Option<(String, String, u16)>,
     groups: HashMap<String, Group>,
+    /// The rules of each group of the file.
+    rules: Vec<Vec<Rule>>,
     sitemaps: Vec<String>,
 }
 
@@ -52,15 +59,19 @@ fn origin_of(url: &Url) -> Option<(String, String, u16)> {
     Some((url.scheme().to_owned(), url.host_str()?.to_owned(), url.port_or_known_default()?))
 }
 
-/// The product token of a user agent: lowercased, `*` for one starting with `*`, else its
-/// leading letters, `_` and `-` (possibly none).
+/// The product token of a user agent, lowercased: its leading letters, `_` and `-`. A name that
+/// does not start with one is kept as it is up to its version or first space, so that it matches
+/// only itself, and not another such name or the `*` group.
 fn format_user_agent(user_agent: &str) -> String {
-    let lower = user_agent.to_lowercase();
-    if lower.starts_with('*') {
-        return "*".to_owned();
+    let lower = trim(user_agent).to_lowercase();
+    let name = match lower.find(|c: char| is_whitespace(c) || c == '/') {
+        Some(0) | None => &lower[..],
+        Some(end) => &lower[..end],
+    };
+    match name.find(|c: char| !(c.is_ascii_alphabetic() || c == '_' || c == '-')) {
+        Some(0) | None => name.to_owned(),
+        Some(end) => name[..end].to_owned(),
     }
-    let end = lower.find(|c: char| !(c.is_ascii_alphabetic() || c == '_' || c == '-')).unwrap_or(lower.len());
-    lower[..end].to_owned()
 }
 
 fn is_unreserved(byte: u8) -> bool {
@@ -68,9 +79,9 @@ fn is_unreserved(byte: u8) -> bool {
 }
 
 /// Characters `normaliseEncoding` percent-encodes: non-ASCII, controls, space and
-/// `` "<>\^`{|} ``.
+/// `` "'<>\^`{|} ``.
 fn needs_encoding(byte: u8) -> bool {
-    !byte.is_ascii() || byte <= 0x20 || byte == 0x7f || b"\"<>\\^`{|}".contains(&byte)
+    !byte.is_ascii() || byte <= 0x20 || byte == 0x7f || b"\"'<>\\^`{|}".contains(&byte)
 }
 
 fn upper_hex(byte: u8) -> [u8; 2] {
@@ -116,6 +127,16 @@ fn normalise_encoding(path: &str) -> String {
         }
     }
     out
+}
+
+/// The pattern of a rule, normalized. Only a `$` at its end is special; any other is encoded, as
+/// that of a path is.
+fn rule_pattern(value: &str) -> String {
+    let pattern = normalise_encoding(value);
+    match pattern.strip_suffix('$') {
+        Some(rest) => rest.replace('$', "%24") + "$",
+        None => pattern.replace('$', "%24"),
+    }
 }
 
 /// Whether `pattern` (with `*` and a trailing `$`) matches the start of `path`: the parts between
@@ -166,12 +187,18 @@ impl RobotsTxt {
             url: robots_url.to_owned(),
             origin: parsed.as_ref().and_then(origin_of),
             groups: HashMap::new(),
+            rules: Vec::new(),
             sitemaps: Vec::new(),
         };
 
         // The user agents of the rules, and those of the other directives (`crawl-delay`).
-        let mut user_agents: Vec<String> = Vec::new();
-        let mut other_user_agents: Vec<String> = Vec::new();
+        // Sets, so that repeating a user agent in a group has no effect.
+        let mut user_agents: HashSet<String> = HashSet::new();
+        let mut other_user_agents: HashSet<String> = HashSet::new();
+        // The index of the group's rules, once it has one.
+        let mut group_rules: Option<usize> = None;
+        // The last valid `crawl-delay` of the group, set once at its end.
+        let mut crawl_delay: Option<f64> = None;
         let mut group_ended = true;
         let mut other_group_ended = true;
         let content = parse_limited(content);
@@ -187,29 +214,32 @@ impl RobotsTxt {
                 "user-agent" => {
                     if group_ended {
                         user_agents.clear();
+                        group_rules = None;
                     }
                     if other_group_ended {
-                        other_user_agents.clear();
+                        robots.set_crawl_delay(&mut other_user_agents, &mut crawl_delay);
                     }
                     if !value.is_empty() {
                         let user_agent = format_user_agent(value);
                         robots.groups.entry(user_agent.clone()).or_default();
-                        user_agents.push(user_agent.clone());
-                        other_user_agents.push(user_agent);
+                        user_agents.insert(user_agent.clone());
+                        other_user_agents.insert(user_agent);
                     }
                 }
-                "disallow" | "allow" if !value.is_empty() => {
-                    let pattern = normalise_encoding(value);
-                    for agent in &user_agents {
-                        let group = robots.groups.entry(agent.clone()).or_default();
-                        group.rules.push(Rule { pattern: pattern.clone(), allow: key == "allow" });
-                    }
+                "disallow" | "allow" if !value.is_empty() && !user_agents.is_empty() => {
+                    let index = *group_rules.get_or_insert_with(|| {
+                        let index = robots.rules.len();
+                        robots.rules.push(Vec::new());
+                        for agent in &user_agents {
+                            robots.groups.entry(agent.clone()).or_default().rules.push(index);
+                        }
+                        index
+                    });
+                    robots.rules[index].push(Rule { pattern: rule_pattern(value), allow: key == "allow" });
                 }
                 "crawl-delay" => {
                     if let Some(delay) = number(value).filter(|delay| !delay.is_nan()) {
-                        for agent in &other_user_agents {
-                            robots.groups.entry(agent.clone()).or_default().crawl_delay = Some(delay);
-                        }
+                        crawl_delay = Some(delay);
                     }
                 }
                 "sitemap" if !value.is_empty() => robots.sitemaps.push(value.to_owned()),
@@ -222,7 +252,18 @@ impl RobotsTxt {
             }
             other_group_ended = key != "user-agent";
         }
+        robots.set_crawl_delay(&mut other_user_agents, &mut crawl_delay);
         robots
+    }
+
+    /// Ends a `crawl-delay` group: gives its delay, if any, to its user agents.
+    fn set_crawl_delay(&mut self, user_agents: &mut HashSet<String>, crawl_delay: &mut Option<f64>) {
+        let delay = crawl_delay.take();
+        for agent in user_agents.drain() {
+            if delay.is_some() {
+                self.groups.entry(agent).or_default().crawl_delay = delay;
+            }
+        }
     }
 
     /// A file that allows everything, for a site without robots.txt.
@@ -250,20 +291,22 @@ impl RobotsTxt {
         if origin_of(&parsed) != self.origin {
             return None;
         }
-        // `pathname + search`, where an empty query is no `search`
+        // An empty query keeps its `?`, so that `Disallow: /*?` covers `/a?`.
         let mut path = parsed.path().to_owned();
-        if let Some(query) = parsed.query().filter(|query| !query.is_empty()) {
+        if let Some(query) = parsed.query() {
             path.push('?');
             path.push_str(query);
         }
-        let path = normalise_encoding(&path);
+        // A `*` or `$` of a URL is literal: encoded, it matches what a pattern has for it.
+        let path = normalise_encoding(&path).replace('*', "%2A").replace('$', "%24");
         if path == "/robots.txt" {
             return Some(true);
         }
 
-        let rules = self.group(user_agent).map_or(&[][..], |group| &group.rules);
+        let groups = self.group(user_agent).map_or(&[][..], |group| &group.rules);
+        let rules = groups.iter().flat_map(|&index| &self.rules[index]);
         let mut best: Option<&Rule> = None;
-        for rule in rules.iter().filter(|rule| matches(&rule.pattern, &path)) {
+        for rule in rules.filter(|rule| matches(&rule.pattern, &path)) {
             best = match best {
                 None => Some(rule),
                 Some(current) if rule.pattern.len() > current.pattern.len() => Some(rule),
@@ -396,6 +439,55 @@ Sitemap: https://example.com/sitemap.xml
         assert!(!robots.is_allowed("https://example.com/q%3Fx", "*"));
         assert!(robots.is_allowed("https://example.com/q?x", "*"));
         assert_eq!(normalise_encoding("/caf\u{e9} %7e%2f\"x"), "/caf%C3%A9%20~%2F%22x");
+    }
+
+    /// robots-parser 3.1.3.
+    #[test]
+    fn names_without_a_product_token_match_only_themselves() {
+        let robots = RobotsTxt::parse(
+            "https://example.com/robots.txt",
+            "User-agent: 360Spider/2.0\nDisallow: /a\nUser-agent: *bot\nDisallow: /b\nUser-agent: *\nDisallow: /c",
+        );
+        let blocked = |user_agent: &str| -> Vec<&str> {
+            let paths = ["/a", "/b", "/c"].into_iter();
+            paths.filter(|path| !robots.is_allowed(&format!("https://example.com{path}"), user_agent)).collect()
+        };
+        assert_eq!(blocked("360spider"), ["/a"]);
+        assert_eq!(blocked("*Bot/1"), ["/b"], "not the `*` group");
+        assert_eq!(blocked("123bot"), ["/c"], "not the group of another such name");
+        assert_eq!(format_user_agent("/x"), "/x");
+    }
+
+    /// robots-parser 3.1.3.
+    #[test]
+    fn literal_specials_quotes_and_empty_queries() {
+        let robots = RobotsTxt::parse(
+            "https://example.com/robots.txt",
+            "User-agent: *\nDisallow: /*?$\nDisallow: /it's\nDisallow: /star%2A\nDisallow: /cash%24\nDisallow: /a$b",
+        );
+        for path in ["/page?", "/it's", "/it%27s", "/star*", "/cash$", "/a$b", "/a%24b"] {
+            assert!(!robots.is_allowed(&format!("https://example.com{path}"), "*"), "{path}");
+        }
+        for path in ["/page", "/page?x", "/star", "/cash"] {
+            assert!(robots.is_allowed(&format!("https://example.com{path}"), "*"), "{path}");
+        }
+    }
+
+    /// The user agents of a group share its rules (robots-parser 3.1.3): copies would take
+    /// user agents times rules of memory.
+    #[test]
+    fn a_group_with_many_user_agents_and_rules_is_parsed_once() {
+        let mut content = String::new();
+        for n in 0..20_000 {
+            content += &format!("User-agent: {n}\n");
+        }
+        for n in 0..20_000 {
+            content += &format!("Disallow: /{n}$\nCrawl-delay: {n}\n");
+        }
+        let robots = RobotsTxt::parse("https://example.com/robots.txt", &content);
+        assert_eq!(robots.rules.len(), 1);
+        assert!(!robots.is_allowed("https://example.com/19999", "19999"));
+        assert_eq!(robots.crawl_delay("0"), Some(19_999.0));
     }
 
     #[test]

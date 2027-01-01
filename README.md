@@ -142,7 +142,8 @@ Whoever calls `events.init()` takes over its lifecycle and calls `events.close()
 saves the state once more. Unlike JS, a Rust process has no `beforeExit` hook, so state kept
 outside a crawler, such as a standalone `RequestList`, is saved last by `close()`.
 
-`Migrating` and `Aborting` pause the crawl and save the statistics, and `Migrating` stops the
+`Migrating` and `Aborting` pause the crawl (before its first request, if the event manager replays one
+from before the run) and save the statistics, and `Migrating` stops the
 request queues from handing out requests; the Apify SDK will emit them, and `Exit` with its exit
 options. On `PersistState`, crawlers save their state to the default key-value store, under the
 keys and in the record formats of Crawlee for JS:
@@ -155,10 +156,21 @@ keys and in the record formats of Crawlee for JS:
 | `CRAWLEE_REQUEST_LIST_STATE_{name}`, `CRAWLEE_REQUEST_LIST_REQUESTS_{name}` | Progress and requests of a named `RequestList` |
 | `CRAWLEE_SITEMAP_REQUEST_LOADER_STATE` | Progress of a `SitemapRequestLoader` |
 | `CRAWLEE_THROTTLED_DOMAINS_{id}` | Domains a `ThrottlingRequestManager` discovered |
+| `CRAWLEE_PERSISTENCE_OWNERS` | Who owns each queue and record named by creation order |
 
 The crawler's `{id}` is its `.id(..)`, or its creation index (`0` for the first crawler of the
 process). The statistics, session pool and throttler a crawler creates take its id only when it
 was set explicitly, and number themselves otherwise. Two live crawlers cannot share an id.
+
+The first crawler of a process uses the default request queue, and every later one a queue of its own.
+After a restart or an Actor migration, a crawler with an id gets its queue back even if the program
+now creates its crawlers in a different order, or skips one. A crawler without an id is recognized only
+by its class and route labels. Instead of giving it a queue or a record of another crawler, Crawlee
+fails; crawlers that cannot be told apart get a warning. The same goes for a `Statistics`,
+`SessionPool` or `ThrottlingRequestManager` created without an id. So resuming a crawl on kept storage
+after changing the routes of a crawler without an id fails too: delete the
+`CRAWLEE_PERSISTENCE_OWNERS` record to go on, as the queue and the other records are left intact, or
+give each crawler a stable id from the start.
 
 `RecoverableState` is the building block for all of them, and is public for custom state. Unlike in
 JS, it does not write a record equal to the one it last saved or restored.
