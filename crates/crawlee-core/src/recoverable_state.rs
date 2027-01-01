@@ -535,9 +535,10 @@ impl<T: Send + 'static> RecoverableState<T> {
 
     /// Saves the state now (`persistState`), unless the record would be the one last saved or
     /// restored (or, without a record, the initial state). Before [`initialize`](Self::initialize)
-    /// or [`reset`](Self::reset), there is no state to save yet, as in JS.
+    /// or [`reset`](Self::reset), there is no state to save yet, as in JS. Before `initialize`,
+    /// a state that was not given a store has none to save to either.
     pub async fn persist_state(&self) -> StorageResult<()> {
-        if !self.inner.persistence_enabled || self.inner.value.lock().is_none() {
+        if !self.inner.persistence_enabled || self.inner.value.lock().is_none() || !self.inner.store.initialized() {
             return Ok(());
         }
         // An unclaimed ordered key may still belong to another owner.
@@ -714,6 +715,15 @@ mod tests {
         state.teardown().await;
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
 
+        // The store is opened by `initialize`, unless one was given.
+        state.reset();
+        state.persist_state().await.unwrap();
+        assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 5 }));
+
+        let options = RecoverableStateOptions::new("COUNTER", Counter::default)
+            .persistence_enabled(true)
+            .key_value_store(store.clone());
+        let state = RecoverableState::new(&services, options);
         state.reset();
         state.persist_state().await.unwrap();
         assert_eq!(store.get_value::<Counter>("COUNTER").await.unwrap(), Some(Counter { count: 0 }));
@@ -792,7 +802,7 @@ mod tests {
             matches!(&err, StorageError::StateValidation(invalid) if invalid.persist_state_key == "COUNTER"),
             "{err}"
         );
-        assert!(err.to_string().starts_with("State persisted under key 'COUNTER' failed validation"), "{err}");
+        assert!(err.to_string().starts_with("State persisted under key 'COUNTER' failed schema validation"), "{err}");
 
         // Left running on the default state, saving it like any other.
         assert_eq!(state.current_value().count, 0);
