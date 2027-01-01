@@ -24,7 +24,9 @@ http3 = ["impit/http3"]
 async-trait = "0.1"
 bytes = "1"
 crawlee-http-client = { path = "../../crates/crawlee-http-client", default-features = false }
-http = "1"
+# Below 1.6, whose `HeaderValue::from_str`, which impit makes its headers with, refuses values that
+# are not ASCII: a cookie such as `a=é` would fail the request.
+http = ">=1, <1.6"
 impit = { git = "https://github.com/apify/impit.git", rev = "de686e2df9f15c155df87856933e1defd40b455c" }
 parking_lot = "0.12"
 rand = "0.9"

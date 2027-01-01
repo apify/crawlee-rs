@@ -29,6 +29,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 use bytes::Bytes;
 use http::Method;
+use http::header::{COOKIE, HeaderMap, HeaderValue};
 use impit::errors::ImpitError;
 use impit::fingerprint::database as fingerprints;
 use impit::fingerprint::{BrowserFingerprint, KeyExchangeGroup};
@@ -427,8 +428,35 @@ struct ImpitResponseBody(reqwest::Response);
 #[async_trait]
 impl BodyStream for ImpitResponseBody {
     async fn next_chunk(&mut self) -> Result<Option<Bytes>, HttpClientError> {
-        self.0.chunk().await.map_err(|err| HttpClientError::Other(err.to_string()))
+        self.0.chunk().await.map_err(|err| HttpClientError::Other(error_chain(&err)))
     }
+}
+
+/// The message of an error and those of its sources: reqwest's own message leaves out the cause.
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut message = err.to_string();
+    let mut source = err.source();
+    while let Some(cause) = source {
+        message.push_str(&format!(": {cause}"));
+        source = cause.source();
+    }
+    message
+}
+
+/// The headers as impit takes them: as text (UTF-8, or else Latin-1), and only the first value of
+/// each name, so repeated ones are joined, as fetch's `Headers` joins them.
+fn header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
+    let text = |value: &HeaderValue| {
+        let bytes = value.as_bytes();
+        std::str::from_utf8(bytes).map_or_else(|_| bytes.iter().copied().map(char::from).collect(), str::to_owned)
+    };
+    headers
+        .keys()
+        .map(|name| {
+            let values: Vec<String> = headers.get_all(name).iter().map(text).collect();
+            (name.as_str().to_owned(), values.join(if name == COOKIE { "; " } else { ", " }))
+        })
+        .collect()
 }
 
 #[async_trait]
@@ -443,11 +471,7 @@ impl Transport for ImpitTransport {
         let client = self.client(options)?;
         let via_proxy = options.proxy_url.is_some();
 
-        let headers: Vec<(String, String)> = request
-            .headers
-            .iter()
-            .filter_map(|(name, value)| Some((name.as_str().to_owned(), value.to_str().ok()?.to_owned())))
-            .collect();
+        let headers = header_pairs(&request.headers);
         // A deadline is enforced by `RedirectingClient` around the whole exchange, so impit's own
         // 30 s default must not cut it short. Without one, the default stays, as in JS.
         let timeout = options.has_deadline.then_some(None);
