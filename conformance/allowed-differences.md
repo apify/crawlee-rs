@@ -120,6 +120,9 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | A pause while a run starts | `crawler.pause()` between the call of `run()` and its first task logs `Cannot pause a crawler that is not running.`, though `crawler.running` is true | The pause is lost and the crawl goes on | The run starts paused, until `resume()` |
 | `Request` instances given to `addRequests` | The instance is spread into options, which leaves out what it keeps in `userData.__crawlee` | With `maxCrawlDepth`, an instance past the limit is added. With a `label` of the call, the instance loses its `crawlDepth`, `skipNavigation`, `sessionId` and `maxRetries`. A transform that changes its URL leaves it the `uniqueKey` of the old one, so it is deduplicated as the wrong page | The depth is checked, the request keeps its options, and a computed unique key follows the URL |
 | Expected processing time of domain queues | `ThrottlingRequestManager.setExpectedRequestProcessingTime` remembers the time for a manager opened later, but passes it only to a lazily opened inner one | The queue of a domain discovered during the crawl locks its requests for the default time, however long the handler may take | Every queue opened later gets the time |
+| `.find('A B')` and `.has('A B')` (cheerio) | The whole selector has to match below the context: with `<div><ul><li>`, `$('ul').find('div li')` finds nothing | jQuery and browsers match the selector in the whole document and keep the descendants of the context | As jQuery: finds the `li` |
+| Entries of a broken sitemap | When the XML or gzip data of a sitemap is broken, the entries read before the error but not yet handed on are lost: of 1,000 entries before a bare `&`, 828 arrive | How many pages are lost depends on the size of a stream buffer | Every entry before the error is kept, and then the error is reported |
+| An invalid URL of a sitemap | `Sitemap.load(['https://a.com/sitemap.xml', 'bad'])`, or a sitemap index with one relative `<loc>`, throws away every URL found | One bad address hides all the sitemaps that can be read | It is skipped with a warning |
 
 ## API and design differences
 
@@ -132,7 +135,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | `DOMParser.cleanup` | `cleanup(parsed)` releases what `parse` allocated, after the request handler | `DomParser` has no `cleanup`: the parsed page is dropped with the context, after the request handler, and its `Drop` releases what it holds | `Drop` is how a Rust value releases its resources |
 | XML declarations | htmlparser2's `xmlMode` keeps every `<!…>` declaration as a directive node, which `html()` writes back | `<!DOCTYPE …>` is the document type node; the other declarations (`<!ELEMENT …>`, `<!ENTITY …>`) are dropped | `scraper`'s tree, which the selectors and `html()` work on, has no node for them; they are rare outside DTDs, which crawlers do not read |
 | Spelling of serialized markup | `.html()` writes characters outside ASCII, and `"` in text, as entities (`&#xe9;`, `&quot;`), and an empty XML element as `<e/>` | `html()` and `inner_html()` write the characters as they are, a no-break space as `&nbsp;`, and `<e></e>`, as browsers do for HTML | The markup means the same; html5ever's serializer writes it in the form of the HTML standard |
-| HTML API | cheerio `$` (jQuery API); `querySelectorAll` / `querySelectorOne` return Cheerio objects | `Document` / `Selection` / `Element` facade over `scraper`, used through `with_html`; `query_selector_all` / `query_selector_one` hand the matches to a closure. Selectors are css-select's (`:contains()`, `:icontains()` and its aliases such as `:checked` or `:header`) with cheerio-select's positional pseudo-classes (`:first`, `:eq()`, `:even`, …), and `Selection` has cheerio's traversal (`find`, `filter`, `not`, `is`, `has`, `parent(s)`, `closest`, `children`, `siblings`, `next(All)`, `prev(All)`, `eq`), with its result order (golden file `dom_traversal`). Methods that take an optional selector take an `Option<&str>` | No jQuery in Rust; parsing runs off the async threads |
+| HTML API | cheerio `$` (jQuery API); `querySelectorAll` / `querySelectorOne` return Cheerio objects | `Document` / `Selection` / `Element` facade over `scraper`, used through `with_html`; `query_selector_all` / `query_selector_one` hand the matches to a closure. Selectors are css-select's (`:contains()`, `:icontains()`, `[a!=b]` and its aliases such as `:checked` or `:header`) with cheerio-select's positional pseudo-classes (`:first`, `:eq()`, `:even`, …), also in `:not()` and in the selectors of the traversal methods, and `.find()` takes relative ones (`> li`). `Selection` has cheerio's traversal (`find`, `filter`, `not`, `is`, `has`, `parent(s)`, `closest`, `children`, `siblings`, `next(All)`, `prev(All)`, `eq`), with its result order (golden file `dom_traversal`). Methods that take an optional selector take an `Option<&str>` | No jQuery in Rust; parsing runs off the async threads |
 | Default `userData` of added requests | `addRequests`/`enqueueLinks` give a source the call's `userData` when it has none (`??=`): a URL string or plain options without `userData` get it, a `Request` (whose `userData` is always set) keeps its own, even an empty one | A request gets the call's `user_data` when its `user_data` is empty or holds only its label, which is then set in it | Sources are converted to `Request`s through `Into<Request>`, so a URL string or plain options cannot be told from a `Request` built without user data or with only a label |
 | Label and strategy of added requests | The call's `label` replaces that of a `Request` instance, but not the `label` of plain options. The call's `enqueueStrategy` replaces that of plain options, but not that of an instance | A label given to `Request::builder` (`RequestOptions::label`) is kept, one set otherwise is replaced; a request's own `enqueue_strategy` is always kept | `Request::builder` makes what is either plain options or an instance in JS. What was set on the request itself wins over a default for the whole call |
 | `requestManagerOpener` of `ThrottlingRequestManager` | Opens the request manager of each throttled domain | No such option: the domains have request queues opened through the `Services` given to the manager | The storage backend of the `Services` decides where the queues live |
@@ -186,6 +189,9 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Charset labels | iconv-lite decodes a label as the encoding it names (in a `<meta charset>`, a header charset, or `suggestResponseEncoding`): `latin1`, `iso-8859-1` and `binary` as ISO-8859-1, so the bytes 0x80–0x9F become control characters; `ascii` and `us-ascii` as ASCII, every byte above 0x7F becoming U+FFFD; `iso-8859-9` as ISO-8859-9; `tis-620` and `iso-8859-11` as TIS-620. A byte order mark does not change the encoding: a `windows-1252` page that starts with a UTF-8 BOM begins with `ï»¿` | Labels are resolved with the WHATWG Encoding Standard (`encoding_rs`), as browsers do: `latin1`, `iso-8859-1`, `ascii` and `us-ascii` are windows-1252, `iso-8859-9` windows-1254, `tis-620` and `iso-8859-11` windows-874; `binary`, which WHATWG does not know, is read as `latin1`. A label WHATWG does not know is resolved as iconv-lite resolves it (`Charset::for_label`: the DOS, Mac and other single-byte code pages, UTF-32, CESU-8, UTF-7 and UTF-7-IMAP, from tables generated from iconv-lite). A BOM decides the encoding over the label, as in browsers | Follows browsers: a page labeled `latin1` with a `€` or `“` shows them in a browser, and a crawler should read what the browser shows. JS decodes these labels through iconv-lite on purpose, so this is not listed as a JS bug |
 | Request handler timeouts | `requestHandlerTimeoutSecs` rejects the handler's promise, but the handler runs on in the background until its next `tryCancel()` checkpoint, which the context's methods call | The handler's future is dropped when its timeout fires, so it stops at the `.await` it was suspended at; a task it spawned runs on | A future is cancelled by dropping it, and runs only while it is polled |
 | `AutoscaledPool`, `Snapshotter`, `SystemStatus` | Exported, but marked `@internal`: the crawler's task loop, the holder of the load signals, and their evaluation | No public counterparts: the task loop is the crawler's own, the load signals are the `ConcurrencySystem`'s (`ConcurrencyOptions::load_signals`), and `ConcurrencySystem::current_status` gives what `SystemStatus` does | Internal in JS v4; `ConcurrencySystem` and `LoadSignal` are the public API in both |
+| Regular expressions as URL patterns | A `RegExp` | `UrlPattern::regex` and `UrlRegex::new` take the source of a `RegExp` without the `u` flag, with its flags in front (`(?i)`). Refused with an error: a quantifier on an empty group or a look-around (`(?=x)*`), a reference to a group that does not exist, and an escape that JS reads as the letter itself (`\p`, `\A`). A character above U+FFFF is one character, not two | Compiled to `fancy_regex`, which has neither; in JS, such an escape is mostly a mistake |
+| Selectors that are refused | `:not()` takes a selector that starts with a combinator (`li:not(> a)`), whose result depends on the method | An error. `:is()` ignores such a selector, and a positional pseudo-class, which is an error in JS | The `selectors` crate has relative selectors in `:has()` only, as CSS does |
+| Times without an offset | `Date.parse` reads `2024-05-01T10:20:30` (a `lastmod` or `Retry-After`) in the time zone of the process | It is read as UTC. Every other form is read as `Date.parse` of V8 reads it | The result does not depend on the machine |
 
 ## Extras
 
@@ -197,22 +203,39 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
 | `SpillingRequestQueueBackend` | A request queue that stays in memory until a condition holds, then moves to another backend | The Apify SDK for Rust builds on it to skip the API calls of short runs |
 | Exact 64-bit JSON integers | JSON integers beyond 2^53 are kept exact up to the 64-bit range (`u64` and `i64`); JS's `JSON.parse` reads every number as a double and rounds them. Larger ones are rounded as in JS | serde_json reads integers as integers and Rust types hold 64-bit ones exactly, so 64-bit IDs and counters keep their value; rounding them would need a custom number type |
 | Requests that `fetch` refuses | URLs with credentials (`http://user:password@host/`, sent as basic authentication; also as the target of a redirect), the methods `TRACE` and `CONNECT` (not with `crawlee-impit`), and header values with characters outside Latin-1 (as UTF-8) are sent. In JS, `new Request()` and `new Headers()` throw for them, and the request fails after its retries | The refusal protects web pages from each other, which a crawler does not need |
+| Lenient sitemap parsing | Reads sitemaps that sax refuses: an unclosed root or several ones, text outside of it, attributes without quotes, `--` in a comment, a body sent as `application/gzip` that is not compressed | More pages are found |
+| Lenient selectors and globs | Selectors css-select refuses are accepted: `*\|li`, an unclosed `[a` or `:is(`. So are globs minimatch refuses for their size: over 65,536 characters or 256 extglobs | The limits guard against globs of strangers, and a crawler's are its own |
 
 ## Behavior differences not yet covered by golden cases
 
-- **Parsing malformed HTML (DOM queries).**
-  - `with_html` parses with html5ever, which follows the HTML5 spec like browsers and parse5.
-    `CheerioCrawler` parses with htmlparser2, which does not follow the spec. Their trees differ
-    on malformed markup, and `<template>` contents are not part of the scraper DOM.
-  - Streaming link extraction (`enqueue_links`) matches htmlparser2 on every golden case. The
-    contents of `<noscript>`, `<iframe>`, `<noembed>` and `<noframes>`, which html5ever reads as
-    raw text and htmlparser2 as markup, are scanned again for links, and the first `<base>` of
+- **Parsing HTML (DOM queries).** `with_html` parses with html5ever, which follows the HTML
+  standard like browsers and parse5. `CheerioCrawler` parses with htmlparser2, which does not.
+  - **Tables.** A `<tr>` right in a `<table>` gets a `<tbody>` around it, as in browsers. The
+    selector `table > tr` of a `CheerioCrawler` finds nothing: write `table > tbody > tr`, or
+    `table tr`.
+  - **SVG.** Attributes keep their case (`viewBox`), which htmlparser2 lowercases.
+  - **Text.** The first line break of a `<textarea>` is dropped and its entities are decoded, and
+    CR LF is read as LF.
+  - **Raw text.** The content of an `<iframe>`, `<noembed>` or `<noframes>` is text, and markup in
+    htmlparser2. That of a `<noscript>` is markup in both.
+  - **Malformed markup.** The trees differ.
+  - **Streaming link extraction** (`enqueue_links`) matches htmlparser2 on every golden case. The
+    contents of `<noscript>`, `<iframe>`, `<noembed>` and `<noframes>`, which are raw text to
+    the streaming parser and markup to htmlparser2, are scanned again for links, and the first `<base>` of
     the document applies wherever it is, as `$('base').attr('href')` reads it. Markup the
     streaming parser cannot place is parsed by a guess rather than refused, as htmlparser2 does
     not refuse it either. A selector the streaming parser does not support is matched on the DOM.
 - **Public Suffix List version.** Domains are computed with the `psl` crate's built-in list and
   `tldts`'s default ICANN-only mode is emulated. The two list snapshots can differ for newly added
   suffixes.
+- **Rare inputs.**
+  - Sitemaps: a declaration other than the document type (`<!a>`), and zero bytes after the gzip
+    data, are reported as an error, after the entries before them. sax and zlib skip them.
+  - A leading U+FEFF of an `href` is dropped by the streaming link extraction.
+  - A glob with several large numeric ranges in extglobs can take seconds to compile.
+  - A number beyond the range of a double (`1e400`) is a parse error in JSON, and `Infinity` in JS.
+  - The extended unique key uppercases only the ASCII letters of a method.
+  - UTF-16 without a byte order mark is read as little-endian, where iconv-lite guesses the order.
 
 ## Differences to fix
 

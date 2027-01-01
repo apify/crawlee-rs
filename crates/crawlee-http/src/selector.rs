@@ -5,9 +5,12 @@
 //! The engine is the `selectors` crate `scraper` is built on, with a `SelectorImpl` of its own
 //! for these pseudo-classes, matching `scraper`'s elements.
 
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fmt;
 
 use cssparser::{CowRcStr, ParseError, Parser as CssParser, SourceLocation, ToCss};
+use ego_tree::NodeId;
 use scraper::ElementRef;
 use scraper::selector::{CssLocalName, CssString};
 use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
@@ -59,6 +62,17 @@ pub enum PseudoClass {
     Alias(&'static str, Box<SelectorList<Cheerio>>),
     /// `:hover`, `:active` and `:visited`, which never match in a parsed document.
     Never(&'static str),
+    /// A `:has()` inside of another one, which the `selectors` crate does not parse.
+    Has(Vec<Relative>),
+}
+
+/// One selector of a `:has()`, relative to the element it is tested on, which `:scope` stands for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Relative {
+    css: String,
+    selector: SelectorList<Cheerio>,
+    /// Whether it starts with `+` or `~`, and so is about the siblings after the element.
+    siblings: bool,
 }
 
 impl parser::NonTSPseudoClass for PseudoClass {
@@ -87,6 +101,10 @@ impl ToCss for PseudoClass {
                 dest.write_char(')')
             }
             PseudoClass::Alias(name, _) | PseudoClass::Never(name) => write!(dest, ":{name}"),
+            PseudoClass::Has(relative) => {
+                let parts: Vec<&str> = relative.iter().map(|part| part.css.as_str()).collect();
+                write!(dest, ":has({})", parts.join(","))
+            }
         }
     }
 }
@@ -121,7 +139,11 @@ const ALIASES: &[(&str, &str)] = &[
     ("text", "input:is(:not([type]), [type=''], [type=text])"),
 ];
 
-struct Parser;
+struct Parser {
+    /// Whether `:has()` is parsed here, as [`PseudoClass::Has`], and not by the `selectors` crate,
+    /// which matches it faster but refuses one inside of another.
+    nested_has: bool,
+}
 
 impl<'i> parser::Parser<'i> for Parser {
     type Impl = Cheerio;
@@ -132,7 +154,11 @@ impl<'i> parser::Parser<'i> for Parser {
     }
 
     fn parse_has(&self) -> bool {
-        true
+        !self.nested_has
+    }
+
+    fn is_is_alias(&self, name: &str) -> bool {
+        name.eq_ignore_ascii_case("matches")
     }
 
     fn parse_non_ts_pseudo_class(
@@ -159,6 +185,15 @@ impl<'i> parser::Parser<'i> for Parser {
         _after_part: bool,
     ) -> Result<PseudoClass, ParseError<'i, Self::Error>> {
         let lower = name.to_ascii_lowercase();
+        if lower == "has" && self.nested_has {
+            let start = parser.position();
+            while parser.next_including_whitespace().is_ok() {}
+            let parts = split_top_level(parser.slice_from(start), ',');
+            return match parts.into_iter().map(|part| parse_relative(part.trim())).collect() {
+                Ok(relative) => Ok(PseudoClass::Has(relative)),
+                Err(_) => Err(parser.new_custom_error(SelectorParseErrorKind::InvalidState)),
+            };
+        }
         if lower != "contains" && lower != "icontains" {
             return Err(parser.new_custom_error(SelectorParseErrorKind::UnsupportedPseudoClassOrElement(name)));
         }
@@ -182,9 +217,81 @@ pub struct Selector {
 }
 
 fn parse(css: &str) -> Result<SelectorList<Cheerio>, String> {
+    let css = standard_attributes(css);
+    parse_with(&Parser { nested_has: false }, &css).or_else(|err| match css.matches("has(").count() {
+        0 | 1 => Err(err),
+        _ => parse_with(&Parser { nested_has: true }, &css).map_err(|_| err),
+    })
+}
+
+fn parse_with(parser: &Parser, css: &str) -> Result<SelectorList<Cheerio>, String> {
     let mut input = cssparser::ParserInput::new(css);
-    let mut parser = CssParser::new(&mut input);
-    SelectorList::parse(&Parser, &mut parser, ParseRelative::No).map_err(|err| format!("{:?}", err.kind))
+    let mut input = CssParser::new(&mut input);
+    SelectorList::parse(parser, &mut input, ParseRelative::No).map_err(|err| format!("{:?}", err.kind))
+}
+
+/// One selector of a `:has()` with others inside.
+fn parse_relative(css: &str) -> Result<Relative, String> {
+    let selector = parse_with(&Parser { nested_has: true }, &format!(":scope {css}"))?;
+    Ok(Relative { css: css.to_owned(), selector, siblings: css.starts_with(['+', '~']) })
+}
+
+/// The attribute selectors css-select takes beyond CSS, in standard CSS: an unquoted value that is
+/// no identifier (`[colspan=2]`), and `[name!=value]`, which is `:not([name=value])`. With an empty
+/// value, only an element with the attribute matches the latter.
+fn standard_attributes(css: &str) -> Cow<'_, str> {
+    if !css.contains('=') {
+        return Cow::Borrowed(css);
+    }
+    let mut out = String::with_capacity(css.len() + 8);
+    let mut rest = css;
+    while let Some(open) = find_unquoted(rest, '[') {
+        let Some(close) = find_unquoted(&rest[open + 1..], ']') else { break };
+        let attribute = &rest[open + 1..][..close];
+        let before = &css[..css.len() - rest.len() + open];
+        // The text of `:contains()` is no selector, also without quotes.
+        let is_text = before.rfind("contains(").is_some_and(|start| !before[start..].contains(')'));
+        out.push_str(&rest[..open]);
+        rest = &rest[open + close + 2..];
+        let Some((name, value)) = attribute.split_once('=').filter(|_| !is_text) else {
+            out.push_str(&format!("[{attribute}]"));
+            continue;
+        };
+        let value = value.trim_start();
+        let end = value.find(char::is_whitespace).unwrap_or(value.len());
+        let value = match value[..end].contains(['"', '\'', '\\']) || value.is_empty() {
+            true => Cow::Borrowed(value),
+            false => Cow::Owned(format!("\"{}\"{}", &value[..end], &value[end..])),
+        };
+        match name.strip_suffix('!') {
+            Some(name) if matches!(value.trim_end(), "\"\"" | "''") => {
+                out.push_str(&format!("[{name}]:not([{name}={value}])"));
+            }
+            Some(name) => out.push_str(&format!(":not([{name}={value}])")),
+            None => out.push_str(&format!("[{name}={value}]")),
+        }
+    }
+    out.push_str(rest);
+    Cow::Owned(out)
+}
+
+/// Where `wanted` first is in `css`, outside of strings and escapes.
+fn find_unquoted(css: &str, wanted: char) -> Option<usize> {
+    let mut quote = None;
+    let mut chars = css.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match (quote, c) {
+            (_, '\\') => {
+                chars.next();
+            }
+            (Some(q), _) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, _) if c == wanted => return Some(i),
+            (None, '"' | '\'') => quote = Some(c),
+            _ => {}
+        }
+    }
+    None
 }
 
 impl Selector {
@@ -332,6 +439,20 @@ impl selectors::Element for El<'_> {
             PseudoClass::IContains(text) => self.text().to_lowercase().contains(text.as_str()),
             PseudoClass::Alias(_, list) => context.nest(|context| matching::matches_selector_list(list, self, context)),
             PseudoClass::Never(_) => false,
+            PseudoClass::Has(relative) => relative.iter().any(|part| {
+                let matches = |node: ego_tree::NodeRef<'_, scraper::Node>,
+                               context: &mut MatchingContext<'_, Cheerio>| {
+                    ElementRef::wrap(node)
+                        .is_some_and(|element| matching::matches_selector_list(&part.selector, &El(element), context))
+                };
+                context.nest_for_scope(Some(self.opaque()), |context| {
+                    if part.siblings {
+                        self.0.next_siblings().any(|node| node.descendants().any(|node| matches(node, context)))
+                    } else {
+                        self.0.descendants().skip(1).any(|node| matches(node, context))
+                    }
+                })
+            }),
         }
     }
 
@@ -389,7 +510,7 @@ impl selectors::Element for El<'_> {
 /// The positional pseudo-classes of cheerio-select (`:first`, `:eq(1)`, …), which select by
 /// position among the elements matched so far, in document order, rather than in the document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Position {
+enum Position<'a> {
     First,
     Last,
     /// `:eq(n)` and `:nth(n)`; a negative `n` counts from the end.
@@ -398,25 +519,35 @@ enum Position {
     Lt(i64),
     Even,
     Odd,
+    /// `:eq()`, `:nth()`, `:gt()` or `:lt()` without a number.
+    Nowhere,
+    /// `:not()` with a selector that has one of the others.
+    Not(&'a str),
 }
 
-impl Position {
+impl Position<'_> {
     /// The elements of `elems` (in document order) at this position (`filterByPosition`, with
     /// the limit of `getLimit`).
-    fn apply<T: Copy>(self, elems: &[T]) -> Vec<T> {
-        match self {
+    fn apply<'a>(self, elems: &[ElementRef<'a>]) -> Result<Vec<ElementRef<'a>>, String> {
+        // The index of `n`, which counts from the end when it is negative.
+        let from_end = |n: i64| if n < 0 { elems.len() as i64 + n } else { n };
+        Ok(match self {
             Position::First => elems.iter().take(1).copied().collect(),
             Position::Last => elems.last().copied().into_iter().collect(),
-            Position::Eq(n) => {
-                let index = if n < 0 { elems.len() as i64 + n } else { n };
-                usize::try_from(index).ok().and_then(|index| elems.get(index)).copied().into_iter().collect()
-            }
-            Position::Gt(n) => elems.iter().skip(usize::try_from(n + 1).unwrap_or(0)).copied().collect(),
+            // cheerio-select does not reach the first element from the end.
+            Position::Eq(n) if n.unsigned_abs() >= elems.len() as u64 => Vec::new(),
+            Position::Eq(n) => vec![elems[from_end(n) as usize]],
+            Position::Gt(n) => elems.iter().skip(from_end(n + 1).max(0) as usize).copied().collect(),
             Position::Lt(n) if n >= 0 => elems.iter().take(n as usize).copied().collect(),
             Position::Lt(_) => elems.to_vec(),
             Position::Even => elems.iter().step_by(2).copied().collect(),
             Position::Odd => elems.iter().skip(1).step_by(2).copied().collect(),
-        }
+            Position::Nowhere => Vec::new(),
+            Position::Not(css) => {
+                let excluded = filtered(elems, css)?;
+                elems.iter().copied().filter(|el| !excluded.contains(&el.id())).collect()
+            }
+        })
     }
 }
 
@@ -437,12 +568,12 @@ fn split_top_level(css: &str, separator: char) -> Vec<&str> {
             (None, '\\') => {
                 chars.next();
             }
-            (None, '(' | '[') => depth += 1,
-            (None, ')' | ']') => depth -= 1,
             (None, _) if c == separator && depth == 0 => {
                 parts.push(&css[start..i]);
                 start = i + c.len_utf8();
             }
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
             _ => {}
         }
     }
@@ -452,7 +583,7 @@ fn split_top_level(css: &str, separator: char) -> Vec<&str> {
 
 /// The first top-level positional pseudo-class of `css`: the selector before it, the position and
 /// the selector after it.
-fn split_positional(css: &str) -> Option<(&str, Position, &str)> {
+fn split_positional(css: &str) -> Option<(&str, Position<'_>, &str)> {
     let bytes = css.as_bytes();
     let (mut depth, mut quote) = (0i32, None::<u8>);
     let mut i = 0;
@@ -473,7 +604,7 @@ fn split_positional(css: &str) -> Option<(&str, Position, &str)> {
                     .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
                     .map_or(css.len(), |end| i + 1 + end);
                 let name = css[i + 1..name_end].to_ascii_lowercase();
-                let argument = || -> Option<(i64, usize)> {
+                let argument = || -> Option<(Option<i64>, usize)> {
                     let rest = &css[name_end..];
                     let inner = rest.strip_prefix('(')?;
                     let close = inner.find(')')?;
@@ -484,16 +615,26 @@ fn split_positional(css: &str) -> Option<(&str, Position, &str)> {
                         .take_while(|(j, c)| c.is_ascii_digit() || (*j == 0 && matches!(c, '-' | '+')))
                         .map(|(_, c)| c)
                         .collect();
-                    Some((digits.parse().unwrap_or(i64::MIN), name_end + 1 + close + 1))
+                    Some((digits.parse().ok(), name_end + 1 + close + 1))
+                };
+                let numbered = |position: fn(i64) -> Position<'static>| {
+                    argument().map(|(n, end)| (n.map_or(Position::Nowhere, position), end))
                 };
                 let found = match name.as_str() {
                     "first" => Some((Position::First, name_end)),
                     "last" => Some((Position::Last, name_end)),
                     "even" => Some((Position::Even, name_end)),
                     "odd" => Some((Position::Odd, name_end)),
-                    "eq" | "nth" => argument().map(|(n, end)| (Position::Eq(n), end)),
-                    "gt" => argument().map(|(n, end)| (Position::Gt(n), end)),
-                    "lt" => argument().map(|(n, end)| (Position::Lt(n), end)),
+                    "eq" | "nth" => numbered(Position::Eq),
+                    "gt" => numbered(Position::Gt),
+                    "lt" => numbered(Position::Lt),
+                    "not" => css[name_end..].strip_prefix('(').and_then(|arguments| {
+                        let inner = split_top_level(arguments, ')')[0];
+                        let positional =
+                            split_top_level(inner, ',').into_iter().any(|part| split_positional(part).is_some());
+                        (positional && inner.len() < arguments.len())
+                            .then(|| (Position::Not(inner), name_end + inner.len() + 2))
+                    }),
                     _ => None,
                 };
                 if let Some((position, end)) = found {
@@ -507,9 +648,17 @@ fn split_positional(css: &str) -> Option<(&str, Position, &str)> {
     None
 }
 
-/// Whether `css` has a top-level positional pseudo-class.
-pub(crate) fn has_positional(css: &str) -> bool {
-    split_top_level(css, ',').into_iter().any(|part| split_positional(part).is_some())
+/// Whether a part of `css` has a top-level positional pseudo-class or starts with a combinator:
+/// only the functions below take such a selector, and not [`Selector::parse`].
+pub(crate) fn is_extended(css: &str) -> bool {
+    css.contains([':', '>', '+', '~'])
+        && split_top_level(css, ',')
+            .into_iter()
+            .any(|part| starts_with_combinator(part) || split_positional(part).is_some())
+}
+
+fn starts_with_combinator(css: &str) -> bool {
+    css.trim_start().starts_with(['>', '+', '~'])
 }
 
 /// How a selector applies to the elements found so far.
@@ -571,7 +720,7 @@ pub(crate) fn document_order(elements: Vec<ElementRef<'_>>) -> Vec<ElementRef<'_
     if elements.len() == 1 {
         return elements;
     }
-    let wanted: std::collections::HashSet<_> = elements.iter().map(|el| el.id()).collect();
+    let wanted: HashSet<_> = elements.iter().map(|el| el.id()).collect();
     first.tree().root().descendants().filter(|node| wanted.contains(&node.id())).filter_map(ElementRef::wrap).collect()
 }
 
@@ -644,7 +793,7 @@ fn select_positional<'a>(context: Context<'a>, relation: Relation, css: &str) ->
         let before = if ends_open { format!("{before}*") } else { before.to_owned() };
         select_plain(&context, relation, &before)?
     };
-    let result = position.apply(&elems);
+    let result = position.apply(&elems)?;
     if result.is_empty() || after.trim().is_empty() {
         return Ok(result);
     }
@@ -652,23 +801,26 @@ fn select_positional<'a>(context: Context<'a>, relation: Relation, css: &str) ->
     select_positional(Context::Elements(result), relation, after)
 }
 
-/// Selects with cheerio's semantics: the elements `css` finds under `scope` (the document, or
-/// the descendants of elements), positional pseudo-classes included, each once, in document
-/// order.
-fn select_group<'a>(context: Context<'a>, relation: Relation, css: &str) -> Result<Vec<ElementRef<'a>>, String> {
+/// What `select` finds for each part of the group `css`, each element once, in document order.
+fn select_group<'a>(
+    css: &str,
+    select: impl Fn(&str) -> Result<Vec<ElementRef<'a>>, String>,
+) -> Result<Vec<ElementRef<'a>>, String> {
     let parts = split_top_level(css, ',');
     if parts.len() == 1 {
-        return select_positional(context, relation, css);
+        return select(css);
     }
     let mut found = Vec::new();
     for part in parts {
-        let context = match &context {
-            Context::Document(root) => Context::Document(*root),
-            Context::Elements(elements) => Context::Elements(elements.clone()),
-        };
-        found.extend(select_positional(context, relation, part)?);
+        found.extend(select(part)?);
     }
     Ok(document_order(found))
+}
+
+/// A selector that starts with a combinator where no element precedes it finds nothing.
+fn select_nothing<'a>(css: &str) -> Result<Vec<ElementRef<'a>>, String> {
+    let (_, css) = leading_relation(css, Relation::Same);
+    select_positional(Context::Elements(Vec::new()), Relation::Same, css)
 }
 
 /// The elements of the document `root` matching `css`, positional pseudo-classes included.
@@ -676,18 +828,63 @@ pub(crate) fn select_document<'a>(
     root: ego_tree::NodeRef<'a, scraper::Node>,
     css: &str,
 ) -> Result<Vec<ElementRef<'a>>, String> {
-    select_group(Context::Document(root), Relation::Descendant, css)
+    select_group(css, |part| match starts_with_combinator(part) {
+        true => select_nothing(part),
+        false => select_positional(Context::Document(root), Relation::Descendant, part),
+    })
 }
 
 /// The descendants of `elements` matching `css`, positional pseudo-classes included (`.find()`).
+/// A leading `>`, `+` or `~` stands for their children or the siblings after them.
 pub(crate) fn select_descendants<'a>(elements: Vec<ElementRef<'a>>, css: &str) -> Result<Vec<ElementRef<'a>>, String> {
-    select_group(Context::Elements(elements), Relation::Descendant, css)
+    select_group(css, |part| {
+        let (relation, part) = leading_relation(part, Relation::Descendant);
+        if relation == Relation::Descendant && split_positional(part).is_some_and(|(before, ..)| before.is_empty()) {
+            // `:first` alone selects among the children, as in cheerio-select.
+            let children = elements.iter().flat_map(|el| el.children()).filter_map(ElementRef::wrap).collect();
+            return select_positional(Context::Elements(children), Relation::Same, part);
+        }
+        select_positional(Context::Elements(elements.clone()), relation, part)
+    })
 }
 
 /// The elements of `elements` matching `css`, positional pseudo-classes included, in their
 /// order (`.filter()`).
 pub(crate) fn filter_elements<'a>(elements: Vec<ElementRef<'a>>, css: &str) -> Result<Vec<ElementRef<'a>>, String> {
-    let kept: std::collections::HashSet<_> =
-        select_group(Context::Elements(elements.clone()), Relation::Same, css)?.iter().map(|el| el.id()).collect();
+    if let [part] = split_top_level(css, ',')[..] {
+        return filter_part(&elements, part);
+    }
+    let kept = filtered(&elements, css)?;
     Ok(elements.into_iter().filter(|el| kept.contains(&el.id())).collect())
+}
+
+/// The ids of the elements of `elements` matching `css` (`filterParsed` of cheerio-select).
+fn filtered(elements: &[ElementRef<'_>], css: &str) -> Result<HashSet<NodeId>, String> {
+    let mut kept = HashSet::new();
+    for part in split_top_level(css, ',') {
+        kept.extend(filter_part(elements, part)?.iter().map(|el| el.id()));
+    }
+    Ok(kept)
+}
+
+/// The elements of `elements` matching one selector of a group.
+fn filter_part<'a>(elements: &[ElementRef<'a>], css: &str) -> Result<Vec<ElementRef<'a>>, String> {
+    let css = css.trim();
+    if starts_with_combinator(css) {
+        return select_nothing(css);
+    }
+    if split_positional(css).is_none() {
+        let selector = Selector::parse(css)?;
+        return Ok(elements.iter().copied().filter(|el| selector.matches(*el, None)).collect());
+    }
+    match elements.first() {
+        // A selector of several compounds is matched in the whole document.
+        Some(first) if !split_first_compound(css).1.is_empty() => {
+            let ids: HashSet<_> = elements.iter().map(|el| el.id()).collect();
+            let mut found = select_document(first.tree().root(), css)?;
+            found.retain(|el| ids.contains(&el.id()));
+            Ok(found)
+        }
+        _ => select_positional(Context::Elements(elements.to_vec()), Relation::Same, css),
+    }
 }

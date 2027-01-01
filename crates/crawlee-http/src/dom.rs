@@ -82,7 +82,7 @@ impl DomParser for ScraperParser {
             // The first `<base>`, as cheerio's `$('base').attr('href')`.
             .select_first("base")?
             .and_then(|el| el.attr("href"))
-            .and_then(|href| base_url.join(href.trim()).ok())
+            .and_then(|href| base_url.join(href).ok())
             .unwrap_or_else(|| base_url.clone());
         Ok(parsed
             .select(selector)?
@@ -324,6 +324,9 @@ mod tests {
             ScraperParser.extract_links(&parsed, "a", &page).unwrap().into_iter().map(String::from).collect()
         };
         assert_eq!(links(r#"<base href="/other/"><a href="x">x</a>"#), ["https://a.dev/other/x"]);
+        // `new URL` strips spaces and control characters only.
+        assert_eq!(links("<base href=' /b/\u{a0}'><a href=x>x</a>"), ["https://a.dev/b/x"]);
+        assert_eq!(links("<base href='\u{a0}/b/'><a href=x>x</a>"), ["https://a.dev/dir/%C2%A0/b/x"]);
         assert_eq!(links(r#"<base target="_top"><base href="/other/"><a href="x">x</a>"#), ["https://a.dev/dir/x"]);
     }
 }
