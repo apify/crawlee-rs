@@ -968,6 +968,7 @@ impl Statistics {
         self.error_tracker_retry.reset();
         *self.times.lock() = Times::default();
         self.restored.store(false, Ordering::Release);
+        self.requests_in_progress.lock().clear();
         if let Some(extension) = &self.extension {
             extension.reset();
         }
@@ -1325,6 +1326,15 @@ mod tests {
         stats.restore(record);
         let state = stats.state();
         assert_eq!((state.requests_succeeded, state.requests_failed, state.requests_retries), (0, 0, 0));
+    }
+
+    #[test]
+    fn a_reset_forgets_the_requests_in_progress() {
+        let statistics = Statistics::new();
+        statistics.record_request_start("a");
+        statistics.reset();
+        statistics.record_request_success("a", 0);
+        assert_eq!(statistics.state().requests_succeeded, 0);
     }
 
     #[test]

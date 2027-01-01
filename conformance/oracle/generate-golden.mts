@@ -10,11 +10,13 @@
 
 import { writeFileSync } from 'node:fs';
 import { createRequire, register } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const root = process.env.CRAWLEE_JS_DIR;
-if (!root) throw new Error('Set CRAWLEE_JS_DIR to a checkout of apify/crawlee with dependencies installed.');
+if (!process.env.CRAWLEE_JS_DIR) {
+    throw new Error('Set CRAWLEE_JS_DIR to a checkout of apify/crawlee with dependencies installed.');
+}
+const root = resolve(process.env.CRAWLEE_JS_DIR);
 
 register(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), 'ts-resolve.mjs')).href);
 

@@ -34,7 +34,7 @@ pub fn normalize_url(url: &str, keep_fragment: bool) -> Option<String> {
         return None;
     }
 
-    let parsed = Url::parse(url.trim()).ok()?;
+    let parsed = Url::parse(crate::js::trim(url)).ok()?;
 
     let mut params: Vec<(String, String)> = parsed
         .query_pairs()
@@ -134,9 +134,9 @@ impl std::fmt::Display for EnqueueStrategy {
 /// default options: only the ICANN section of the Public Suffix List is considered (so
 /// `foo.github.io` resolves to `github.io`), and IP addresses have no registrable domain.
 pub fn registrable_domain(hostname: &str) -> Option<String> {
-    let hostname = strip_trailing_dot(hostname).to_ascii_lowercase();
+    let hostname = hostname.trim_end_matches('.').to_ascii_lowercase();
 
-    if hostname.is_empty() || is_ip_address(&hostname) {
+    if is_ip_address(&hostname) || !is_valid_hostname(&hostname) {
         return None;
     }
 
@@ -179,6 +179,22 @@ fn icann_suffix_len(hostname: &str) -> Option<usize> {
 fn is_ip_address(hostname: &str) -> bool {
     let bare = hostname.trim_start_matches('[').trim_end_matches(']');
     bare.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// `isValidHostname` of `tldts` for a lowercase hostname, which has a domain only when it is valid:
+/// labels of up to 63 letters, digits, `-` and `_`, without a `-` at their ends. A last label that
+/// is a number makes it an IPv4 address, and not a valid one.
+fn is_valid_hostname(hostname: &str) -> bool {
+    let valid_label = |label: &str| {
+        (1..=63).contains(&label.len())
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || !b.is_ascii())
+    };
+    let last = hostname.rsplit('.').next().unwrap_or_default();
+    let is_number = last.bytes().all(|b| b.is_ascii_digit())
+        || last.strip_prefix("0x").is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    hostname.len() <= 255 && !is_number && hostname.strip_prefix('.').unwrap_or(hostname).split('.').all(valid_label)
 }
 
 fn strip_trailing_dot(hostname: &str) -> &str {
@@ -352,5 +368,24 @@ mod tests {
         assert!(check(EnqueueStrategy::SameDomain, "http://localhost:3001/a", "https://localhost:3000/s.xml"));
         assert!(!check(EnqueueStrategy::SameDomain, "http://10.0.0.6/a", "http://10.0.0.5/s.xml"));
         assert!(!check(EnqueueStrategy::SameOrigin, "https://10.0.0.5/b", "http://10.0.0.5/"));
+    }
+
+    /// `String.prototype.trim` of JavaScript strips U+FEFF and keeps U+0085.
+    #[test]
+    fn normalize_url_trims_as_javascript_does() {
+        assert_eq!(normalize_url("\u{feff}https://a.test/x\u{feff}", false).as_deref(), Some("https://a.test/x"));
+        assert_eq!(normalize_url("https://a.test/x\u{85}", false).as_deref(), Some("https://a.test/x%C2%85"));
+    }
+
+    /// The results of `getDomain` of tldts for hostnames it finds invalid.
+    #[test]
+    fn invalid_hostnames_have_no_registrable_domain() {
+        let long = format!("{}.com", "a".repeat(64));
+        for hostname in ["-a.com", "www.-a.com", "a-.com", "a~b.com", "a'b.com", "a..com", "a.123", "a b.com", &long] {
+            assert_eq!(registrable_domain(hostname), None, "{hostname}");
+        }
+        for hostname in ["a_b.com", "_a.com", "a--b.com", "a.com...", "\u{e1}.com"] {
+            assert!(registrable_domain(hostname).is_some(), "{hostname}");
+        }
     }
 }

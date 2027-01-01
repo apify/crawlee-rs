@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use crawlee_basic::SessionPoolOptions;
 use crawlee_core::Services;
-use crawlee_http::{EnqueueLinksOptions, HtmlContext, HtmlCrawler, HttpContext, HttpCrawler};
+use crawlee_http::{EnqueueLinksOptions, HtmlContext, HtmlCrawler, HttpContext, HttpCrawler, HttpCrawlerOptions};
 
 #[derive(Clone, Default)]
 struct Hits(Arc<parking_lot::Mutex<BTreeMap<String, usize>>>);
@@ -172,8 +172,11 @@ async fn serve() -> (SocketAddr, Hits) {
         .route(
             "/echo",
             axum::routing::any(|method: axum::http::Method, headers: HeaderMap| async move {
-                let cookies: Vec<&str> =
-                    headers.get_all(header::COOKIE).iter().filter_map(|value| value.to_str().ok()).collect();
+                let cookies: Vec<_> = headers
+                    .get_all(header::COOKIE)
+                    .iter()
+                    .map(|value| String::from_utf8_lossy(value.as_bytes()).into_owned())
+                    .collect();
                 let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()).map(str::to_owned);
                 axum::Json(json!({ "method": method.as_str(), "contentLength": length, "cookies": cookies }))
             }),
@@ -352,7 +355,7 @@ async fn request_bodies_and_cookie_headers_as_in_js() {
     };
     let cookies = crawlee_core::Request::builder(format!("{echo}?cookies"))
         .label("cookies")
-        .headers([("Cookie".to_owned(), "a=1; b=2".to_owned()), ("cookie".to_owned(), "b=3; c=4".to_owned())])
+        .headers([("Cookie".to_owned(), "a=1; b=2".to_owned()), ("cookie".to_owned(), "b=3; c=é".to_owned())])
         .build()
         .unwrap();
     crawler.run([request("delete", "DELETE", Some("x")), request("post", "POST", None), cookies]).await.unwrap();
@@ -362,7 +365,7 @@ async fn request_bodies_and_cookie_headers_as_in_js() {
     // POST gets an empty body, as in JS; reqwest (and impit, the JS default client, built on it)
     // sends an empty body without a `Content-Length`.
     assert_eq!(seen["post"]["method"], "POST");
-    assert_eq!(seen["cookies"]["cookies"], json!(["b=2; c=4; a=1"]));
+    assert_eq!(seen["cookies"]["cookies"], json!(["b=2; c=é; a=1"]));
 }
 
 #[tokio::test]
@@ -570,6 +573,37 @@ async fn the_charset_of_a_decoded_page_is_the_one_of_js() {
     );
 }
 
+/// A forced or suggested encoding is reported by its label, unless the body was transcoded.
+#[tokio::test]
+async fn the_reported_charset_is_the_forced_or_suggested_one() {
+    let (addr, _hits) = serve().await;
+    let charset = |label: &str| Some(crawlee_http::charset::Charset::for_label(label).unwrap());
+    let forced = |label| HttpCrawlerOptions { force_response_encoding: charset(label), ..Default::default() };
+    let suggested = |label| HttpCrawlerOptions { suggest_response_encoding: charset(label), ..Default::default() };
+    for (options, path, expected) in [
+        (forced("utf-8"), "/czech-header", "utf-8"),
+        (forced("latin1"), "/latin1.json", "latin1"),
+        (forced("windows-1250"), "/latin1.json", "utf8"),
+        (suggested("utf-8"), "/api/items", "utf-8"),
+        (suggested("utf-16le"), "/latin1.json", "latin1"),
+        (suggested("windows-1250"), "/api/items", "utf8"),
+        (HttpCrawlerOptions::default(), "/api/items", "utf8"),
+    ] {
+        let crawler = HttpCrawler::builder_with_options(options)
+            .services(Services::in_memory())
+            .max_request_retries(0)
+            .request_handler(|ctx: HttpContext| async move {
+                ctx.push_data(&json!({ "charset": ctx.content_type().charset })).await?;
+                Ok(())
+            })
+            .build()
+            .unwrap();
+        crawler.run([format!("http://{addr}{path}")]).await.unwrap();
+        let items = crawler.get_data::<Value>(Default::default()).await.unwrap().items;
+        assert_eq!(items, [json!({ "charset": expected })], "{path}");
+    }
+}
+
 #[tokio::test]
 async fn a_blocked_page_is_retried_even_when_a_redirect_left_the_enqueue_strategy() {
     // As in JS, the enqueue strategy is checked last, after the blocked-page check: a block is
@@ -673,6 +707,30 @@ async fn error_snapshots_save_the_failed_page() {
     let record = store.get_record(key).await.unwrap().unwrap();
     assert_eq!(record.content_type.as_deref(), Some("text/html"));
     assert!(String::from_utf8_lossy(&record.value).contains("<title>A</title>"));
+}
+
+/// The body of an `HtmlContext` is text for every type, so a page of any type is saved.
+#[tokio::test]
+async fn the_html_crawler_saves_snapshots_of_other_types() {
+    use crawlee_basic::Statistics;
+    use crawlee_core::StorageIdentifier;
+
+    let (addr, _hits) = serve().await;
+    let services = Services::in_memory();
+    let crawler = HtmlCrawler::builder()
+        .services(services.clone())
+        .statistics(Arc::new(Statistics::with_id("json-snapshots").with_save_error_snapshots(true)))
+        .max_request_retries(0)
+        .request_handler(|_ctx: HtmlContext| async move { anyhow::bail!("No items") })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/api/items")]).await.unwrap();
+
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let keys = store.keys(Some("ERROR_SNAPSHOT_")).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    let record = store.get_record(&keys[0]).await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&record.value).contains("\"total\":2"));
 }
 
 /// `FileDownload`: the handler reads the body as it streams; no status fails the request; a

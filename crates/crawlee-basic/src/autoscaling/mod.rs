@@ -288,6 +288,14 @@ impl State {
     fn over_max_tasks_per_minute(&self, limit: Option<u64>) -> bool {
         limit.is_some_and(|limit| self.tasks_per_minute.iter().sum::<u64>() >= limit)
     }
+
+    /// Counts a task as started, whatever the capacity.
+    fn register_task_start(&mut self) {
+        self.current += 1;
+        if let Some(this_second) = self.tasks_per_minute.front_mut() {
+            *this_second += 1;
+        }
+    }
 }
 
 /// The concurrency "governor" a crawler books its tasks against (`IConcurrencySystem`): a
@@ -362,6 +370,9 @@ pub struct ConcurrencySystem {
     signals: Vec<Arc<dyn LoadSignal>>,
     status: SystemStatus,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Held while the system starts or stops, so that a second start waits for the first one and a
+    /// stop for the startup, which it then undoes.
+    lifecycle: tokio::sync::Mutex<()>,
     running: AtomicBool,
     /// Capacity was asked for while the system was not running, and said so (`#warnIfNotRunning`).
     warned_not_running: AtomicBool,
@@ -409,6 +420,7 @@ impl ConcurrencySystem {
             signals,
             status,
             tasks: Mutex::new(Vec::new()),
+            lifecycle: tokio::sync::Mutex::new(()),
             running: AtomicBool::new(false),
             warned_not_running: AtomicBool::new(false),
         })
@@ -461,11 +473,13 @@ impl ConcurrencySystem {
         self.running.load(Ordering::Acquire)
     }
 
-    /// Starts the load signals and the autoscaling. Does nothing when already running. A signal
+    /// Starts the load signals and the autoscaling. Does nothing when already running, and waits
+    /// for a start in progress. A signal
     /// that fails to start fails it, with the signals started before it stopped again, so that a
     /// later call can retry (as in JS).
     pub async fn start(self: &Arc<Self>, services: &Services) -> anyhow::Result<()> {
-        if self.running.swap(true, Ordering::AcqRel) {
+        let _lifecycle = self.lifecycle.lock().await;
+        if self.is_running() {
             return Ok(());
         }
         {
@@ -481,7 +495,6 @@ impl ConcurrencySystem {
                 for signal in &self.signals[..started] {
                     signal.stop().await;
                 }
-                self.running.store(false, Ordering::Release);
                 return Err(anyhow::anyhow!("Load signal '{}' failed to start: {err}", signal.name()));
             }
         }
@@ -512,10 +525,15 @@ impl ConcurrencySystem {
                 }
             }));
         }
+        // Last, as the signals collect by now.
+        self.running.store(true, Ordering::Release);
         Ok(())
     }
 
+    /// Stops the load signals and the autoscaling, once a start in progress is done. Does nothing
+    /// when not running.
     pub async fn stop(&self) {
+        let _lifecycle = self.lifecycle.lock().await;
         if !self.running.swap(false, Ordering::AcqRel) {
             return;
         }
@@ -531,7 +549,10 @@ impl ConcurrencySystem {
     /// in the [current status](Self::current_status) (or fewer than `min` are running).
     pub fn has_capacity_for_task(&self) -> bool {
         self.warn_if_not_running();
-        let state = self.state.lock();
+        self.has_capacity(&self.state.lock())
+    }
+
+    fn has_capacity(&self, state: &State) -> bool {
         if state.current >= state.desired {
             return false;
         }
@@ -555,26 +576,17 @@ impl ConcurrencySystem {
         );
     }
 
-    /// [`has_capacity_for_task`](Self::has_capacity_for_task), and the per-minute limit is not reached.
-    pub(crate) fn can_start_task(&self) -> bool {
-        self.has_capacity_for_task() && !self.state.lock().over_max_tasks_per_minute(self.options.max_tasks_per_minute)
-    }
-
-    /// Counts a task as started, whatever the capacity. Pair it with
-    /// [`register_task_end`](Self::register_task_end).
-    pub(crate) fn register_task_start(&self) {
-        let mut state = self.state.lock();
-        state.current += 1;
-        if let Some(this_second) = state.tasks_per_minute.front_mut() {
-            *this_second += 1;
-        }
-    }
-
-    /// Registers a task start if there is capacity for it ([`has_capacity_for_task`](Self::has_capacity_for_task)) and the per-minute limit is not reached.
+    /// Registers a task start if there is capacity for it
+    /// ([`has_capacity_for_task`](Self::has_capacity_for_task)) and the per-minute limit is not
+    /// reached. Checked and registered at once, so that crawlers that share the system do not pass
+    /// its limits together.
     pub fn try_register_task_start(&self) -> bool {
-        let can_start = self.can_start_task();
+        self.warn_if_not_running();
+        let mut state = self.state.lock();
+        let can_start =
+            self.has_capacity(&state) && !state.over_max_tasks_per_minute(self.options.max_tasks_per_minute);
         if can_start {
-            self.register_task_start();
+            state.register_task_start();
         }
         can_start
     }
@@ -722,7 +734,7 @@ mod tests {
     fn an_overloaded_signal_holds_back_tasks_and_scales_down() {
         let switch = Arc::new(Switch::default());
         let system = system(ConcurrencyOptions { desired_concurrency: Some(10), ..Default::default() }, &switch);
-        system.register_task_start();
+        system.state.lock().register_task_start();
         assert!(system.has_capacity_for_task());
         switch.overloaded.store(true, Ordering::SeqCst);
 
@@ -809,12 +821,12 @@ mod tests {
 
         // Idle but only 8 of 10 in use (less than 90 %): no change.
         for _ in 0..8 {
-            system.register_task_start();
+            system.state.lock().register_task_start();
         }
         system.autoscale();
         assert_eq!(system.desired_concurrency(), 10);
 
-        system.register_task_start();
+        system.state.lock().register_task_start();
         system.autoscale();
         assert_eq!(system.desired_concurrency(), 11, "ceil(10 * 0.05) = 1");
 
@@ -825,6 +837,112 @@ mod tests {
             system.autoscale();
         }
         assert_eq!(system.desired_concurrency(), 1, "never below min");
+    }
+
+    /// A signal that takes a second to start, and knows whether it runs.
+    #[derive(Default)]
+    struct SlowStart {
+        starts: std::sync::atomic::AtomicUsize,
+        running: AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl LoadSignal for SlowStart {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn overloaded_ratio(&self) -> f64 {
+            0.5
+        }
+        async fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.running.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        async fn stop(&self) {
+            self.running.store(false, Ordering::SeqCst);
+        }
+        fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
+            Vec::new()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_starts_wait_for_a_single_startup() {
+        let signal = Arc::new(SlowStart::default());
+        let system = Arc::new(system_with(ConcurrencyOptions::default(), vec![signal.clone()]));
+        let services = Services::in_memory();
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!system.is_running(), "its signal is still starting");
+            system.start(&services).await.unwrap();
+            assert!(system.is_running() && signal.running.load(Ordering::SeqCst));
+        };
+        let (first, ()) = tokio::join!(system.start(&services), second);
+        first.unwrap();
+        assert_eq!(signal.starts.load(Ordering::SeqCst), 1);
+        system.stop().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stopping_while_starting_still_stops_everything() {
+        let signal = Arc::new(SlowStart::default());
+        let system = Arc::new(system_with(ConcurrencyOptions::default(), vec![signal.clone()]));
+        let services = Services::in_memory();
+        let stop = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            system.stop().await;
+        };
+        let (started, ()) = tokio::join!(system.start(&services), stop);
+        started.unwrap();
+        assert!(!system.is_running());
+        assert!(!signal.running.load(Ordering::SeqCst));
+        assert!(system.tasks.lock().is_empty());
+    }
+
+    /// A signal that is slow to sample, so that the threads asking for a task wait for each other.
+    struct SlowSample;
+
+    #[async_trait::async_trait]
+    impl LoadSignal for SlowSample {
+        fn name(&self) -> &str {
+            "slow"
+        }
+        fn overloaded_ratio(&self) -> f64 {
+            0.5
+        }
+        async fn start(&self, _: &LoadSignalStartContext<'_>) -> Result<(), BoxError> {
+            Ok(())
+        }
+        async fn stop(&self) {}
+        fn sample(&self, _: Option<Duration>) -> Vec<LoadSnapshot> {
+            std::thread::sleep(Duration::from_millis(10));
+            Vec::new()
+        }
+    }
+
+    /// Crawlers on several threads that share a system do not pass its limit together.
+    #[test]
+    fn a_task_is_checked_and_booked_at_once() {
+        let options = ConcurrencyOptions {
+            min_concurrency: 1,
+            max_concurrency: 2,
+            desired_concurrency: Some(2),
+            ..Default::default()
+        };
+        let system = system_with(options, vec![Arc::new(SlowSample)]);
+        assert!(system.try_register_task_start());
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    barrier.wait();
+                    system.try_register_task_start();
+                });
+            }
+        });
+        assert_eq!(system.current_concurrency(), 2);
     }
 
     #[test]

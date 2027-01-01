@@ -292,8 +292,8 @@ The goal was to keep Crawlee v4's architecture and change it only where Rust nee
 `conformance/oracle` runs Crawlee for JS **from its sources** as an oracle and writes golden files
 to `conformance/golden`. `crates/crawlee/tests/golden.rs` replays all of them against the Rust code.
 
-- **Currently all 755 checks match**, and all 1,630 glob cases, with an empty allow-list. The
-  cases cover:
+- **All but seven of the 755 checks match**, and all 1,630 glob cases. The seven are probable bugs
+  of Crawlee for JS. The cases cover:
   - `normalizeUrl` and unique keys;
   - request ids;
   - the `Request` JSON, including `userData.__crawlee`;

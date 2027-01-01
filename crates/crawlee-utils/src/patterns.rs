@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use fancy_regex::Regex;
 
+use crate::js;
 use crate::minimatch::Minimatch;
 
 /// A URL pattern: a glob or a regular expression.
@@ -13,8 +14,9 @@ use crate::minimatch::Minimatch;
 /// `{1..3}` expand, extglobs and classes work, a leading `!` negates, and wildcards do not match a
 /// leading `.` of a segment.
 ///
-/// Regular expressions take the syntax of a JS `RegExp`, look-around and backreferences included
-/// (`fancy-regex`, which leaves patterns without them to the `regex` crate).
+/// [`UrlPattern::regex`] takes the syntax of a JS `RegExp`, look-around and backreferences included,
+/// and matches what it matches in JS. A compiled `fancy_regex::Regex` or `regex::Regex` is taken
+/// as it is.
 #[derive(Clone, Debug)]
 pub enum UrlPattern {
     Glob(String),
@@ -28,8 +30,9 @@ impl UrlPattern {
         UrlPattern::Glob(pattern.into())
     }
 
+    /// `new RegExp(pattern)` of JS, with its flags in front of it: `(?i)` for `i`.
     pub fn regex(pattern: &str) -> Result<Self, fancy_regex::Error> {
-        Ok(UrlPattern::Regex(Regex::new(pattern)?))
+        Ok(UrlPattern::Regex(js::parse_regex(pattern)?))
     }
 }
 
@@ -75,7 +78,7 @@ impl UrlMatcher {
     pub fn compile(pattern: &UrlPattern) -> Result<Self, PatternError> {
         match pattern {
             UrlPattern::Glob(glob) => {
-                let trimmed = glob.trim();
+                let trimmed = js::trim(glob);
                 if trimmed.is_empty() {
                     return Err(PatternError::EmptyGlob(glob.clone()));
                 }
@@ -110,7 +113,7 @@ impl UrlFilter {
         let compile = |patterns: &[UrlPattern]| {
             patterns
                 .iter()
-                .filter(|pattern| !matches!(pattern, UrlPattern::Glob(glob) if glob.trim().is_empty()))
+                .filter(|pattern| !matches!(pattern, UrlPattern::Glob(glob) if js::trim(glob).is_empty()))
                 .map(UrlMatcher::compile)
                 .collect::<Result<Vec<_>, _>>()
         };
@@ -171,5 +174,50 @@ mod tests {
         let filter = UrlFilter::new(&["  ".into()], &[]).unwrap();
         assert!(filter.is_allowed("https://any.dev/"), "no include filter is left");
         assert!(UrlMatcher::compile(&"  ".into()).is_err());
+    }
+
+    /// The results of `new RegExp(pattern).test(url)` in Node.
+    #[test]
+    fn regexes_are_javascript_regexes() {
+        for (pattern, url, expected) in [
+            (r"^https://e\.com/\d+$", "https://e.com/\u{661}", false),
+            (r"\w+$", "https://e.com/\u{e9}", false),
+            (r"\be", "https://\u{e9}e.com/", true),
+            (r"/a[^]*b", "https://e.com/a/x\nb", true),
+            (r"a[]", "https://e.com/a", false),
+            (r"[[]x", "https://e.com/[x", true),
+            (r"[a&&b]", "https://e.com/&", true),
+            (r"[\d-x]", "https://x.test/-", true),
+            (r"^[\W\d]$", "-", true),
+            (r"^[^\W\d]$", "-", false),
+            (r"\cA", "https://e.com/\u{1}", true),
+            (r"/p/{id}", "https://e.com/p/{id}", true),
+            (r"a{,3}", "aaa", false),
+            (r"/a{2}$", "https://e.com/aa", true),
+            (r"\ud83d\ude00", "https://e.com/\u{1f600}", true),
+            (r"(?<y>\d{4})/\k<y>", "https://e.com/2024/2024", true),
+            (r"(?i)/(a)\1\1$", "https://e.com/aAa", true),
+            (r"^(?:(a)|b)\1$", "b", true),
+            (r"^(?:(?<x>a)|b)\k<x>$", "ba", false),
+            (r"(?i)/BLOG/", "https://e.com/blog/", true),
+            (r"(?s)a.b", "a\nb", true),
+        ] {
+            let filter = UrlFilter::new(&[UrlPattern::regex(pattern).unwrap()], &[]).unwrap();
+            assert_eq!(filter.is_allowed(url), expected, "{pattern} on {url}");
+        }
+        for (pattern, message) in
+            [(r"\p{L}", r"\p"), (r"\Ahttps", r"\A"), ("[z-a]", "range"), ("(?x) a", "(?x"), ("[a", "class")]
+        {
+            let error = UrlPattern::regex(pattern).unwrap_err().to_string();
+            assert!(error.contains(message), "{pattern}: {error}");
+        }
+    }
+
+    #[test]
+    fn globs_are_trimmed_as_javascript_trims() {
+        let include = [UrlPattern::glob("\u{feff}https://a.test/*\u{feff}"), UrlPattern::glob("\u{feff}")];
+        let filter = UrlFilter::new(&include, &[]).unwrap();
+        assert!(filter.is_allowed("https://a.test/x"));
+        assert!(!filter.is_allowed("https://b.test/x"));
     }
 }

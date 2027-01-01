@@ -29,7 +29,9 @@ pub enum LinkExtractionError {
 
 /// Checks whether `selector` can be used with [`extract_links`].
 pub fn is_streaming_selector(selector: &str) -> bool {
-    selector.parse::<Selector>().is_ok()
+    // `lol_html` would match these on every element with the attribute, and CSS matches none.
+    const EMPTY_AFFIXES: [&str; 6] = ["^=\"\"", "^=''", "$=\"\"", "$=''", "*=\"\"", "*=''"];
+    !EMPTY_AFFIXES.iter().any(|affix| selector.contains(affix)) && selector.parse::<Selector>().is_ok()
 }
 
 /// Extracts the `href` of every element matching `selector` and resolves it to an absolute URL.
@@ -50,7 +52,7 @@ pub fn extract_links(html: &[u8], selector: &str, base_url: &Url) -> Result<Vec<
     let base_url = collected
         .base
         .flatten()
-        .and_then(|base| base_url.join(decode_attribute_value(&base).trim()).ok())
+        .and_then(|base| base_url.join(&decode_attribute_value(&base)).ok())
         .unwrap_or_else(|| base_url.clone());
 
     Ok(collected
@@ -167,7 +169,9 @@ pub fn extract_charset_from_html_bytes(bytes: &[u8]) -> Option<String> {
 
     static META_CHARSET: OnceLock<regex::bytes::Regex> = OnceLock::new();
     let regex = META_CHARSET.get_or_init(|| {
-        regex::bytes::Regex::new(r#"(?i-u)<meta[^>]+\bcharset\s*=\s*["']?\s*([^"'\s;>]+)"#).expect("valid regex")
+        // JavaScript reads the bytes as Latin-1, in which 0xA0 is whitespace.
+        regex::bytes::Regex::new(r#"(?i-u)<meta[^>]+\bcharset[\s\xA0]*=[\s\xA0]*["']?[\s\xA0]*([^"'\s\xA0;>]+)"#)
+            .expect("valid regex")
     });
 
     let prescan = &bytes[..bytes.len().min(1024)];
@@ -263,6 +267,23 @@ mod tests {
             .as_deref(),
             Some("ISO-8859-2")
         );
+        assert_eq!(extract_charset_from_html_bytes(b"<meta charset=\xA0utf-8\xA0x>").as_deref(), Some("utf-8"));
         assert_eq!(extract_charset_from_html_bytes(b"<html>"), None);
+    }
+
+    /// `new URL` strips spaces and control characters only: a no-break space is part of the URL.
+    #[test]
+    fn a_base_keeps_a_no_break_space() {
+        assert_eq!(links("<base href=\"/b/\u{a0}\"><a href=x>", "https://a.test/"), ["https://a.test/b/x"]);
+        assert_eq!(links("<base href=\"\u{a0}/b/\"><a href=x>", "https://a.test/"), ["https://a.test/%C2%A0/b/x"]);
+    }
+
+    /// CSS matches `[href^=""]` on no element, and `lol_html` on every one with the attribute.
+    #[test]
+    fn empty_affix_selectors_do_not_stream() {
+        for selector in [r#"a[href^=""]"#, "[href$='']", r#"a, a[href*=""]"#] {
+            assert!(!is_streaming_selector(selector), "{selector}");
+        }
+        assert!(is_streaming_selector(r#"a[href=""], a[href^="/"]"#));
     }
 }

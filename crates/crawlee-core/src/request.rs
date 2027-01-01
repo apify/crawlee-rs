@@ -121,6 +121,25 @@ pub struct Request {
     pub handled_at: Option<String>,
     /// What a stored request held in `errorMessages` and `headers` that is not a string.
     stored: StoredValues,
+    /// What [`RequestOptions::build`] was given and the other fields do not tell.
+    built_with: BuiltWith,
+}
+
+/// The options a request was built with that its fields do not tell, so that it can be added as JS
+/// adds the options themselves. They are not stored with the request.
+#[derive(Clone, Copy, Debug, Default)]
+struct BuiltWith {
+    /// [`RequestOptions::label`], rather than a label in the user data or set later.
+    label: bool,
+    keep_url_fragment: bool,
+    use_extended_unique_key: bool,
+}
+
+/// Requests are equal by their fields, however they were built.
+impl PartialEq for BuiltWith {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
 }
 
 /// The `errorMessages` and `headers` of a stored request, as they were stored, when they hold
@@ -175,6 +194,7 @@ impl Request {
             loaded_url: None,
             handled_at: None,
             stored: StoredValues::default(),
+            built_with: BuiltWith::default(),
         }
     }
 
@@ -189,6 +209,13 @@ impl Request {
 
     pub fn set_label(&mut self, label: impl Into<String>) {
         self.user_data.insert("label".to_owned(), Value::String(label.into()));
+    }
+
+    /// Whether the label was given as [`RequestOptions::label`], which wins over the label of an
+    /// `add_requests` call.
+    #[doc(hidden)]
+    pub fn built_with_label(&self) -> bool {
+        self.built_with.label && self.label().is_some()
     }
 
     /// Deserializes `user_data` into a typed struct.
@@ -238,19 +265,29 @@ impl Request {
     }
 
     /// The options the request would be made from (a `Request` spread into `RequestOptions` in
-    /// JS): its unique key only when it is not the one its URL gives, and its label in its
-    /// `user_data`. What only a handled request has (retries, errors, the loaded URL) is left out.
+    /// JS): its unique key only when it is not the one computed from its URL and the unique key
+    /// options it was built with, and its label in its `user_data`. What only a handled request has
+    /// (retries, errors, the loaded URL) is left out.
     pub fn to_options(&self) -> RequestOptions {
+        let BuiltWith { keep_url_fragment, use_extended_unique_key, .. } = self.built_with;
+        let computed = compute_unique_key(
+            &self.url,
+            &self.method,
+            self.payload.as_deref(),
+            keep_url_fragment,
+            use_extended_unique_key,
+            false,
+        );
         RequestOptions {
             url: self.url.clone(),
-            unique_key: (!self.has_default_unique_key()).then(|| self.unique_key.clone()),
+            unique_key: (self.unique_key != computed).then(|| self.unique_key.clone()),
             method: Some(self.method.clone()),
             payload: self.payload.clone(),
             headers: self.headers.clone(),
             user_data: self.user_data.clone(),
             label: None,
-            keep_url_fragment: false,
-            use_extended_unique_key: false,
+            keep_url_fragment,
+            use_extended_unique_key,
             always_enqueue: false,
             no_retry: self.no_retry,
             session_id: self.crawlee.session_id.clone(),
@@ -459,8 +496,8 @@ impl RequestOptions {
         };
         let crawlee = match user_data.remove("__crawlee") {
             // `__crawlee` passed in user data (e.g. copied from another request) is honored.
-            Some(bag @ Value::Object(_)) => {
-                let mut merged: CrawleeRequestData = serde_json::from_value(bag).unwrap_or_default();
+            Some(Value::Object(bag)) => {
+                let mut merged = crawlee_request_data(bag);
                 merged.skip_navigation = explicit.skip_navigation.or(merged.skip_navigation);
                 merged.max_retries = explicit.max_retries.or(merged.max_retries);
                 merged.session_id = explicit.session_id.or(merged.session_id);
@@ -473,7 +510,13 @@ impl RequestOptions {
         };
 
         // An empty label is none, as in JS.
-        if let Some(label) = self.label.filter(|label| !label.is_empty()) {
+        let label = self.label.filter(|label| !label.is_empty());
+        let built_with = BuiltWith {
+            label: label.is_some(),
+            keep_url_fragment: self.keep_url_fragment,
+            use_extended_unique_key: self.use_extended_unique_key,
+        };
+        if let Some(label) = label {
             user_data.insert("label".to_owned(), Value::String(label));
         }
 
@@ -492,6 +535,7 @@ impl RequestOptions {
             loaded_url: None,
             handled_at: None,
             stored: StoredValues::default(),
+            built_with,
         })
     }
 }
@@ -811,6 +855,7 @@ impl<'de> Deserialize<'de> for Request {
             loaded_url: wire.loaded_url,
             handled_at: wire.handled_at,
             stored,
+            built_with: BuiltWith::default(),
         })
     }
 }
@@ -837,6 +882,17 @@ mod tests {
         let first = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
         let second = Request::builder("https://a.dev/").unique_key("").always_enqueue(true).build().unwrap();
         assert_ne!(first.unique_key, second.unique_key, "a random key each");
+    }
+
+    /// One bad field of a `__crawlee` bag does not drop the others.
+    #[test]
+    fn a_bag_passed_in_user_data_is_read_field_by_field() {
+        let mut options = Request::builder("https://a.dev/");
+        let bag = json!({ "maxRetries": -1, "skipNavigation": true, "sessionId": "abc" });
+        options.user_data.insert("__crawlee".to_owned(), bag);
+        let request = options.build().unwrap();
+        assert!(request.skip_navigation());
+        assert_eq!((request.session_id(), request.max_retries()), (Some("abc"), None));
     }
 
     #[test]

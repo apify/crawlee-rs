@@ -7,7 +7,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::Method;
-use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, COOKIE, HeaderMap, HeaderName, HeaderValue};
 use serde::Serialize;
 use url::Url;
 
@@ -152,7 +152,16 @@ impl SendRequestOptions {
         };
         let mut headers = HeaderMap::new();
         for (name, value) in &origin.headers {
-            headers.insert(HeaderName::from_bytes(name.as_bytes())?, HeaderValue::from_str(value)?);
+            let name = HeaderName::from_bytes(name.as_bytes())?;
+            // Names that differ in case are one header, joined as fetch's `Headers` joins them.
+            let value = match headers.get(&name) {
+                Some(previous) => {
+                    let separator: &[u8] = if name == COOKIE { b"; " } else { b", " };
+                    HeaderValue::from_bytes(&[previous.as_bytes(), separator, value.as_bytes()].concat())?
+                }
+                None => HeaderValue::from_bytes(value.as_bytes())?,
+            };
+            headers.insert(name, value);
         }
         for name in self.headers.keys() {
             headers.remove(name);
@@ -177,6 +186,10 @@ impl SendRequestOptions {
         if bodies.into_iter().filter(|set| *set).count() > 1 {
             anyhow::bail!("At most one of `body`, `form` and `json` may be specified in sendRequest arguments");
         }
+        let bodyless = method == Method::GET || method == Method::HEAD;
+        if bodyless && bodies.contains(&true) {
+            anyhow::bail!("Request with GET/HEAD method cannot have body.");
+        }
         let body = if let Some(form) = &self.form {
             if !headers.contains_key(CONTENT_TYPE) {
                 headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/x-www-form-urlencoded"));
@@ -189,7 +202,7 @@ impl SendRequestOptions {
             Some(Bytes::from(crawlee_utils::js::to_json(json, false)?))
         } else if let Some(body) = &self.body {
             Some(body.clone())
-        } else if method == Method::GET || method == Method::HEAD {
+        } else if bodyless {
             // A GET or HEAD request has no body, so the crawled request's payload is not reused.
             None
         } else {
@@ -270,8 +283,31 @@ mod tests {
             let built = SendRequestOptions::new().method(method).build_request(&origin()).unwrap();
             assert_eq!(built.body, None);
         }
-        let explicit = SendRequestOptions::new().method(Method::GET).body("given").build_request(&origin()).unwrap();
-        assert_eq!(explicit.body.as_deref(), Some(&b"given"[..]), "a body given for it is sent");
+    }
+
+    /// As `new Request()` of fetch.
+    #[test]
+    fn a_get_or_head_refuses_a_body() {
+        for method in [Method::GET, Method::HEAD] {
+            let options = || SendRequestOptions::new().method(method.clone());
+            for options in [options().body(""), options().form([("a", "b")]), options().json(&1).unwrap()] {
+                let err = options.build_request(&origin()).unwrap_err();
+                assert_eq!(err.to_string(), "Request with GET/HEAD method cannot have body.");
+            }
+        }
+    }
+
+    /// Header names that differ only in case are one header, whose values fetch's `Headers` joins.
+    #[test]
+    fn repeated_headers_are_joined() {
+        let mut request = origin();
+        for (name, value) in [("x-a", "1"), ("X-A", "é"), ("cookie", "a=1; b=2"), ("Cookie", "c=3")] {
+            request.headers.insert(name.into(), value.into());
+        }
+        let built = SendRequestOptions::new().build_request(&request).unwrap();
+        assert_eq!(built.headers.get_all("x-a").iter().count(), 1);
+        assert_eq!(built.headers["x-a"].as_bytes(), "1, é".as_bytes());
+        assert_eq!(built.headers["cookie"], "a=1; b=2; c=3");
     }
 
     #[test]

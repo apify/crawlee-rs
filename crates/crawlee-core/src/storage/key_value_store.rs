@@ -578,6 +578,9 @@ impl KeyValueStore {
         let transaction = active_storage_transaction();
         validate_key(key)?;
         let content_type = content_type.unwrap_or(CONTENT_TYPE_BINARY).to_owned();
+        if content_type.is_empty() {
+            return Err(StorageError::InvalidArgument("The content type of a record must not be empty".into()));
+        }
         if let Some(transaction) = transaction {
             return transaction.record_key_value_write(self, key, Some((value, content_type)));
         }

@@ -131,7 +131,7 @@ pub enum StorageError {
 /// A state saved by a [`RecoverableState`](crate::RecoverableState) could not be restored
 /// (`StateValidationError` in Crawlee for JS).
 #[derive(Debug, thiserror::Error)]
-#[error("State persisted under key '{persist_state_key}' failed validation: {source}")]
+#[error("State persisted under key '{persist_state_key}' failed schema validation: {source}")]
 pub struct StateValidationError {
     pub persist_state_key: String,
     #[source]

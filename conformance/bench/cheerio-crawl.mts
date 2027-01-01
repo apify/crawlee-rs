@@ -6,11 +6,13 @@
 // Autoscaling is pinned (min = max concurrency) and storage is in memory, to match the Rust run.
 
 import { register } from 'node:module';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const root = process.env.CRAWLEE_JS_DIR;
-if (!root) throw new Error('Set CRAWLEE_JS_DIR to a checkout of apify/crawlee with dependencies installed.');
+if (!process.env.CRAWLEE_JS_DIR) {
+    throw new Error('Set CRAWLEE_JS_DIR to a checkout of apify/crawlee with dependencies installed.');
+}
+const root = resolve(process.env.CRAWLEE_JS_DIR);
 register(pathToFileURL(join(dirname(fileURLToPath(import.meta.url)), '..', 'oracle', 'ts-resolve.mjs')).href);
 
 const { CheerioCrawler } = await import(pathToFileURL(join(root, 'packages', 'cheerio-crawler', 'src', 'index.ts')).href);

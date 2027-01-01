@@ -5,11 +5,12 @@ use std::cell::RefCell;
 use std::io::{BufRead, BufReader, Read};
 use std::rc::Rc;
 
-use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use chrono::{DateTime, Utc};
 use quick_xml::escape::resolve_predefined_entity;
 use quick_xml::events::Event;
 use url::Url;
 
+use crate::entities::decode_attribute_value;
 use crate::js::number;
 
 /// How often a page changes, as a sitemap declares it.
@@ -99,30 +100,6 @@ impl SitemapError {
     }
 }
 
-/// Dates as `new Date()` in JS reads the W3C datetime forms sitemaps use.
-fn parse_lastmod(text: &str) -> Option<DateTime<Utc>> {
-    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
-        return Some(time.with_timezone(&Utc));
-    }
-    for format in ["%Y-%m-%dT%H:%M%:z", "%Y-%m-%dT%H:%M%#z"] {
-        if let Ok(time) = DateTime::parse_from_str(text, format) {
-            return Some(time.with_timezone(&Utc));
-        }
-    }
-    // Without an offset, a date-time is local in JS; UTC is the portable reading.
-    for format in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
-        if let Ok(time) = NaiveDateTime::parse_from_str(text, format) {
-            return Some(time.and_utc());
-        }
-    }
-    // Date-only forms are UTC midnight in JS.
-    let date = NaiveDate::parse_from_str(text, "%Y-%m-%d")
-        .or_else(|_| NaiveDate::parse_from_str(&format!("{text}-01"), "%Y-%m-%d"))
-        .or_else(|_| NaiveDate::parse_from_str(&format!("{text}-01-01"), "%Y-%m-%d"))
-        .ok()?;
-    Some(date.and_hms_opt(0, 0, 0)?.and_utc())
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Root {
     UrlSet,
@@ -155,22 +132,41 @@ const SITEMAP_NAMESPACES: [&str; 4] = [
     "http://www.google.com/schemas/sitemap/0.84",
 ];
 
+/// The text of a character reference that XML itself does not define: a named one of HTML, which
+/// sax (the parser of Crawlee for JS) knows too, or one written in upper case (`&#X41;`, `&NBSP;`).
+fn resolve_html_reference(name: &str) -> Option<String> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("#x") {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32).map(String::from);
+    }
+    [name, &lower].into_iter().find_map(|name| {
+        let reference = format!("&{name};");
+        let decoded = decode_attribute_value(&reference);
+        (!decoded.ends_with(';')).then(|| decoded.into_owned())
+    })
+}
+
 struct XmlState {
     /// Prefixes bound to a sitemap namespace, such as `ns0` in `<ns0:urlset xmlns:ns0="...">`.
     sitemap_prefixes: Vec<String>,
     root: Option<Root>,
     field: Option<Field>,
+    /// The text of the current field, which can come in several pieces (CDATA sections, comments
+    /// and other elements split it).
     text: String,
     url: SitemapUrl,
     items: Vec<SitemapItem>,
 }
 
 impl XmlState {
-    /// Applies the text collected since the last tag (as one `ontext` event of sax).
-    fn flush_text(&mut self) {
+    /// Sets the current field to its text, once its element closes. An empty one sets nothing.
+    fn close_field(&mut self) {
         let text = std::mem::take(&mut self.text);
-        let Some(field) = self.field else { return };
+        let Some(field) = self.field.take() else { return };
         let trimmed = crate::js::trim(&text);
+        if trimmed.is_empty() {
+            return;
+        }
         match field {
             Field::Loc => match self.root {
                 Some(Root::SitemapIndex) => self.items.push(SitemapItem::Sitemap(trimmed.to_owned())),
@@ -178,7 +174,7 @@ impl XmlState {
                 None => {}
             },
             Field::Lastmod => {
-                if let Some(lastmod) = parse_lastmod(trimmed) {
+                if let Some(lastmod) = crate::js::parse_date(trimmed) {
                     self.url.lastmod = Some(lastmod);
                 }
             }
@@ -191,11 +187,18 @@ impl XmlState {
         }
     }
 
+    /// Collects text inside of a field.
+    fn push_text(&mut self, text: &str) {
+        if self.field.is_some() {
+            self.text.push_str(text);
+        }
+    }
+
     /// Remembers the prefixes the tag binds to a sitemap namespace.
     fn bind_prefixes(&mut self, tag: &quick_xml::events::BytesStart<'_>) {
         for attribute in tag.attributes().flatten() {
             if let Some(prefix) = attribute.key.as_ref().strip_prefix("xmlns:")
-                && SITEMAP_NAMESPACES.contains(&crate::js::trim(&attribute.value))
+                && SITEMAP_NAMESPACES.contains(&crate::js::trim(&decode_attribute_value(&attribute.value)))
                 && !self.sitemap_prefixes.iter().any(|known| known == prefix)
             {
                 self.sitemap_prefixes.push(prefix.to_owned());
@@ -220,6 +223,7 @@ impl XmlState {
             && let Some(field) = field_of(name)
         {
             self.field = Some(field);
+            self.text.clear();
         }
         match name {
             b"urlset" => self.root = Some(Root::UrlSet),
@@ -231,7 +235,7 @@ impl XmlState {
     fn close(&mut self, qualified: &str) {
         let Some(name) = self.sitemap_name(qualified).map(str::as_bytes) else { return };
         if field_of(name).is_some() {
-            self.field = None;
+            self.close_field();
         }
         if name == b"url" {
             let url = std::mem::take(&mut self.url);
@@ -285,29 +289,25 @@ fn read_sitemap_xml(reader: impl BufRead, emit: &mut dyn FnMut(SitemapItem) -> b
             err => xml_error(err.to_string()),
         })?;
         match event {
-            Event::Start(tag) => {
-                state.flush_text();
-                state.open(&tag);
-            }
+            Event::Start(tag) => state.open(&tag),
             Event::Empty(tag) => {
-                state.flush_text();
                 state.open(&tag);
                 state.close(tag.name().as_ref());
             }
-            Event::End(tag) => {
-                state.flush_text();
-                state.close(tag.name().as_ref());
-            }
-            Event::Text(text) => state.text.push_str(&text.xml10_content()),
-            Event::CData(data) => state.text.push_str(&data.xml10_content()),
+            Event::End(tag) => state.close(tag.name().as_ref()),
+            Event::Text(text) => state.push_text(&text.xml10_content()),
+            Event::CData(data) => state.push_text(&data.xml10_content()),
             Event::GeneralRef(reference) => {
                 if let Ok(Some(c)) = reference.resolve_char_ref() {
-                    state.text.push(c);
+                    state.push_text(c.encode_utf8(&mut [0; 4]));
                 } else {
                     let name = reference.xml10_content();
                     match resolve_predefined_entity(&name) {
-                        Some(resolved) => state.text.push_str(resolved),
-                        None => return Err(xml_error(format!("unknown entity &{name};"))),
+                        Some(resolved) => state.push_text(resolved),
+                        None => match resolve_html_reference(&name) {
+                            Some(resolved) => state.push_text(&resolved),
+                            None => return Err(xml_error(format!("unknown entity &{name};"))),
+                        },
                     }
                 }
             }
@@ -768,5 +768,77 @@ xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"><ns0:url><ns0:loc>
             decode_sitemap(b"https://a.test/1", Some("text/html"), &mut url),
             Err(SitemapError::UnsupportedContentType { .. })
         ));
+    }
+
+    /// sax, the parser of Crawlee for JS, knows the named character references of HTML.
+    #[test]
+    fn html_character_references_are_decoded() {
+        let xml = "<urlset><url><loc>https://a.test/caf&eacute;&#X21;&AMP;&NBSP;x</loc></url>\
+<url><loc>https://a.test/2</loc></url></urlset>";
+        assert_eq!(locs(&parse_sitemap_xml(xml).unwrap()), ["https://a.test/caf\u{e9}!&\u{a0}x", "https://a.test/2"]);
+        assert!(parse_sitemap_xml("<urlset><url><loc>&nope;</loc></url></urlset>").is_err());
+    }
+
+    #[test]
+    fn empty_elements_set_nothing() {
+        let xml = "<urlset><url><loc>https://a.test/1</loc><loc></loc><priority> </priority></url></urlset>";
+        assert_eq!(
+            parse_sitemap_xml(xml).unwrap(),
+            [SitemapItem::Url(SitemapUrl { loc: "https://a.test/1".into(), ..Default::default() })]
+        );
+        assert_eq!(parse_sitemap_xml("<sitemapindex><sitemap><loc></loc></sitemap></sitemapindex>").unwrap(), []);
+    }
+
+    #[test]
+    fn text_around_a_nested_element_is_one_value() {
+        let xml = "<urlset><url><loc>https://a.test/<b>x</b>y</loc><priority>0.<i/>5</priority></url></urlset>";
+        assert_eq!(
+            parse_sitemap_xml(xml).unwrap(),
+            [SitemapItem::Url(SitemapUrl {
+                loc: "https://a.test/xy".into(),
+                priority: Some(0.5),
+                ..Default::default()
+            })]
+        );
+        let index = "<sitemapindex><sitemap><loc>https://a.test/<b>x</b>y</loc></sitemap></sitemapindex>";
+        assert_eq!(parse_sitemap_xml(index).unwrap(), [SitemapItem::Sitemap("https://a.test/xy".into())]);
+    }
+
+    /// The results of `new Date(text)` in Node with the time zone UTC.
+    #[test]
+    fn lastmod_as_javascript_reads_it() {
+        for (text, expected) in [
+            ("2024-05-01", Some("2024-05-01T00:00:00+00:00")),
+            ("2024", Some("2024-01-01T00:00:00+00:00")),
+            ("2024-05-01T10:20Z", Some("2024-05-01T10:20:00+00:00")),
+            ("2024-05-01T10:20:30.5+02:00", Some("2024-05-01T08:20:30.500+00:00")),
+            ("2024-05-01 10:20:30", Some("2024-05-01T10:20:30+00:00")),
+            ("2024-05-01T10:20:30+0200", Some("2024-05-01T08:20:30+00:00")),
+            ("Wed, 01 May 2024 10:20:30 GMT", Some("2024-05-01T10:20:30+00:00")),
+            ("2024/05/01", Some("2024-05-01T00:00:00+00:00")),
+            ("May 1, 2024", Some("2024-05-01T00:00:00+00:00")),
+            ("01/05/2024", Some("2024-01-05T00:00:00+00:00")),
+            ("2024-05-01T24:00:00Z", Some("2024-05-02T00:00:00+00:00")),
+            ("2024-02-30", Some("2024-03-01T00:00:00+00:00")),
+            ("5", Some("2001-05-01T00:00:00+00:00")),
+            ("2024-05-01T10:20+02", None),
+            ("2024-05-01T10:20:60Z", None),
+            ("2024-13-01", None),
+            ("soon", None),
+        ] {
+            let xml = format!("<urlset><url><loc>x</loc><lastmod>{text}</lastmod></url></urlset>");
+            let SitemapItem::Url(url) = &parse_sitemap_xml(&xml).unwrap()[0] else { panic!() };
+            assert_eq!(url.lastmod.map(|date| date.to_rfc3339()).as_deref(), expected, "{text}");
+        }
+    }
+
+    fn locs(items: &[SitemapItem]) -> Vec<&str> {
+        items
+            .iter()
+            .map(|item| match item {
+                SitemapItem::Url(url) => url.loc.as_str(),
+                SitemapItem::Sitemap(loc) => loc.as_str(),
+            })
+            .collect()
     }
 }

@@ -21,6 +21,7 @@ use bytes::Bytes;
 use indexmap::IndexSet;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use super::backend::{RequestQueueOperationInfo, StorageIdentifier};
 use super::list_and_queue::RequestListAndQueue;
@@ -605,7 +606,7 @@ async fn add_requests_from_sources(
                 let fetched_count = fetched.len();
                 let sample = source.sample(&fetched);
                 for request in fetched {
-                    loader.add(request, false)?;
+                    loader.add_source(RequestListSource::Request(Box::new(request)))?;
                 }
                 let imported_count = loader.requests.len() - original_length;
                 tracing::info!(
@@ -641,7 +642,45 @@ fn serialize_requests(requests: &[Request]) -> StorageResult<Bytes> {
 }
 
 fn deserialize_requests(compressed: &[u8]) -> StorageResult<Vec<Request>> {
-    crate::serialization::deserialize_array(compressed).map_err(|err| StorageError::Backend(err.into()))
+    let invalid = |err: BoxError| StorageError::Backend(err);
+    let requests: Vec<Value> =
+        crate::serialization::deserialize_array(compressed).map_err(|err| invalid(err.into()))?;
+    requests.into_iter().map(|request| persisted_request(request).map_err(|err| invalid(err.into()))).collect()
+}
+
+/// A request of a persisted list. Crawlee for JS persists a source given as plain options as it was
+/// given, and makes the `Request` of it after: the options a stored request has in its `userData`
+/// are moved there.
+fn persisted_request(mut request: Value) -> Result<Request, serde_json::Error> {
+    const INTERNAL: [&str; 5] = ["crawlDepth", "maxRetries", "skipNavigation", "sessionId", "enqueueStrategy"];
+    if let Some(options) = request.as_object_mut() {
+        let label = options.remove("label").filter(|label| label.as_str().is_some_and(|label| !label.is_empty()));
+        let internal: Vec<_> = INTERNAL
+            .into_iter()
+            .filter_map(|key| Some((key.to_owned(), options.remove(key).filter(|value| !value.is_null())?)))
+            .collect();
+        if label.is_some() || !internal.is_empty() {
+            let user_data = options.entry("userData").or_insert_with(|| Value::Object(Map::new()));
+            if user_data.is_null() {
+                *user_data = Value::Object(Map::new());
+            }
+            if let Some(user_data) = user_data.as_object_mut() {
+                user_data.extend(label.map(|label| ("label".to_owned(), label)));
+                if !internal.is_empty() {
+                    let bag = user_data.entry("__crawlee").or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(bag) = bag.as_object_mut() {
+                        for (key, value) in internal {
+                            // A bag keeps the depth and strategy it holds, as in the constructor.
+                            if !(matches!(&*key, "crawlDepth" | "enqueueStrategy") && bag.contains_key(&key)) {
+                                bag.insert(key, value);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    serde_json::from_value(request)
 }
 
 #[async_trait]
@@ -712,6 +751,7 @@ impl RequestLoader for RequestList {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::request::RequestError;
 
     fn urls(paths: &[&str]) -> Vec<String> {
         paths.iter().map(|path| format!("https://example.com/{path}")).collect()
@@ -967,6 +1007,49 @@ mod tests {
         let options = RequestListOptions { sources, keep_duplicate_urls: true, ..Default::default() };
         let list = RequestList::open_with_options(&services, options).await.unwrap();
         assert_eq!(list.total_count().await.unwrap(), 6);
+    }
+
+    /// Requests of a remote list are checked and keyed as the other sources.
+    #[tokio::test]
+    async fn requests_of_a_remote_list_are_added_as_other_sources() {
+        let list = async |make: fn(&str) -> Result<Request, RequestError>| {
+            let options = RequestListOptions {
+                sources: vec![RequestsFromUrl::new("http://example.com/list").request(make).into()],
+                keep_duplicate_urls: true,
+                url_list_fetcher: Some(Arc::new(FixedFetcher::default())),
+                ..Default::default()
+            };
+            RequestList::open_with_options(&Services::in_memory(), options).await.unwrap()
+        };
+        let same_key = list(|url| Request::builder(url).unique_key("U").build()).await;
+        assert_eq!(same_key.list.requests.iter().map(|request| &*request.unique_key).collect::<Vec<_>>(), ["U"]);
+        let ftp = list(|url| Ok(Request::new(url.replace("http", "ftp")))).await;
+        assert_eq!(ftp.total_count().await.unwrap(), 0);
+    }
+
+    /// The requests as `RequestList` of JS persists plain sources: the options as they were given.
+    #[tokio::test]
+    async fn requests_persisted_by_js_keep_their_options() {
+        let services = Services::in_memory();
+        let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+        let persisted = serde_json::json!([
+            { "url": "https://e.com/1", "label": "X", "uniqueKey": "https://e.com/1" },
+            { "url": "https://e.com/2", "uniqueKey": "https://e.com/2", "crawlDepth": 2, "maxRetries": 9,
+              "skipNavigation": true, "sessionId": "s", "enqueueStrategy": "same-origin",
+              "userData": { "a": 1, "__crawlee": { "crawlDepth": 1 } } },
+        ]);
+        let record = crate::serialization::serialize_array(persisted.as_array().unwrap()).unwrap();
+        store.set_bytes("list", record.into(), None).await.unwrap();
+
+        let options = RequestListOptions { persist_requests_key: Some("list".into()), ..Default::default() };
+        let list = RequestList::open_with_options(&services, options).await.unwrap();
+        let requests = &list.list.requests;
+        assert_eq!(requests[0].label(), Some("X"));
+        let second = &requests[1];
+        assert_eq!((second.crawl_depth(), second.max_retries(), second.session_id()), (1, Some(9), Some("s")));
+        assert!(second.skip_navigation());
+        assert_eq!(second.crawlee.enqueue_strategy, Some(crate::EnqueueStrategy::SameOrigin));
+        assert_eq!(second.user_data["a"], 1);
     }
 
     #[tokio::test]

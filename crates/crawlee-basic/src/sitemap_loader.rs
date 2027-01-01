@@ -68,7 +68,7 @@ pub struct SitemapRequestLoaderOptions {
     pub enqueue_strategy: EnqueueStrategy,
     /// Fetching options. Nested sitemaps are always followed, whatever `max_depth` says.
     pub sitemap: SitemapOptions,
-    /// Stop loading after this long.
+    /// Stop loading after this long; zero is no timeout, as in JS.
     pub timeout: Option<Duration>,
     /// Stop loading once this is cancelled (`signal`); with `timeout`, whichever comes first.
     pub signal: Option<tokio_util::sync::CancellationToken>,
@@ -159,6 +159,23 @@ impl LoaderState {
         self.in_progress_sitemaps.is_empty() && self.pending_sitemaps.is_empty()
     }
 
+    /// The request for a page taken from the buffer, which is in progress from now on.
+    fn start(&mut self, url: String, strategy: EnqueueStrategy) -> Option<Request> {
+        let request = match self.request_data.get(&url) {
+            Some(request) => request.clone(),
+            None => match Request::builder(url.clone()).enqueue_strategy(strategy).build() {
+                Ok(request) => request,
+                Err(err) => {
+                    tracing::warn!("Skipping sitemap URL {url}: {err}");
+                    return None;
+                }
+            },
+        };
+        self.request_data.insert(url.clone(), request.clone());
+        self.in_progress.insert(url);
+        Some(request)
+    }
+
     /// Whether a nested sitemap is loaded, being loaded or waiting to be.
     /// URLs are compared as written, as in JS.
     fn knows_sitemap(&self, url: &str) -> bool {
@@ -177,6 +194,8 @@ struct Shared {
     state: Mutex<LoaderState>,
     /// Woken when the buffer has room or the loader closes.
     space: Notify,
+    /// Woken when a page is buffered, a sitemap is loaded or the loading is aborted.
+    progress: Notify,
     filter: UrlFilter,
     strategy: EnqueueStrategy,
     max_buffer_size: usize,
@@ -265,6 +284,7 @@ impl Shared {
                 }
                 if state.queue.len() < self.max_buffer_size {
                     state.queue.push_back(url);
+                    self.progress.notify_waiters();
                     return;
                 }
             }
@@ -337,7 +357,20 @@ impl Shared {
         state.pending_sitemaps.shift_remove(&sitemap);
         state.in_progress_entries.remove(&sitemap);
         state.processed_sitemaps.insert(sitemap);
+        self.progress.notify_waiters();
     }
+
+    fn abort_loading(&self) {
+        self.state.lock().abort_loading = true;
+        self.progress.notify_waiters();
+    }
+}
+
+tokio::task_local! {
+    /// Set for the fetches of a crawler, which come after a check that a request is ready. Several
+    /// can follow one check, and those left without a request end, rather than hold a task (and
+    /// the end of the crawl) until the sitemap has more, for as long as the internal timeout.
+    pub(crate) static READY_ONLY: ();
 }
 
 /// Crawls the pages of sitemaps; see the [module documentation](self).
@@ -360,6 +393,7 @@ impl SitemapRequestLoader {
             state: Mutex::new(LoaderState::default()),
             space: Notify::new(),
             filter: UrlFilter::new(&options.include, &options.exclude)?,
+            progress: Notify::new(),
             strategy: options.enqueue_strategy,
             max_buffer_size: options.max_buffer_size.max(1),
             initial_sitemaps: options.sitemap_urls.clone(),
@@ -386,18 +420,18 @@ impl SitemapRequestLoader {
         let mut tasks = Vec::new();
         let loader = shared.clone();
         tasks.push(tokio::spawn(async move { loader.load(client, options.sitemap).await }));
-        if let Some(timeout) = options.timeout {
+        if let Some(timeout) = options.timeout.filter(|timeout| !timeout.is_zero()) {
             let shared = shared.clone();
             tasks.push(tokio::spawn(async move {
                 tokio::time::sleep(timeout).await;
-                shared.state.lock().abort_loading = true;
+                shared.abort_loading();
             }));
         }
         if let Some(signal) = options.signal {
             let shared = shared.clone();
             tasks.push(tokio::spawn(async move {
                 signal.cancelled().await;
-                shared.state.lock().abort_loading = true;
+                shared.abort_loading();
             }));
         }
         Ok(Arc::new(SitemapRequestLoader { services: services.clone(), shared, persistence, tasks }))
@@ -423,11 +457,8 @@ impl SitemapRequestLoader {
 
     /// Stops loading and saves the state.
     pub async fn teardown(&self) {
-        {
-            let mut state = self.shared.state.lock();
-            state.closed = true;
-            state.abort_loading = true;
-        }
+        self.shared.state.lock().closed = true;
+        self.shared.abort_loading();
         self.shared.space.notify_waiters();
         self.persistence.teardown().await;
     }
@@ -451,30 +482,29 @@ pub enum SitemapLoaderError {
 
 #[async_trait]
 impl RequestLoader for SitemapRequestLoader {
+    /// The next page, waiting for one while the sitemaps load; `None` once they are loaded, or the
+    /// loading ended otherwise.
     async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
-        let request = {
-            let mut state = self.shared.state.lock();
-            if state.closed {
-                return Ok(None);
+        let waits = READY_ONLY.try_with(|()| ()).is_err();
+        loop {
+            let progress = self.shared.progress.notified();
+            tokio::pin!(progress);
+            progress.as_mut().enable();
+            {
+                let mut state = self.shared.state.lock();
+                if state.closed {
+                    return Ok(None);
+                }
+                if let Some(url) = state.queue.pop_front() {
+                    self.shared.space.notify_waiters();
+                    return Ok(state.start(url, self.shared.strategy));
+                }
+                if !waits || state.fully_loaded() || state.abort_loading {
+                    return Ok(None);
+                }
             }
-            let Some(url) = state.queue.pop_front() else { return Ok(None) };
-            let strategy = self.shared.strategy;
-            let request = match state.request_data.get(&url) {
-                Some(request) => request.clone(),
-                None => match Request::builder(url.clone()).enqueue_strategy(strategy).build() {
-                    Ok(request) => request,
-                    Err(err) => {
-                        tracing::warn!("Skipping sitemap URL {url}: {err}");
-                        return Ok(None);
-                    }
-                },
-            };
-            state.request_data.insert(url.clone(), request.clone());
-            state.in_progress.insert(url);
-            request
-        };
-        self.shared.space.notify_waiters();
-        Ok(Some(request))
+            progress.await;
+        }
     }
 
     async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
@@ -535,6 +565,7 @@ mod tests {
         let shared = Shared {
             state: Mutex::new(LoaderState::default()),
             space: Notify::new(),
+            progress: Notify::new(),
             filter: UrlFilter::new(&[], &[]).unwrap(),
             strategy: EnqueueStrategy::SameHostname,
             max_buffer_size: 200,
@@ -590,6 +621,77 @@ mod tests {
         assert!(state.in_progress_sitemaps.is_empty());
         assert!(state.emitted("https://a.test/0"), "without buffering its pages again");
         assert!(!state.fully_loaded());
+    }
+
+    /// Answers every sitemap after a second, with two pages.
+    struct SlowSitemap;
+
+    #[async_trait]
+    impl HttpClient for SlowSitemap {
+        async fn send_request(
+            &self,
+            request: crawlee_http_client::HttpRequest,
+            _: &crawlee_http_client::SendOptions,
+        ) -> Result<crawlee_http_client::HttpResponse, crawlee_http_client::HttpClientError> {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let body = "<urlset><url><loc>https://a.test/1</loc></url><url><loc>https://a.test/2</loc></url></urlset>";
+            Ok(crawlee_http_client::HttpResponse {
+                status: http::StatusCode::OK,
+                headers: http::HeaderMap::new(),
+                url: request.url,
+                body: body.into(),
+            })
+        }
+    }
+
+    async fn open(timeout: Option<Duration>) -> Arc<SitemapRequestLoader> {
+        let mut options = SitemapRequestLoaderOptions::new(["https://a.test/sitemap.xml"]);
+        options.timeout = timeout;
+        SitemapRequestLoader::open(options, &Services::in_memory(), Arc::new(SlowSitemap)).await.unwrap()
+    }
+
+    /// The pages fetched until there is none.
+    async fn fetched(loader: &SitemapRequestLoader) -> Vec<String> {
+        let mut urls = Vec::new();
+        while let Some(mut request) = loader.fetch_next_request().await.unwrap() {
+            loader.mark_request_as_handled(&mut request).await.unwrap();
+            urls.push(request.url);
+        }
+        urls
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_waits_for_the_sitemap_to_load() {
+        let loader = open(None).await;
+        assert_eq!(fetched(&loader).await, ["https://a.test/1", "https://a.test/2"]);
+        assert!(loader.is_sitemap_fully_loaded());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_fetch_ends_with_the_loading() {
+        let loader = open(Some(Duration::from_millis(500))).await;
+        assert!(fetched(&loader).await.is_empty(), "timed out");
+
+        let loader = open(None).await;
+        let teardown = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            loader.teardown().await;
+        };
+        let (urls, ()) = tokio::join!(fetched(&loader), teardown);
+        assert!(urls.is_empty(), "torn down");
+    }
+
+    /// A crawler with nothing ready does not keep a task waiting for the sitemap.
+    #[tokio::test(start_paused = true)]
+    async fn a_fetch_of_a_crawler_does_not_wait() {
+        let loader = open(None).await;
+        assert!(READY_ONLY.scope((), loader.fetch_next_request()).await.unwrap().is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_timeout_of_zero_is_none() {
+        let loader = open(Some(Duration::ZERO)).await;
+        assert_eq!(fetched(&loader).await.len(), 2);
     }
 
     /// The record of JS before parallel loading (crawlee#3571), and of earlier crawlee-rs versions.

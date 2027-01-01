@@ -57,6 +57,11 @@ impl StorageIdentifier {
     }
 }
 
+/// Whether two storage names are the same: their case does not matter (`toLowerCase()` in JS).
+pub(crate) fn same_name(a: &str, b: &str) -> bool {
+    a == b || a.to_lowercase() == b.to_lowercase()
+}
+
 /// What the `open` functions take (`string | StorageIdentifier` in JS): an explicit
 /// [`StorageIdentifier`], or a bare string, which is the id of a storage when the backend has
 /// one with that id ([`StorageBackend::storage_exists`]) and its name otherwise.
@@ -67,9 +72,13 @@ pub enum StorageRef {
 }
 
 impl StorageRef {
-    /// The explicit identifier this stands for in `storage` (`resolveStorageIdentifier`).
+    /// The explicit identifier this stands for in `storage` (`resolveStorageIdentifier`). An
+    /// identifier with an empty id, name or alias is that of the default storage.
     pub async fn resolve(self, storage: &dyn StorageBackend, kind: StorageKind) -> StorageResult<StorageIdentifier> {
         Ok(match self {
+            StorageRef::Identifier(
+                StorageIdentifier::Id(value) | StorageIdentifier::Name(value) | StorageIdentifier::Alias(value),
+            ) if value.is_empty() => StorageIdentifier::Default,
             StorageRef::Identifier(identifier) => identifier,
             StorageRef::IdOrName(value) if storage.storage_exists(&value, kind).await? => StorageIdentifier::Id(value),
             StorageRef::IdOrName(value) => StorageIdentifier::Name(value),

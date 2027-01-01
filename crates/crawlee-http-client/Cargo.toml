@@ -16,9 +16,11 @@ anyhow.workspace = true
 async-trait.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+cookie.workspace = true
 cookie_store.workspace = true
 http.workspace = true
 parking_lot.workspace = true
+psl.workspace = true
 serde.workspace = true
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }

@@ -11,7 +11,9 @@ use serde_json::{Value, json};
 use crawlee_basic::{BasicContext, BasicCrawler, CrawlerSession, Router, Session, SessionPool, TransformedRequest};
 use crawlee_core::errors::{CriticalError, NonRetryableError, RetryRequestError, SessionError};
 use crawlee_core::storage::backend::RequestQueueOperationInfo;
-use crawlee_core::storage::batched_adds::{AddRequestsBatchedOptions, AddRequestsBatchedResult};
+use crawlee_core::storage::batched_adds::{
+    AddRequestsBatchedOptions, AddRequestsBatchedResult, InProgressBatches, drain_request_batches,
+};
 use crawlee_core::{
     Configuration, Request, RequestLoader, RequestManager, RequestQueue, Services, StorageError, StorageIdentifier,
     StorageResult,
@@ -180,6 +182,56 @@ async fn adding_a_request_keeps_its_strategy() {
     assert_eq!(*seen.lock(), [Some(crawlee_core::EnqueueStrategy::SameHostname)]);
 }
 
+/// The labels and unique keys `requests` are stored with when they are added with `options`.
+async fn stored(requests: Vec<Request>, options: crawlee_basic::CrawlerAddRequestsOptions) -> Vec<(String, String)> {
+    let crawler = noop_crawler().services(services()).build().unwrap();
+    crawler.add_requests_with_options(requests, options).await.unwrap();
+    let manager = crawler.request_manager().await.unwrap();
+    let mut stored = Vec::new();
+    while let Some(request) = manager.fetch_next_request().await.unwrap() {
+        stored.push((request.label().unwrap_or_default().to_owned(), request.unique_key));
+    }
+    stored
+}
+
+/// The `label` option of a source wins over the label of the call; a label in its `user_data`
+/// does not, as in JS.
+#[tokio::test]
+async fn the_label_a_request_is_built_with_wins_over_the_label_of_the_call() {
+    let mut set_later = Request::new("https://a.dev/2");
+    set_later.set_label("OWN");
+    let requests = vec![
+        Request::builder("https://a.dev/1").label("OWN").build().unwrap(),
+        set_later,
+        Request::builder("https://a.dev/3").user_data(&json!({ "label": "OWN" })).unwrap().build().unwrap(),
+        Request::new("https://a.dev/4"),
+    ];
+    let mut options = crawlee_basic::CrawlerAddRequestsOptions::new().label("CALL");
+    options.user_data = json!({ "label": "DATA" }).as_object().cloned();
+    let labels: Vec<String> = stored(requests, options).await.into_iter().map(|(label, _)| label).collect();
+    assert_eq!(labels, ["OWN", "CALL", "CALL", "CALL"]);
+}
+
+/// The unique key of a transformed request is computed anew, with the options of the source.
+#[tokio::test]
+async fn a_transform_keeps_the_unique_key_options() {
+    let extended = || Request::builder("https://a.dev/post").method("POST").use_extended_unique_key(true);
+    let requests = vec![
+        Request::builder("https://a.dev/1#x").keep_url_fragment(true).build().unwrap(),
+        Request::builder("https://a.dev/2").keep_url_fragment(true).build().unwrap(),
+        extended().payload("a").build().unwrap(),
+        Request::builder("https://a.dev/3").unique_key("mine").build().unwrap(),
+    ];
+    let options = crawlee_basic::CrawlerAddRequestsOptions::new().transform(|mut request| {
+        request.url.push_str("#y");
+        request.payload = request.payload.map(|payload| payload + "b");
+        TransformedRequest::Options(request)
+    });
+    let keys: Vec<String> = stored(requests, options).await.into_iter().map(|(_, key)| key).collect();
+    let post = extended().payload("ab").build().unwrap().unique_key;
+    assert_eq!(keys, ["https://a.dev/1#x#y", "https://a.dev/2#y", &post, "mine"]);
+}
+
 /// A request queue whose batches after the first fail to be added.
 struct LaterBatchesFail(RequestQueue);
 
@@ -221,15 +273,17 @@ impl RequestManager for LaterBatchesFail {
         requests: crawlee_core::storage::batched_adds::RequestStream,
         options: AddRequestsBatchedOptions,
     ) -> StorageResult<AddRequestsBatchedResult> {
-        let mut requests = requests.collect_all().await?;
-        requests.truncate(options.batch_size);
-        let first = self.0.add_requests(requests, options.forefront).await?;
-        let rest = tokio::spawn(async { Err(StorageError::Backend("the storage is gone".into())) });
-        Ok(AddRequestsBatchedResult {
-            added_requests: first.processed_requests,
-            wait_for_all_requests_to_be_added: Some(rest),
-            ..Default::default()
-        })
+        let queue = self.0.clone();
+        let process = move |batch: Vec<Request>, first: bool| {
+            let queue = queue.clone();
+            async move {
+                if !first {
+                    return Err(StorageError::Backend("the storage is gone".into()));
+                }
+                Ok(queue.add_requests(batch, false).await?.processed_requests)
+            }
+        };
+        drain_request_batches(requests, &options, &InProgressBatches::default(), process).await
     }
 
     async fn reclaim_request(
@@ -315,12 +369,14 @@ async fn a_failed_background_batch_of_run_is_logged_as_an_error() {
         .build()
         .unwrap();
 
-    let stats = crawler.run(["https://a.dev/1"]).await.unwrap();
+    let options = crawlee_basic::CrawlerAddRequestsOptions { batch_size: 1, ..Default::default() };
+    let stats = crawler.run_with_options(["https://a.dev/1", "https://a.dev/2"], options).await.unwrap();
     assert_eq!(stats.requests_succeeded, 1);
     // Returns once every task is idle, the background batch and whatever awaits it included.
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
     let errors = log.0.lock().clone();
-    assert!(errors.iter().any(|message| message.contains("the storage is gone")), "{errors:#?}");
+    let logged = errors.iter().filter(|message| message.contains("the storage is gone")).count();
+    assert_eq!(logged, 1, "{errors:#?}");
 }
 
 #[tokio::test]
@@ -1166,6 +1222,40 @@ async fn deferred_requests_are_added_only_when_the_handler_succeeds() {
     seen.sort();
     // The child of the failed attempt was never added.
     assert_eq!(seen, ["https://a.dev/child-1", "https://a.dev/start", "https://a.dev/start"]);
+}
+
+/// A crawl run by a handler is not part of the transaction of the handler, which would hold back
+/// its requests until the handler succeeds, and the handler waits for the crawl.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_handler_can_run_another_crawler() {
+    use crawlee_basic::{StorageWriteMode, StorageWritePolicy};
+
+    let services = services();
+    let inner = BasicCrawler::builder()
+        .services(services.clone())
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.push_data(&json!({ "url": ctx.request().url })).await?;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    let outer = BasicCrawler::builder()
+        .services(services)
+        .max_request_retries(0)
+        .transactional_storage(StorageWritePolicy { request_queue: StorageWriteMode::Deferred })
+        .request_handler(move |_ctx: BasicContext| {
+            let inner = inner.clone();
+            async move {
+                let crawled = tokio::time::timeout(Duration::from_secs(10), inner.run(["https://a.dev/inner"]));
+                assert_eq!(crawled.await.expect("the crawl ends")?.requests_succeeded, 1);
+                anyhow::bail!("the crawl is not rolled back")
+            }
+        })
+        .build()
+        .unwrap();
+    let stats = outer.run(["https://a.dev/outer"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1);
+    assert_eq!(items(&outer).await, [json!({ "url": "https://a.dev/inner" })]);
 }
 
 #[tokio::test]
@@ -2289,6 +2379,91 @@ async fn a_request_that_stopped_the_crawl_is_given_back_to_the_queue() {
     assert_eq!(request.url, "https://a.dev/");
 }
 
+/// A request queue that answers a reclaim a second after the request is back in the queue, as a
+/// remote one can.
+struct SlowReclaims(RequestQueue);
+
+#[async_trait::async_trait]
+impl RequestLoader for SlowReclaims {
+    async fn fetch_next_request(&self) -> StorageResult<Option<Request>> {
+        self.0.fetch_next_request().await
+    }
+
+    async fn mark_request_as_handled(&self, request: &mut Request) -> StorageResult<Option<RequestQueueOperationInfo>> {
+        self.0.mark_request_as_handled(request).await
+    }
+
+    async fn check_readiness(&self) -> StorageResult<crawlee_core::RequestSourceStatus> {
+        self.0.check_readiness().await
+    }
+
+    async fn handled_count(&self) -> StorageResult<u64> {
+        self.0.handled_count().await
+    }
+
+    async fn pending_count(&self) -> StorageResult<u64> {
+        self.0.pending_count().await
+    }
+}
+
+#[async_trait::async_trait]
+impl RequestManager for SlowReclaims {
+    async fn add_request(&self, request: Request, forefront: bool) -> StorageResult<RequestQueueOperationInfo> {
+        self.0.add_request(request, forefront).await
+    }
+
+    async fn add_requests_batched(
+        &self,
+        requests: crawlee_core::storage::batched_adds::RequestStream,
+        options: AddRequestsBatchedOptions,
+    ) -> StorageResult<AddRequestsBatchedResult> {
+        self.0.add_requests_batched(requests, options).await
+    }
+
+    async fn reclaim_request(
+        &self,
+        request: &Request,
+        forefront: bool,
+    ) -> StorageResult<Option<RequestQueueOperationInfo>> {
+        let reclaimed = self.0.reclaim_request(request, forefront).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        reclaimed
+    }
+
+    fn record_pacing_signal(&self, signal: &crawlee_core::PacingSignal) -> StorageResult<bool> {
+        self.0.record_pacing_signal(signal)
+    }
+}
+
+/// Giving the request back does not start it again before the crawl stops.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_stopped_the_crawl_is_not_handled_again() {
+    for error_handler_fails in [false, true] {
+        let services = services();
+        let queue = services.open_request_queue(&StorageIdentifier::Default).await.unwrap();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let counter = attempts.clone();
+        let crawler = BasicCrawler::builder()
+            .services(services)
+            .request_manager(Arc::new(SlowReclaims(queue)))
+            .request_handler(move |_ctx: BasicContext| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if error_handler_fails {
+                        anyhow::bail!("boom");
+                    }
+                    Err(CriticalError::new("stop everything").into())
+                }
+            })
+            .error_handler(|_ctx: BasicContext, _error: Arc<anyhow::Error>| async move { anyhow::bail!("fails too") })
+            .build()
+            .unwrap();
+        crawler.run(["https://a.dev/"]).await.unwrap_err();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(attempts.load(Ordering::SeqCst), 1, "error handler fails: {error_handler_fails}");
+    }
+}
+
 #[tokio::test]
 async fn a_request_pinned_to_a_missing_session_fails() {
     let sessions = Arc::new(Mutex::new(Vec::new()));
@@ -2456,6 +2631,30 @@ async fn skipped_requests_are_reported_with_their_reason_and_message() {
             ("https://a.dev/manual".to_owned(), Manual, Some("not interesting".to_owned())),
         ]
     );
+}
+
+/// What `on_skipped_request` stores is kept when the handler whose requests were skipped fails.
+#[tokio::test]
+async fn on_skipped_request_writes_outside_of_the_transaction_of_the_handler() {
+    let services = services();
+    let store = services.open_key_value_store(&StorageIdentifier::Default).await.unwrap();
+    let records = store.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services)
+        .max_crawl_depth(0)
+        .max_request_retries(0)
+        .on_skipped_request(move |skipped: crawlee_basic::SkippedRequest| {
+            let records = records.clone();
+            async move { Ok::<_, anyhow::Error>(records.set_value("skipped", &skipped.request.url).await?) }
+        })
+        .request_handler(|ctx: BasicContext| async move {
+            ctx.add_requests(["https://a.dev/deeper"]).await?;
+            anyhow::bail!("boom")
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/"]).await.unwrap();
+    assert_eq!(store.get_value::<String>("skipped").await.unwrap().as_deref(), Some("https://a.dev/deeper"));
 }
 
 /// Within a handler, every dataset write is part of the attempt's transaction, reads see the
@@ -2871,6 +3070,37 @@ async fn the_status_message_counts_the_total_and_can_go_to_a_callback() {
     crawler.run(["https://a.dev/1", "https://a.dev/2"]).await.unwrap();
     let messages = messages.lock().clone();
     assert!(messages.iter().any(|message| message.starts_with("Crawled 1/2 pages")), "{messages:?}");
+}
+
+#[tokio::test]
+async fn the_status_message_about_failures_names_the_whole_interval() {
+    let messages = Arc::new(Mutex::new(Vec::new()));
+    let log = messages.clone();
+    let crawler = BasicCrawler::builder()
+        .services(services())
+        .max_concurrency(1)
+        .options(crawlee_basic::CrawlerOptions {
+            status_message_logging_interval: Duration::from_millis(50),
+            max_request_retries: 0,
+            ..Default::default()
+        })
+        .status_message_callback(move |status: crawlee_basic::StatusMessageInfo| {
+            log.lock().push(status.message);
+            std::future::ready(())
+        })
+        .request_handler(|ctx: BasicContext| async move {
+            if ctx.request().url.ends_with("/fails") {
+                anyhow::bail!("boom");
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            Ok(())
+        })
+        .build()
+        .unwrap();
+    crawler.run(["https://a.dev/fails", "https://a.dev/slow"]).await.unwrap();
+    let messages = messages.lock().clone();
+    let expected = "Experiencing problems, 1 failed requests in the past 0.05 seconds.";
+    assert!(messages.iter().any(|message| message == expected), "{messages:?}");
 }
 
 #[tokio::test]

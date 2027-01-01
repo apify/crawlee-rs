@@ -290,3 +290,36 @@ async fn a_huge_handler_timeout_is_limited() {
     let stats = crawler.run(["https://a.test/"]).await.unwrap();
     assert_eq!((stats.requests_succeeded, stats.requests_failed), (1, 0), "{stats:#?}");
 }
+
+/// `extend_timeout` in an error handler extends the internal timeout the error handling runs in.
+#[tokio::test(start_paused = true)]
+async fn error_handlers_can_extend_their_timeout() {
+    let configuration = crawlee_core::Configuration {
+        internal_timeout: Some(Duration::from_secs(10)),
+        ..crawlee_core::Configuration::default()
+    };
+    let completed = Arc::new(Mutex::new(Vec::new()));
+    let handler = |name: &'static str| {
+        let completed = completed.clone();
+        move |ctx: BasicContext, _error: Arc<anyhow::Error>| {
+            let completed = completed.clone();
+            async move {
+                ctx.extend_timeout(Duration::from_secs(30));
+                tokio::time::sleep(Duration::from_secs(20)).await;
+                completed.lock().push(name);
+                Ok(())
+            }
+        }
+    };
+    let crawler = BasicCrawler::builder()
+        .services(Services::with_configuration(configuration, Arc::new(crawlee_core::MemoryStorageBackend::new())))
+        .max_request_retries(1)
+        .request_handler(|_ctx: BasicContext| async move { anyhow::bail!("boom") })
+        .error_handler(handler("error handler"))
+        .failed_request_handler(handler("failed request handler"))
+        .build()
+        .unwrap();
+    let stats = crawler.run(["https://a.test/"]).await.unwrap();
+    assert_eq!(stats.requests_failed, 1, "{stats:#?}");
+    assert_eq!(*completed.lock(), ["error handler", "failed request handler"]);
+}

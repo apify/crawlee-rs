@@ -2,7 +2,7 @@
 //! them. [`parse_handles_from_html`] of `crawlee-http` combines them for a whole page.
 //!
 //! The regular expressions are those of Crawlee for JS, compiled with `fancy_regex`, and keep
-//! their JavaScript meaning (see [`crate::js::translate_regex`]). The JavaScript names of the
+//! their JavaScript meaning (see [`crate::js::regex`]). The JavaScript names of the
 //! `*_REGEX` (anchored) and `*_REGEX_GLOBAL` (to search with) constants are kept.
 //!
 //! [`parse_handles_from_html`]: https://docs.rs/crawlee-http/latest/crawlee_http/extract/fn.parse_handles_from_html.html

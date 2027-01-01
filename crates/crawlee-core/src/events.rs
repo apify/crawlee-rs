@@ -235,6 +235,8 @@ impl EventManager {
         F: Fn(Event) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        // Before the listener is added, which gets its first periodic event an interval later.
+        self.start_persist_state();
         let id = ListenerId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let listener: Listener = Arc::new(move |event| Box::pin(listener(event)));
         let replayed = {
@@ -350,16 +352,7 @@ impl EventManager {
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        {
-            let mut task = self.inner.persist_state_task.lock();
-            // A task that finished went down with the runtime it ran on: the process-wide manager
-            // outlives a runtime (a test's, say), and the next one starts it again.
-            if task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
-                let inner = Arc::downgrade(&self.inner);
-                let interval = self.inner.persist_state_interval;
-                *task = Some(runtime.spawn(emit_persist_state(inner, interval)));
-            }
-        }
+        self.start_persist_state();
         // Checked on every start, so that listeners which outlived a `close()` are served again.
         if let Some(options) = self.inner.system_info
             && self.listener_count(EventKind::SystemInfo) > 0
@@ -368,6 +361,26 @@ impl EventManager {
             if task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
                 *task = Some(runtime.spawn(emit_system_info(Arc::downgrade(&self.inner), options)));
             }
+        }
+    }
+
+    /// Starts the periodic `PersistState` events, the first one right away, as the timer of JS.
+    fn start_persist_state(&self) {
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        {
+            let mut task = self.inner.persist_state_task.lock();
+            // A task that finished went down with the runtime it ran on: the process-wide manager
+            // outlives a runtime (a test's, say), and the next one starts it again.
+            if !task.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                return;
+            }
+            let inner = Arc::downgrade(&self.inner);
+            *task = Some(runtime.spawn(emit_persist_state(inner, self.inner.persist_state_interval)));
+        }
+        if !self.inner.persist_state_stopped.load(Ordering::Acquire) {
+            self.emit(Event::PersistState { is_migrating: false });
         }
     }
 
@@ -413,9 +426,10 @@ impl EventManager {
     }
 }
 
-/// Emits `PersistState` right away, then every `interval`, until the manager is dropped.
+/// Emits `PersistState` every `interval`, until the manager is dropped.
 async fn emit_persist_state(inner: std::sync::Weak<Inner>, interval: Duration) {
-    let mut ticks = tokio::time::interval(interval.max(Duration::from_millis(1)));
+    let interval = interval.max(Duration::from_millis(1));
+    let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + interval, interval);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         ticks.tick().await;
@@ -553,12 +567,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(2500)).await;
         // Emitted right away, then every second.
         assert_eq!(infos.load(Ordering::SeqCst), 3);
-        assert_eq!(persisted.load(Ordering::SeqCst), 1);
+        assert_eq!(persisted.load(Ordering::SeqCst), 0);
 
         events.off(info_listener);
         assert_eq!(events.listener_count(EventKind::SystemInfo), 0);
         events.close().await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 2, "close() waits for the final PersistState");
+        assert_eq!(persisted.load(Ordering::SeqCst), 1, "close() waits for the final PersistState");
         assert!(!events.is_initialized());
     }
 
@@ -580,7 +594,7 @@ mod tests {
         });
         assert!(!events.is_initialized(), "started, but nobody took over its lifecycle");
         tokio::time::sleep(Duration::from_secs(15)).await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 2, "right away and after 10 s");
+        assert_eq!(persisted.load(Ordering::SeqCst), 1, "after 10 s");
         assert!(events.inner.system_info_task.lock().is_none(), "nothing listens to SystemInfo");
 
         let infos = Arc::new(AtomicUsize::new(0));
@@ -595,12 +609,12 @@ mod tests {
         assert!(events.inner.system_info_task.lock().is_none(), "stopped with its last listener");
 
         events.close().await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 3, "close() saves once more");
+        assert_eq!(persisted.load(Ordering::SeqCst), 2, "close() saves once more");
         tokio::time::sleep(Duration::from_secs(30)).await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 3, "and stops the periodic events");
+        assert_eq!(persisted.load(Ordering::SeqCst), 2, "and stops the periodic events");
         events.on(EventKind::Exit, |_| async {});
         tokio::time::sleep(Duration::from_millis(1)).await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 4, "until the next listener starts it again");
+        assert_eq!(persisted.load(Ordering::SeqCst), 3, "until the next listener starts it again");
     }
 
     /// A dropped manager stops its periodic events.
@@ -648,12 +662,12 @@ mod tests {
 
         events.init().await;
         tokio::time::sleep(Duration::from_secs(15)).await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 2, "right away and after 10 s");
+        assert_eq!(persisted.load(Ordering::SeqCst), 1, "after 10 s");
         events.stop_periodic_persist_state();
         tokio::time::sleep(Duration::from_secs(30)).await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 2);
+        assert_eq!(persisted.load(Ordering::SeqCst), 1);
 
         events.close().await;
-        assert_eq!(persisted.load(Ordering::SeqCst), 3, "close() still saves once more");
+        assert_eq!(persisted.load(Ordering::SeqCst), 2, "close() still saves once more");
     }
 }

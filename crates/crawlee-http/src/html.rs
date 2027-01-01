@@ -10,8 +10,11 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
-use html5ever::ns;
+use ego_tree::iter::Edge;
 use html5ever::serialize::{HtmlSerializer, Serialize, SerializeOpts, TraversalScope};
+use html5ever::tendril::TendrilSink;
+use html5ever::tree_builder::TreeBuilderOpts;
+use html5ever::{ParseOpts, QualName, local_name, ns};
 use parking_lot::Mutex;
 use url::Url;
 
@@ -62,8 +65,9 @@ fn compiled_selector(css: &str) -> Result<Arc<Selector>, SelectorError> {
 /// A parsed HTML document.
 ///
 /// A thin, cheerio-inspired facade over `scraper` (html5ever). It parses like a browser does,
-/// which can differ from `htmlparser2` (used by Crawlee for JS's `CheerioCrawler`) on malformed
-/// markup. [`Document::inner`] gives access to the full `scraper` API.
+/// which can differ from `htmlparser2` (used by Crawlee for JS's `CheerioCrawler`): on malformed
+/// markup, and in a `<table>` without a `<tbody>`, which gets one, so the selector `table > tr`
+/// is `table > tbody > tr` here. [`Document::inner`] gives access to the full `scraper` API.
 pub struct Document {
     html: scraper::Html,
     pub(crate) origin: Origin,
@@ -91,13 +95,64 @@ fn has_body_tag(html: &str) -> bool {
     }) || bytes.len() >= 5 && bytes[bytes.len() - 5..].eq_ignore_ascii_case(b"<body")
 }
 
+/// Replaces the raw text that `scraper` reads in every `noscript` by the elements it stands for,
+/// as cheerio has them. The page itself is not parsed with scripting disabled, because then an
+/// `<img>` in a `noscript` of the `<head>` would end the `<head>`, which it does not in cheerio.
+fn parse_noscripts(html: &mut scraper::Html) {
+    let noscripts: Vec<_> = html
+        .tree
+        .nodes()
+        .filter(|node| matches!(node.value(), scraper::Node::Element(element) if element.name() == "noscript"))
+        .filter_map(|noscript| {
+            let text = noscript.first_child()?;
+            let source = text.value().as_text()?.contains(['<', '&']);
+            source.then(|| (noscript.id(), text.id()))
+        })
+        .collect();
+    for (noscript, text) in noscripts {
+        let source = html.tree.get(text).and_then(|node| node.value().as_text()).map_or("", |text| &**text);
+        // Without scripting, a `noscript` in the text is read as an element right away.
+        let content = html5ever::driver::parse_fragment(
+            scraper::HtmlTreeSink::new(scraper::Html::new_fragment()),
+            ParseOpts {
+                tree_builder: TreeBuilderOpts { scripting_enabled: false, ..Default::default() },
+                ..Default::default()
+            },
+            QualName::new(None, ns!(html), local_name!("body")),
+            Vec::new(),
+            false,
+        )
+        .one(source);
+
+        html.tree.get_mut(text).expect("the text is in the tree").detach();
+        let mut parents = vec![noscript];
+        // Without the root element of the fragment, which the `noscript` stands for.
+        for edge in content.root_element().traverse().skip(1) {
+            match edge {
+                Edge::Open(node) => {
+                    let parent = *parents.last().expect("an open element");
+                    let mut parent = html.tree.get_mut(parent).expect("the parent is in the tree");
+                    parents.push(parent.append(node.value().clone()).id());
+                }
+                Edge::Close(_) => {
+                    parents.pop();
+                }
+            }
+        }
+    }
+}
+
 impl Document {
     pub fn parse(html: &str) -> Self {
-        Document { html: scraper::Html::parse_document(html), origin: Origin::Html { body_tag: has_body_tag(html) } }
+        let mut parsed = scraper::Html::parse_document(html);
+        parse_noscripts(&mut parsed);
+        Document { html: parsed, origin: Origin::Html { body_tag: has_body_tag(html) } }
     }
 
     pub fn parse_fragment(html: &str) -> Self {
-        Document { html: scraper::Html::parse_fragment(html), origin: Origin::Fragment }
+        let mut parsed = scraper::Html::parse_fragment(html);
+        parse_noscripts(&mut parsed);
+        Document { html: parsed, origin: Origin::Fragment }
     }
 
     /// Parses `xml` as XML, as cheerio's `xmlMode` does: tag names keep their case, CDATA is
@@ -115,8 +170,8 @@ impl Document {
 
     /// Every element matching `css`, in document order.
     pub fn select(&self, css: &str) -> Result<Selection<'_>, SelectorError> {
-        if selector::has_positional(css) {
-            return positional(css, selector::select_document(self.html.tree.root(), css));
+        if selector::is_extended(css) {
+            return extended(css, selector::select_document(self.html.tree.root(), css));
         }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: selector.select(self.html.tree.root()) })
@@ -124,7 +179,7 @@ impl Document {
 
     /// The first element matching `css`.
     pub fn select_first(&self, css: &str) -> Result<Option<Element<'_>>, SelectorError> {
-        if selector::has_positional(css) {
+        if selector::is_extended(css) {
             return Ok(self.select(css)?.first());
         }
         let selector = compiled_selector(css)?;
@@ -133,13 +188,15 @@ impl Document {
 
     /// Text of `<title>`, trimmed.
     pub fn title(&self) -> Option<String> {
-        self.select_first("title").ok().flatten().map(|title| title.text().trim().to_owned())
+        self.select_first("title").ok().flatten().map(|title| crawlee_utils::js::trim(&title.text()).to_owned())
     }
 
     pub fn root(&self) -> Element<'_> {
         Element(self.html.root_element())
     }
 
+    /// The `scraper` document. Its own `select` returns the elements in a `<noscript>` after all the
+    /// others, unlike [`select`](Self::select).
     pub fn inner(&self) -> &scraper::Html {
         &self.html
     }
@@ -181,8 +238,8 @@ impl<'a> Selection<'a> {
     /// Descendants of the selected elements matching `css`, each once, in document order, like
     /// cheerio's `.find()`.
     pub fn find(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
-        if selector::has_positional(css) {
-            return positional(css, selector::select_descendants(self.elements.clone(), css));
+        if selector::is_extended(css) {
+            return extended(css, selector::select_descendants(self.elements.clone(), css));
         }
         let selector = compiled_selector(css)?;
         let mut elements = Vec::new();
@@ -204,8 +261,8 @@ impl<'a> Selection<'a> {
 
     /// The elements of this selection that match `css`, in their order (`.filter(selector)`).
     pub fn filter(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
-        if selector::has_positional(css) {
-            return positional(css, selector::filter_elements(self.elements.clone(), css));
+        if selector::is_extended(css) {
+            return extended(css, selector::filter_elements(self.elements.clone(), css));
         }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: self.elements.iter().copied().filter(|el| selector.matches(*el, None)).collect() })
@@ -213,7 +270,7 @@ impl<'a> Selection<'a> {
 
     /// The elements of this selection that do not match `css` (`.not(selector)`).
     pub fn not(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
-        if selector::has_positional(css) {
+        if selector::is_extended(css) {
             let excluded: std::collections::HashSet<_> = self.filter(css)?.elements.iter().map(|el| el.id()).collect();
             return Ok(Selection {
                 elements: self.elements.iter().copied().filter(|el| !excluded.contains(&el.id())).collect(),
@@ -225,7 +282,7 @@ impl<'a> Selection<'a> {
 
     /// Whether any element of this selection matches `css` (`.is(selector)`).
     pub fn is(&self, css: &str) -> Result<bool, SelectorError> {
-        if selector::has_positional(css) {
+        if selector::is_extended(css) {
             return Ok(!self.filter(css)?.is_empty());
         }
         let selector = compiled_selector(css)?;
@@ -272,11 +329,20 @@ impl<'a> Selection<'a> {
     /// For each element, the first of itself and its ancestors that matches `css`, each once
     /// (`.closest(selector)`).
     pub fn closest(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
-        let selector = compiled_selector(css)?;
+        let selector = if selector::is_extended(css) { None } else { Some(compiled_selector(css)?) };
         let mut elements: Vec<scraper::ElementRef<'a>> = Vec::new();
         for element in &self.elements {
-            let found =
-                std::iter::successors(Some(*element), |el| parent_element(*el)).find(|el| selector.matches(*el, None));
+            let mut found = None;
+            for el in std::iter::successors(Some(*element), |el| parent_element(*el)) {
+                let matches = match &selector {
+                    Some(selector) => selector.matches(el, None),
+                    None => Element(el).is(css)?,
+                };
+                if matches {
+                    found = Some(el);
+                    break;
+                }
+            }
             if let Some(found) = found
                 && !elements.iter().any(|seen| seen.id() == found.id())
             {
@@ -362,8 +428,7 @@ impl<'a> Selection<'a> {
     ) -> Result<Selection<'a>, SelectorError> {
         let mut matched: Vec<scraper::ElementRef<'a>> = self.elements.iter().flat_map(|el| step(*el)).collect();
         if let Some(css) = css {
-            let selector = compiled_selector(css)?;
-            matched.retain(|el| selector.matches(*el, None));
+            matched = Selection { elements: matched }.filter(css)?.elements;
         }
         if self.elements.len() > 1 && matched.len() > 1 {
             matched = match post {
@@ -400,8 +465,8 @@ fn parent_element(element: scraper::ElementRef<'_>) -> Option<scraper::ElementRe
 
 use crate::selector::document_order;
 
-/// The result of a selection with positional pseudo-classes.
-fn positional<'a>(
+/// The result of a selection with an [extended](selector::is_extended) selector.
+fn extended<'a>(
     css: &str,
     found: Result<Vec<scraper::ElementRef<'a>>, String>,
 ) -> Result<Selection<'a>, SelectorError> {
@@ -470,8 +535,8 @@ impl<'a> Element<'a> {
     }
 
     pub fn select(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
-        if selector::has_positional(css) {
-            return positional(css, selector::select_descendants(vec![self.0], css));
+        if selector::is_extended(css) {
+            return extended(css, selector::select_descendants(vec![self.0], css));
         }
         let selector = compiled_selector(css)?;
         Ok(Selection { elements: selector.select(*self.0) })
@@ -479,6 +544,9 @@ impl<'a> Element<'a> {
 
     /// Whether the element matches `css`.
     pub fn is(&self, css: &str) -> Result<bool, SelectorError> {
+        if selector::is_extended(css) {
+            return Ok(!Selection::from(*self).filter(css)?.is_empty());
+        }
         Ok(compiled_selector(css)?.matches(self.0, None))
     }
 
@@ -624,7 +692,7 @@ impl HtmlContext {
                 // The first `<base>`, as cheerio's `$('base').attr('href')`.
                 .select_first("base")?
                 .and_then(|el| el.attr("href"))
-                .and_then(|href| base.join(href.trim()).ok())
+                .and_then(|href| base.join(href).ok())
                 .unwrap_or(base);
             Ok(doc
                 .select(&selector)?
@@ -652,6 +720,8 @@ pub struct HtmlLayer;
 impl Middleware<HttpContext> for HtmlLayer {
     type Out = HtmlContext;
     async fn run(&self, http: HttpContext) -> anyhow::Result<HtmlContext> {
+        // `context.body` is a string for every type in `CheerioCrawler`, and error snapshots save it.
+        http.save_body_in_error_snapshots();
         Ok(HtmlContext { http })
     }
 }
@@ -760,5 +830,145 @@ mod tests {
         assert_eq!(products.first().unwrap().select("a").unwrap().attr("href"), Some("/1"));
         assert_eq!(products.text(), "One10Two20");
         assert!(doc.select("li[").is_err());
+    }
+
+    /// The results of cheerio for `$(selector)[method](argument)`, as ids.
+    #[test]
+    fn selectors_beyond_css_match_as_in_cheerio() {
+        let doc = Document::parse(
+            "<html id=html><head id=head></head><body id=body><div id=d1 class=a>\
+<ul id=u1><li id=l1 title=x>1</li><li id=l2 class=b>2<ul id=u2><li id=l3>3</li><li id=l4 class=b>4</li></ul></li>\
+<li id=l5 title>5</li></ul><p id=p1 data-n=1><b id=b1>x</b></p><p id=p2 data-n=-2x>y</p></div>\
+<div id=d2 class=b><p id=p3 data-n='[a!=1]'><i id=i1></i></p><span id=s1></span></div></body></html>",
+        );
+        for (selector, method, argument, expected) in [
+            ("> li", "", "", ""),
+            ("+ li, b", "", "", "b1"),
+            ("li[title!=x]", "", "", "l2 l3 l4 l5"),
+            (r#"li[title!="x"], b"#, "", "", "l2 l3 l4 l5 b1"),
+            (r#"li[title!=""]"#, "", "", "l1"),
+            ("li:has(ul:has(li))", "", "", "l2"),
+            ("div:not(:has(:has(li)))", "", "", "d2"),
+            ("li:matches(.b)", "", "", "l2 l4"),
+            ("[data-n=1]", "", "", "p1"),
+            ("[data-n=-2x], [data-n!=1]:is([data-n='-2X' i])", "", "", "p2"),
+            ("[data-n='[a!=1]'], p[data-n$=1]", "", "", "p1 p3"),
+            ("li:not(:first)", "", "", "l2 l3 l4 l5"),
+            ("li:not(:first, :last)", "", "", "l2 l3 l4"),
+            ("li:not(.b:first)", "", "", "l1 l3 l4 l5"),
+            ("li:not(:not(:first))", "", "", "l1"),
+            ("li:not(:first) ul li:first", "", "", "l3"),
+            ("li:not([title]:eq(1))", "", "", "l1 l2 l3 l4"),
+            ("li:gt(-2)", "", "", "l5"),
+            ("li:gt(-9)", "", "", "l1 l2 l3 l4 l5"),
+            ("li:eq(-4)", "", "", "l2"),
+            ("li:eq(-5)", "", "", ""),
+            ("li:eq(x)", "", "", ""),
+            ("li:lt(x)", "", "", ""),
+            ("li:gt(x)", "", "", ""),
+            ("#u1", "find", "> li", "l1 l2 l5"),
+            ("ul", "find", "> li, b", "l1 l2 l3 l4 l5"),
+            ("#u1", "find", "> li > ul", "u2"),
+            ("ul", "find", ">li:first", "l1"),
+            ("li", "find", "+ li", "l2 l4 l5"),
+            ("#l1", "find", "~ li, b", "l2 l5"),
+            ("ul", "find", "+ p b", "b1"),
+            (".b", "find", "+ li:first", "l5"),
+            ("ul", "find", ":last", "l4"),
+            ("#u1", "find", ":gt(0)", "l2 l5"),
+            ("ul", "find", "li:not(:first)", "l2 l3 l4 l5"),
+            ("#d1", "find", ":has(> ul:has(> li))", "l2"),
+            ("li", "filter", "> li, .b", "l2 l4"),
+            ("li", "filter", ":not(:first)", "l2 l3 l4 l5"),
+            ("li", "filter", "ul li:first", "l1"),
+            ("li", "filter", "#u1 > :first", "l1"),
+            ("#u2 li", "filter", "li + li:first", ""),
+            ("li", "filter", "ul:first li, .b:last", "l1 l2 l3 l4 l5"),
+            ("p", "filter", ".a :last", "p2"),
+            ("li", "not", "ul li:first", "l2 l3 l4 l5"),
+            ("#l1", "is", "ul li:first", "true"),
+            ("#l2", "is", "ul li:first", "false"),
+            ("ul", "children", ":first", "l1"),
+            ("ul", "children", "li:not(:last)", "l1 l2 l5 l3"),
+            ("li", "siblings", ":eq(1)", "l5"),
+            ("#l1", "nextAll", ":last", "l5"),
+            ("li", "next", ":odd", "l5"),
+            ("li", "prevAll", "li:odd", "l3 l1"),
+            ("#l3", "parents", ":eq(1)", "l2"),
+            ("p", "parent", ":last", "d2"),
+            ("#l3", "closest", "li:first", "l3"),
+            ("#l3", "closest", "ul:not(:first)", ""),
+            ("#l3", "closest", "div ul:first", "u1"),
+            ("div", "has", "> ul:has(> li)", "d1"),
+        ] {
+            let all = doc.select(selector).unwrap();
+            let found = match method {
+                "" => all,
+                "find" => all.find(argument).unwrap(),
+                "filter" => all.filter(argument).unwrap(),
+                "not" => all.not(argument).unwrap(),
+                "has" => all.has(argument).unwrap(),
+                "children" => all.children(Some(argument)).unwrap(),
+                "siblings" => all.siblings(Some(argument)).unwrap(),
+                "next" => all.next(Some(argument)).unwrap(),
+                "prevAll" => all.prev_all(Some(argument)).unwrap(),
+                "nextAll" => all.next_all(Some(argument)).unwrap(),
+                "parent" => all.parent(Some(argument)).unwrap(),
+                "parents" => all.parents(Some(argument)).unwrap(),
+                "closest" => all.closest(argument).unwrap(),
+                _ => {
+                    assert_eq!(all.is(argument).unwrap().to_string(), expected, "{selector} {method} {argument}");
+                    assert_eq!(all.first().unwrap().is(argument).unwrap().to_string(), expected);
+                    continue;
+                }
+            };
+            let ids: Vec<_> = found.iter().filter_map(|el| el.attr("id")).collect();
+            assert_eq!(ids.join(" "), expected, "{selector} {method} {argument}");
+        }
+        // The text of `:contains()` is no selector.
+        let doc = Document::parse("<p>a[i=1]</p>");
+        assert_eq!(doc.select("p:contains(a[i=1]), p:contains('[i=1]')").unwrap().len(), 1);
+        assert_eq!(doc.select("p:contains(a[i=1])").unwrap().len(), 1);
+        for refused in ["> li[", "li:not(> ul)", "li:has(:first)", "li:has(:has(:foo))", "li:not(:first"] {
+            assert!(doc.select(refused).is_err(), "{refused}");
+        }
+    }
+
+    /// cheerio parses a page with scripting disabled: a `noscript` has child elements, in the
+    /// `head` too, which it does not close.
+    #[test]
+    fn noscript_holds_elements() {
+        let html = "<html><head><noscript><img src=/p?a=1&amp;b=2></noscript><title>T</title></head>\
+<body><noscript>a &amp; <a href=/n>n</a><noscript><b>x</b></noscript><p>after</p></body></html>";
+        for doc in [Document::parse(html), Document::parse_fragment(html)] {
+            assert_eq!(doc.select("noscript > img").unwrap().attr("src"), Some("/p?a=1&b=2"));
+            assert_eq!(doc.select("noscript a").unwrap().attr("href"), Some("/n"));
+            assert_eq!(doc.select("noscript noscript b").unwrap().text(), "x");
+            assert_eq!(doc.select("noscript").unwrap().eq(1).text(), "a & nx");
+            assert_eq!(doc.select("a, p").unwrap().text(), "nafter");
+        }
+        let doc = Document::parse(html);
+        assert_eq!(doc.select("head > title, head > noscript").unwrap().len(), 2);
+        assert_eq!(doc.select("img").unwrap().len(), 1);
+    }
+
+    /// The elements of a `noscript`, parsed after the page, are selected at their place in it.
+    #[test]
+    fn noscript_elements_are_in_document_order() {
+        let html = "<body><noscript><p id=n><b id=i></b></p></noscript><p id=p></p><b id=b></b></body>";
+        for doc in [Document::parse(html), Document::parse_fragment(html)] {
+            assert_eq!(doc.select_first("p").unwrap().unwrap().attr("id"), Some("n"));
+            assert_eq!(doc.select_first("b:first").unwrap().unwrap().attr("id"), Some("i"));
+            for css in ["p, b", "p:lt(2), b"] {
+                let found = doc.select(css).unwrap();
+                let ids: Vec<_> = found.iter().filter_map(|el| el.attr("id")).collect();
+                assert_eq!(ids, ["n", "i", "p", "b"], "{css}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_title_is_trimmed_as_javascript_trims() {
+        assert_eq!(Document::parse("<title>\u{feff} a\u{85} </title>").title().as_deref(), Some("a\u{85}"));
     }
 }

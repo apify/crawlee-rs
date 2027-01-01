@@ -9,6 +9,7 @@ the tooling that keeps the two in sync.
 | `oracle/ts-resolve.mjs` | Node resolve hook that makes this possible: `.js` → `.ts` specifiers, `@crawlee/*` → `packages/*/src` |
 | `golden/*.json` | The recorded cases, committed. `crates/crawlee/tests/golden.rs` replays them against the Rust code |
 | `allowed-differences.md` | Every deliberate difference, with the reason |
+| `scenarios/` | Runs the same crawls with both implementations and compares what happened, see below. The Rust side is `crates/crawlee/examples/crawl_scenario.rs` |
 | `bench/cheerio-crawl.mts` | The benchmark workload for Crawlee for JS, the counterpart of `crates/crawlee/examples/bench_crawl.rs` |
 
 ## Regenerating the golden files
@@ -22,6 +23,26 @@ cargo test -p crawlee --test golden
 ```
 
 Node 22 or later is required, for type stripping.
+
+## Comparing whole crawls
+
+Do this before a release, and after changing the crawlers:
+
+```sh
+CRAWLEE_JS_DIR=../crawlee node conformance/scenarios/compare.mjs               # the written scenarios
+CRAWLEE_JS_DIR=../crawlee node conformance/scenarios/compare.mjs --random 100  # made-up ones
+```
+
+- A scenario is a small site, the crawler's options and what its handlers do. The written ones are in
+  `scenarios.mjs`; `random.mjs` makes up others from a seed.
+- Both crawls run against the same local server, and everything they did has to be the same: the calls
+  of the handlers, the requests the server got, the error messages, the statistics and the stored
+  files. The command exits with 1 if anything differs.
+- Every difference is a bug, or belongs in `allowed-differences.md`. The few listed there that
+  show up in a crawl are left out by `normalize` in `compare.mjs`.
+- To run one scenario again, give its name. That of a random one is made of its seed and number:
+  `compare.mjs --verbose r7-12` prints all that both sides did.
+- It takes about a minute for 100 scenarios on 4 cores.
 
 ## Running the benchmark
 
@@ -44,10 +65,5 @@ These follow the plan in `docs/plan.md`:
    through both implementations.
 2. **A real-world corpus.** Selector and link-extraction results on a sample of real pages, which
    measures the html5ever-vs-htmlparser2 divergence rate.
-3. **Scenario runs.**
-   - The same crawl, with about 15 canonical handlers written in both languages, run by both
-     implementations against the fixture server.
-   - The comparison covers the dataset contents, final request states, per-URL attempt counts
-     from the server log, and statistics counters.
-4. **Storage round trips.** Crawl with one implementation, then resume and read with the other.
+3. **Storage round trips.** Crawl with one implementation, then resume and read with the other.
    This needs the file-system backend first.

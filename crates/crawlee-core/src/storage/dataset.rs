@@ -178,6 +178,7 @@ impl Dataset {
         }
         let needed = limit.map(|limit| limit - items.len());
         if needed == Some(0) {
+            self.counters.read.fetch_add(1, Ordering::Relaxed);
             let stored = usize::try_from(self.backend.get_metadata().await?.item_count).unwrap_or(usize::MAX);
             return Ok(DatasetPage { total: stored + pushed, offset, count: items.len(), limit, desc, items });
         }
@@ -244,7 +245,6 @@ impl Dataset {
         Ok(out)
     }
 
-    /// Folds the items into `memo`, as [`for_each`](Self::for_each) visits them.
     /// [`reduce`](Self::reduce) without a memo: the first item is the memo, and `f` gets the items
     /// from the second (index 1) on, as `dataset.reduce(f)` in JS. `None` for an empty dataset.
     pub async fn reduce_first<T, F, Fut, E>(&self, options: DatasetListOptions, mut f: F) -> Result<Option<T>, E>
@@ -269,6 +269,7 @@ impl Dataset {
         Ok(memo)
     }
 
+    /// Folds the items into `memo`, as [`for_each`](Self::for_each) visits them.
     pub async fn reduce<T, M, F, Fut, E>(&self, options: DatasetListOptions, mut memo: M, mut f: F) -> Result<M, E>
     where
         T: DeserializeOwned,
@@ -416,8 +417,6 @@ impl Dataset {
     }
 }
 
-/// The pages [`Dataset::for_each`] walks: `limit` items at a time from `offset`, until
-/// `offset + limit` reaches the total.
 /// Items of a dataset, read one page at a time: what [`Dataset::values`] and
 /// [`Dataset::entries`] return. A [`Stream`] of the items, or, awaited, all of them (the
 /// `AsyncIterable & Promise` of JS).
@@ -455,6 +454,8 @@ impl<T: Send + 'static> IntoFuture for DatasetItems<T> {
     }
 }
 
+/// The pages [`Dataset::for_each`] walks: `limit` items at a time from `offset`, until
+/// `offset + limit` reaches the total.
 struct IterationPages {
     options: Option<DatasetListOptions>,
 }
