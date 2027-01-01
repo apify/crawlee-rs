@@ -362,8 +362,8 @@ impl<T: Transport> RedirectingClient<T> {
             set_cookies(&response.headers, &response.url, jar.as_ref()).await;
 
             let location =
-                response.status.is_redirection().then(|| response.header(LOCATION).map(str::to_owned)).flatten();
-            let Some(location) = location else {
+                response.headers.get(LOCATION).filter(|_| response.status.is_redirection()).map(decode_header);
+            let Some(location) = location.filter(|location| !location.is_empty()) else {
                 return Ok(response);
             };
             if options.redirect == RedirectMode::Manual {
@@ -412,41 +412,55 @@ impl<T: Transport> RedirectingClient<T> {
     }
 }
 
-/// Reads a small redirect body, so that its connection can be reused; a larger one is dropped
-/// and its connection closed.
+/// The text of a header value: UTF-8, or else Latin-1.
+fn decode_header(value: &HeaderValue) -> String {
+    let bytes = value.as_bytes();
+    std::str::from_utf8(bytes).map_or_else(|_| bytes.iter().copied().map(char::from).collect(), str::to_owned)
+}
+
+/// Reads a small redirect body, so that its connection can be reused; a larger one, or one that
+/// does not arrive at once, is dropped and its connection closed.
 async fn drain_redirect_body(mut body: ResponseBody) {
     const MAX_DRAINED: usize = 64 * 1024;
+    const MAX_WAIT: Duration = Duration::from_millis(100);
     if body.exact_len().is_some_and(|len| len > MAX_DRAINED as u64) {
         return;
     }
-    let mut read = 0;
-    while let Ok(Some(chunk)) = body.chunk().await {
-        read += chunk.len();
-        if read > MAX_DRAINED {
-            return;
+    let drain = async {
+        let mut read = 0;
+        while let Ok(Some(chunk)) = body.chunk().await {
+            read += chunk.len();
+            if read > MAX_DRAINED {
+                return;
+            }
         }
-    }
+    };
+    let _ = tokio::time::timeout(MAX_WAIT, drain).await;
 }
 
 /// Sets the `Cookie` header from the jar, merged with any explicit `Cookie` header of the request,
 /// whose cookies win on name clashes without being stored in the jar (`#applyCookies`).
 async fn apply_cookies(request: &mut HttpRequest, jar: &dyn CookieJar) {
-    let explicit = request.headers.get(COOKIE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_owned();
+    let explicit = request.headers.get(COOKIE).map(decode_header).unwrap_or_default();
     let header = async {
         if explicit.is_empty() {
             return jar.get_cookie_string(&request.url).await;
         }
         // A copy, so that the header's cookies are not kept in the session.
         let merged = jar.clone_jar().await?;
-        for pair in cookies::split_cookie_header(&explicit) {
+        // The jar would refuse cookies with a `__Host-` or `__Secure-` prefix, as they have no
+        // attributes here.
+        let (prefixed, others): (Vec<&str>, Vec<&str>) =
+            cookies::split_cookie_header(&explicit).partition(|pair| cookies::is_prefixed_pair(pair));
+        for pair in others {
             merged.set_cookie(pair, &request.url).await?;
         }
-        merged.get_cookie_string(&request.url).await
+        Ok(cookies::set_pairs(&merged.get_cookie_string(&request.url).await?, &prefixed))
     }
     .await;
     match header {
         Ok(header) if !header.is_empty() => {
-            if let Ok(header) = HeaderValue::from_str(&header) {
+            if let Ok(header) = HeaderValue::from_bytes(header.as_bytes()) {
                 request.headers.insert(COOKIE, header);
             }
         }
@@ -458,8 +472,7 @@ async fn apply_cookies(request: &mut HttpRequest, jar: &dyn CookieJar) {
 /// Stores the `Set-Cookie` headers of a response in the jar (`#setCookies`).
 async fn set_cookies(headers: &HeaderMap, url: &Url, jar: &dyn CookieJar) {
     for header in headers.get_all(SET_COOKIE) {
-        let Ok(header) = header.to_str() else { continue };
-        if let Err(error) = jar.set_cookie(header, url).await {
+        if let Err(error) = jar.set_cookie(&decode_header(header), url).await {
             tracing::warn!("Failed to set cookie for URL \"{url}\": {error}");
         }
     }
@@ -509,6 +522,14 @@ mod tests {
 
     type ScriptedResponse = (u16, Vec<(&'static str, &'static str)>);
 
+    /// A header value given as UTF-8, or as Latin-1 after `latin1:`.
+    fn header_value(value: &str) -> HeaderValue {
+        match value.strip_prefix("latin1:") {
+            Some(value) => HeaderValue::from_bytes(&value.chars().map(|c| c as u8).collect::<Vec<_>>()).unwrap(),
+            None => HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+        }
+    }
+
     /// Serves scripted responses and records what it was asked for.
     #[derive(Default)]
     struct Scripted {
@@ -522,7 +543,7 @@ mod tests {
             let (status, headers) = self.responses.lock().remove(0);
             let mut map = HeaderMap::new();
             for (name, value) in headers {
-                map.append(http::HeaderName::from_static(name), HeaderValue::from_static(value));
+                map.append(http::HeaderName::from_static(name), header_value(value));
             }
             let url = request.url.clone();
             self.seen.lock().push(request);
@@ -762,5 +783,75 @@ mod tests {
             "Invalid request URL 'file:///etc/passwd': unsupported URL scheme (only http and https are allowed)."
         );
         assert_eq!(client.transport().seen.lock().len(), 1, "the redirect target is never fetched");
+    }
+
+    /// Sends one request for `https://example.com/start` and returns the response's status and
+    /// the requests the transport saw.
+    async fn send_scripted(responses: Vec<ScriptedResponse>, cookie: Option<&str>) -> (u16, Vec<HttpRequest>) {
+        let transport = Scripted { responses: Mutex::new(responses), ..Default::default() };
+        let client = RedirectingClient::new(transport);
+        let mut request = HttpRequest::get(Url::parse("https://example.com/start").unwrap());
+        if let Some(cookie) = cookie {
+            request.headers.insert(COOKIE, header_value(cookie));
+        }
+        let response = client.send_request(request, &SendOptions::default()).await.unwrap();
+        (response.status.as_u16(), client.transport().seen.lock().clone())
+    }
+
+    /// Header bytes that are not ASCII are read as UTF-8, or else as Latin-1.
+    #[tokio::test]
+    async fn non_ascii_locations_and_cookies_are_followed_and_kept() {
+        for (location, cookie) in [("/é", "n=é; Path=/"), ("latin1:/é", "latin1:n=é; Path=/")] {
+            let redirect = (302, vec![("location", location), ("set-cookie", "a=1; Path=/"), ("set-cookie", cookie)]);
+            let (status, seen) = send_scripted(vec![redirect, (200, vec![])], Some("latin1:u=ü")).await;
+            assert_eq!(status, 200);
+            assert_eq!(seen[0].headers[COOKIE].as_bytes(), "u=ü".as_bytes());
+            assert_eq!(seen[1].url.as_str(), "https://example.com/%C3%A9");
+            assert_eq!(seen[1].headers[COOKIE].as_bytes(), "a=1; n=é; u=ü".as_bytes());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_location_is_no_redirect() {
+        let (status, seen) = send_scripted(vec![(302, vec![("location", "")])], None).await;
+        assert_eq!((status, seen.len()), (302, 1));
+    }
+
+    /// Cookies given in the request's `Cookie` header are sent whatever their name: the rules of
+    /// the `__Host-` and `__Secure-` prefixes are for servers that set cookies.
+    #[tokio::test]
+    async fn explicit_cookies_with_a_prefix_are_sent() {
+        let redirect =
+            (302, vec![("location", "/"), ("set-cookie", "__Host-a=0; Secure; Path=/"), ("set-cookie", "b=2")]);
+        let (_, seen) = send_scripted(vec![redirect, (200, vec![])], Some("__Host-a=1; __Secure-c=3; d=4")).await;
+        assert_eq!(seen[0].headers[COOKIE], "d=4; __Host-a=1; __Secure-c=3");
+        assert_eq!(seen[1].headers[COOKIE], "__Host-a=1; b=2; d=4; __Secure-c=3");
+    }
+
+    /// Answers with a redirect whose body stalls, then with a 200.
+    struct StallingRedirect;
+
+    #[async_trait]
+    impl Transport for StallingRedirect {
+        async fn fetch(&self, request: HttpRequest, _: &TransportOptions) -> Result<HttpResponse, HttpClientError> {
+            let mut headers = HeaderMap::new();
+            let status = if request.url.path() == "/next" {
+                StatusCode::OK
+            } else {
+                headers.insert(LOCATION, HeaderValue::from_static("/next"));
+                StatusCode::FOUND
+            };
+            let body = ResponseBody::from_stream(Chunks(vec![b"Moved"]), Some(50));
+            Ok(HttpResponse { status, headers, url: request.url, body })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_redirect_does_not_wait_for_a_body_that_stalls() {
+        let client = RedirectingClient::new(StallingRedirect);
+        let request = HttpRequest::get(Url::parse("https://example.com/").unwrap());
+        let options = SendOptions::default();
+        let response = tokio::time::timeout(Duration::from_secs(2), client.send_request(request, &options)).await;
+        assert_eq!(response.expect("does not wait").unwrap().status, StatusCode::OK);
     }
 }
