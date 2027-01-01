@@ -20,6 +20,7 @@ cssparser.workspace = true
 ego-tree.workspace = true
 encoding_rs.workspace = true
 fancy-regex.workspace = true
+html5ever.workspace = true
 http.workspace = true
 indexmap.workspace = true
 parking_lot.workspace = true
