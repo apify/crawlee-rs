@@ -5,14 +5,13 @@
 //! `lastmod` of sitemaps and the `Retry-After` header.
 
 use std::iter::Peekable;
-use std::vec::IntoIter;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 
 /// `Date.parse(text)` of JavaScript; `None` for `NaN`. A time without an offset is local time in
 /// JavaScript, and UTC here, so that the result does not depend on the machine.
 pub fn parse_date(text: &str) -> Option<DateTime<Utc>> {
-    let mut scanner = Scanner { tokens: tokenize(text).into_iter().peekable() };
+    let mut scanner = Scanner { tokens: Tokens { rest: text }.peekable() };
     let (mut day, mut time, mut zone) = (Day::default(), Time::default(), Zone::default());
 
     let mut next = match read_iso(&mut scanner, &mut day, &mut time, &mut zone) {
@@ -140,76 +139,86 @@ enum Keyword {
     Other,
 }
 
-fn keyword(word: &[char]) -> Keyword {
-    let prefix: String = word.iter().take(3).map(char::to_ascii_lowercase).collect();
+fn keyword(word: &str) -> Keyword {
     const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-    if let Some(month) = MONTHS.iter().position(|name| *name == prefix) {
-        return Keyword::Month(month as u32 + 1);
-    }
-    if word.len() > 3 {
-        return Keyword::Other;
-    }
-    match prefix.as_str() {
-        "am" => Keyword::HalfDay(0),
-        "pm" => Keyword::HalfDay(12),
-        "ut" | "utc" | "z" | "gmt" => Keyword::Zone(0),
-        "edt" => Keyword::Zone(-4),
-        "cdt" | "est" => Keyword::Zone(-5),
-        "cst" | "mdt" => Keyword::Zone(-6),
-        "mst" | "pdt" => Keyword::Zone(-7),
-        "pst" => Keyword::Zone(-8),
-        "t" => Keyword::TimeSeparator,
-        _ => Keyword::Other,
+    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
+    match word.len() {
+        1 if is("t") => Keyword::TimeSeparator,
+        1 if is("z") => Keyword::Zone(0),
+        1 => Keyword::Other,
+        2 if is("am") => Keyword::HalfDay(0),
+        2 if is("pm") => Keyword::HalfDay(12),
+        2 if is("ut") => Keyword::Zone(0),
+        2 => Keyword::Other,
+        3 if is("utc") || is("gmt") => Keyword::Zone(0),
+        3 if is("edt") => Keyword::Zone(-4),
+        3 if is("cdt") || is("est") => Keyword::Zone(-5),
+        3 if is("cst") || is("mdt") => Keyword::Zone(-6),
+        3 if is("mst") || is("pdt") => Keyword::Zone(-7),
+        3 if is("pst") => Keyword::Zone(-8),
+        // A month counts by its first three letters, whatever follows them.
+        _ => word
+            .get(..3)
+            .and_then(|start| MONTHS.iter().position(|month| start.eq_ignore_ascii_case(month)))
+            .map_or(Keyword::Other, |month| Keyword::Month(month as u32 + 1)),
     }
 }
 
-fn tokenize(text: &str) -> Vec<Token> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while let Some(&c) = chars.get(i) {
-        let start = i;
-        i += 1;
-        let run = |wanted: fn(char) -> bool| start + chars[start..].iter().take_while(|c| wanted(**c)).count();
-        tokens.push(match c {
-            '0'..='9' => {
-                i = run(|c| c.is_ascii_digit());
-                let value = chars[start..i]
-                    .iter()
-                    .skip_while(|c| **c == '0')
-                    .take(9)
-                    .fold(0, |value, c| value * 10 + i64::from(*c as u32 - '0' as u32));
-                Token::Number { value, digits: i - start }
-            }
+struct Tokens<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Tokens<'a> {
+    /// Takes what `wanted` holds for at the start of the rest.
+    fn take(&mut self, wanted: impl Fn(char) -> bool) -> &'a str {
+        let (taken, rest) = self.rest.split_at(self.rest.find(|c| !wanted(c)).unwrap_or(self.rest.len()));
+        self.rest = rest;
+        taken
+    }
+}
+
+impl Iterator for Tokens<'_> {
+    type Item = Token;
+
+    fn next(&mut self) -> Option<Token> {
+        let c = self.rest.chars().next()?;
+        if c.is_ascii_digit() {
+            let number = self.take(|c| c.is_ascii_digit());
+            let significant = number.trim_start_matches('0').bytes().take(9);
+            let value = significant.fold(0, |value, digit| value * 10 + i64::from(digit - b'0'));
+            return Some(Token::Number { value, digits: number.len() });
+        }
+        if c >= 'A' && !crate::js::is_whitespace(c) {
+            let word = self.take(|c| c >= 'A' && !crate::js::is_whitespace(c));
+            return Some(Token::Word { keyword: keyword(word), length: word.len() });
+        }
+        self.rest = &self.rest[c.len_utf8()..];
+        Some(match c {
             ':' | '-' | '+' | '.' | ')' => Token::Symbol(c),
-            _ if crate::js::is_whitespace(c) => Token::Space,
-            _ if c >= 'A' => {
-                i = run(|c| c >= 'A' && !crate::js::is_whitespace(c));
-                Token::Word { keyword: keyword(&chars[start..i]), length: i - start }
-            }
             '(' => {
                 let mut depth = 1;
-                while depth > 0 && i < chars.len() {
-                    depth += match chars[i] {
+                let end = self.rest.find(|c| {
+                    depth += match c {
                         '(' => 1,
                         ')' => -1,
                         _ => 0,
                     };
-                    i += 1;
-                }
+                    depth == 0
+                });
+                self.rest = end.map_or("", |end| &self.rest[end + 1..]);
                 Token::Unknown
             }
+            _ if crate::js::is_whitespace(c) => Token::Space,
             _ => Token::Unknown,
-        });
+        })
     }
-    tokens
 }
 
-struct Scanner {
-    tokens: Peekable<IntoIter<Token>>,
+struct Scanner<'a> {
+    tokens: Peekable<Tokens<'a>>,
 }
 
-impl Scanner {
+impl Scanner<'_> {
     fn next(&mut self) -> Option<Token> {
         self.tokens.next()
     }
@@ -244,7 +253,7 @@ enum Iso {
 }
 
 /// Reads `[+-YY]YYYY[-MM[-DD]][THH:mm[:ss[.sss]][Z|+-HH:mm]]`.
-fn read_iso(scanner: &mut Scanner, day: &mut Day, time: &mut Time, zone: &mut Zone) -> Iso {
+fn read_iso(scanner: &mut Scanner<'_>, day: &mut Day, time: &mut Time, zone: &mut Zone) -> Iso {
     if let Some(Token::Symbol(sign @ ('+' | '-'))) = scanner.peek() {
         scanner.next();
         let Some(year) = scanner.fixed(6, i64::from(sign == '-')..=999_999) else {
@@ -284,7 +293,7 @@ fn read_iso(scanner: &mut Scanner, day: &mut Day, time: &mut Time, zone: &mut Zo
     Iso::Complete
 }
 
-fn read_iso_time(scanner: &mut Scanner, time: &mut Time, zone: &mut Zone) -> Option<()> {
+fn read_iso_time(scanner: &mut Scanner<'_>, time: &mut Time, zone: &mut Zone) -> Option<()> {
     let hour = scanner.fixed(2, 0..=24)?;
     // 24:00 is the end of the day; nothing else starts with 24.
     let last = if hour == 24 { 0 } else { 59 };

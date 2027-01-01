@@ -29,7 +29,9 @@ pub enum LinkExtractionError {
 
 /// Checks whether `selector` can be used with [`extract_links`].
 pub fn is_streaming_selector(selector: &str) -> bool {
-    selector.parse::<Selector>().is_ok()
+    // `lol_html` would match these on every element with the attribute, and CSS matches none.
+    const EMPTY_AFFIXES: [&str; 6] = ["^=\"\"", "^=''", "$=\"\"", "$=''", "*=\"\"", "*=''"];
+    !EMPTY_AFFIXES.iter().any(|affix| selector.contains(affix)) && selector.parse::<Selector>().is_ok()
 }
 
 /// Extracts the `href` of every element matching `selector` and resolves it to an absolute URL.
@@ -274,5 +276,14 @@ mod tests {
     fn a_base_keeps_a_no_break_space() {
         assert_eq!(links("<base href=\"/b/\u{a0}\"><a href=x>", "https://a.test/"), ["https://a.test/b/x"]);
         assert_eq!(links("<base href=\"\u{a0}/b/\"><a href=x>", "https://a.test/"), ["https://a.test/%C2%A0/b/x"]);
+    }
+
+    /// CSS matches `[href^=""]` on no element, and `lol_html` on every one with the attribute.
+    #[test]
+    fn empty_affix_selectors_do_not_stream() {
+        for selector in [r#"a[href^=""]"#, "[href$='']", r#"a, a[href*=""]"#] {
+            assert!(!is_streaming_selector(selector), "{selector}");
+        }
+        assert!(is_streaming_selector(r#"a[href=""], a[href^="/"]"#));
     }
 }
