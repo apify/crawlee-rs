@@ -238,6 +238,13 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
   - A number beyond the range of a double (`1e400`) is a parse error in JSON, and `Infinity` in JS.
   - The extended unique key uppercases only the ASCII letters of a method.
   - UTF-16 without a byte order mark is read as little-endian, where iconv-lite guesses the order.
+  - Request headers named `X-A` and `x-a` are sent as two lines, which JS joins to one
+    (`x-a: 1, 2`). A header with an empty value is sent, and JS leaves it out; `crawlee-impit`
+    does too.
+  - A redirect with two `Location` headers goes to the first one; JS joins them to one URL.
+  - Cookies with `Domain=..example.com` or `Domain=[::1]` are refused, and a cookie with a space in
+    its `Path` is not sent.
+  - Links after a `<plaintext>` are text, as in browsers; htmlparser2 finds them.
 
 ## Differences to fix
 
