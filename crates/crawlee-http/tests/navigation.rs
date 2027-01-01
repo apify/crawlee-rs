@@ -88,7 +88,7 @@ async fn serve(hits: Arc<AtomicUsize>) -> SocketAddr {
         .route(
             "/echo",
             get(|headers: axum::http::HeaderMap| async move {
-                let value = headers.get("x-hook").and_then(|v| v.to_str().ok()).unwrap_or("none").to_owned();
+                let value = headers.get("x-hook").map_or("none".into(), |v| String::from_utf8_lossy(v.as_bytes()));
                 Html(format!("<title>{value}</title>"))
             }),
         )
@@ -221,6 +221,26 @@ async fn loaded_url_is_set_right_after_the_navigation() {
     crawler.run([format!("http://{addr}/json-404")]).await.unwrap();
     let url = Some(format!("http://{addr}/json-404"));
     assert_eq!(*seen.lock(), [("hook", url.clone()), ("failed", url)]);
+}
+
+/// An unsupported content type marks the request as not to be retried, as in JS.
+#[tokio::test]
+async fn an_unsupported_content_type_sets_no_retry() {
+    let addr = serve(Arc::new(AtomicUsize::new(0))).await;
+    let seen = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let crawler = HttpCrawler::builder_with_options(options())
+        .services(Services::in_memory())
+        .max_request_retries(2)
+        .request_handler(|_ctx: HttpContext| async move { Ok(()) })
+        .failed_request_handler(move |ctx: BasicContext, _err: Arc<anyhow::Error>| {
+            log.lock().push((ctx.request().no_retry, ctx.request().retry_count));
+            async move { Ok(()) }
+        })
+        .build()
+        .unwrap();
+    crawler.run([format!("http://{addr}/stream.bin")]).await.unwrap();
+    assert_eq!(*seen.lock(), [(true, 0)]);
 }
 
 #[tokio::test]
@@ -549,6 +569,18 @@ async fn pre_navigation_hooks_can_await_and_change_the_request() {
     assert_eq!(titles, [("/echo".to_owned(), "first+second".to_owned())]);
 }
 
+/// Header values are not limited to ASCII.
+#[tokio::test]
+async fn non_ascii_header_values_are_sent() {
+    let options = options().pre_navigation_hook(|mut ctx: BasicContext| async move {
+        ctx.request_mut().headers.insert("x-hook".into(), "é".into());
+        Ok(ctx)
+    });
+    let (titles, errors) = titles(options, &["/echo"]).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(titles, [("/echo".to_owned(), "é".to_owned())]);
+}
+
 /// A post-navigation hook can replace the response, as returning `{ response }` does in JS. The
 /// content type is then taken from the new response.
 #[tokio::test]
@@ -704,6 +736,53 @@ async fn skip_navigation_runs_the_handler_without_a_response() {
             "enqueue": message("enqueue_links"),
         })]
     );
+}
+
+/// `skip_navigation` set by a hook skips what is left of the navigation, as in JS, where the flag
+/// is read before every step.
+#[tokio::test]
+async fn a_hook_can_skip_the_navigation() {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let addr = serve(hits.clone()).await;
+    for (in_pre_hook, fetched) in [(true, 0), (false, 1)] {
+        hits.store(0, Ordering::SeqCst);
+        let later_hooks = Arc::new(AtomicUsize::new(0));
+        let (pre, post) = (later_hooks.clone(), later_hooks.clone());
+        let options = options()
+            .pre_navigation_hook(move |mut ctx: BasicContext| async move {
+                ctx.request_mut().crawlee.skip_navigation = in_pre_hook.then_some(true);
+                Ok(ctx)
+            })
+            .pre_navigation_hook(move |ctx: BasicContext| {
+                pre.fetch_add(usize::from(in_pre_hook), Ordering::SeqCst);
+                async move { Ok(ctx) }
+            })
+            .post_navigation_hook(move |mut ctx: PostNavigationContext| async move {
+                ctx.request_mut().crawlee.skip_navigation = Some(true);
+                Ok(ctx)
+            })
+            .post_navigation_hook(move |ctx: PostNavigationContext| {
+                post.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(ctx) }
+            });
+        let handled = Arc::new(AtomicUsize::new(0));
+        let count = handled.clone();
+        let crawler = HttpCrawler::builder_with_options(options)
+            .services(Services::in_memory())
+            .max_request_retries(0)
+            .request_handler(move |ctx: HttpContext| {
+                let error = ctx.json::<Value>().unwrap_err().to_string();
+                assert!(error.ends_with("`skip_navigation` was used"), "{error}");
+                count.fetch_add(1, Ordering::SeqCst);
+                async move { Ok(()) }
+            })
+            .build()
+            .unwrap();
+        crawler.run([format!("http://{addr}/ok")]).await.unwrap();
+        assert_eq!(handled.load(Ordering::SeqCst), 1);
+        assert_eq!(hits.load(Ordering::SeqCst), fetched);
+        assert_eq!(later_hooks.load(Ordering::SeqCst), 0, "no later hook ran");
+    }
 }
 
 /// Sets its flag when dropped.

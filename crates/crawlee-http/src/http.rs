@@ -276,6 +276,8 @@ fn parse_content_type(header: &str) -> ContentType {
     let charset = parameters.and_then(|parameters| {
         parse_parameters(&parameters.chars().collect::<Vec<_>>()).find(|(key, _)| key == "charset").map(|(_, v)| v)
     });
+    // An empty one is none.
+    let charset = charset.filter(|charset| !charset.is_empty());
     ContentType { mime, charset }
 }
 
@@ -566,6 +568,14 @@ impl HttpContext {
         self.navigated("text").body.text()
     }
 
+    /// Makes error snapshots of this page save its body.
+    pub(crate) fn save_body_in_error_snapshots(&self) {
+        if let Some(response) = &self.response {
+            let body = response.body.clone();
+            self.basic.set_error_snapshot_html(move || body.text().to_owned());
+        }
+    }
+
     /// The body deserialized into `T` (no intermediate JSON tree), when the response is
     /// `application/json`; `None` for any other type, as the `json` getter of Crawlee for JS is
     /// `null` then. Use `serde_json::from_str(ctx.text())` to parse other types.
@@ -662,12 +672,12 @@ impl HttpPipeline {
             }
             let name = HeaderName::from_bytes(name.as_bytes())
                 .map_err(|_| NonRetryableError::new(format!("Invalid header name '{name}'")))?;
-            let value = HeaderValue::from_str(value)
+            let value = HeaderValue::from_bytes(value.as_bytes())
                 .map_err(|_| NonRetryableError::new(format!("Invalid value of header '{name}'")))?;
             headers.append(name, value);
         }
         if let Some(cookies) = merged_cookies.filter(|cookies| !cookies.is_empty()) {
-            let value = HeaderValue::from_str(&cookies)
+            let value = HeaderValue::from_bytes(cookies.as_bytes())
                 .map_err(|_| NonRetryableError::new("Invalid value of header 'Cookie'".to_owned()))?;
             headers.insert(http::header::COOKIE, value);
         }
@@ -728,7 +738,8 @@ impl HttpPipeline {
         if status_codes.additional_http_error_status_codes.contains(&status) {
             return anyhow::anyhow!("{status} - Error status code was set by user.");
         }
-        let preview: String = text.chars().take(100).collect();
+        // `body.slice(0, 100)`, which counts UTF-16 units.
+        let preview = String::from_utf16_lossy(&text.encode_utf16().take(100).collect::<Vec<_>>());
         anyhow::anyhow!("{status} - Internal Server Error: {preview}")
     }
 
@@ -837,9 +848,11 @@ impl Middleware<BasicContext> for HttpPipeline {
 
     async fn run(&self, mut ctx: BasicContext) -> anyhow::Result<HttpContext> {
         // Nothing is fetched: the hooks and the navigation are skipped, and the handler gets a
-        // context without a response (`skipNavigation`).
+        // context without a response (`skipNavigation`). A hook can set it too, which skips what
+        // comes after the hook.
+        let skipped = |ctx: BasicContext| HttpContext { basic: ctx, response: None, document: Arc::default() };
         if ctx.request().skip_navigation() {
-            return Ok(HttpContext { basic: ctx, response: None, document: Arc::default() });
+            return Ok(skipped(ctx));
         }
         ctx.request_mut().set_state(RequestState::BeforeNav);
 
@@ -848,6 +861,9 @@ impl Middleware<BasicContext> for HttpPipeline {
         let window = ctx.timeout_window(self.options.navigation_timeout);
         for hook in &self.options.pre_navigation_hooks {
             ctx = self.within_window(&window, hook(ctx)).await?;
+            if ctx.request().skip_navigation() {
+                return Ok(skipped(ctx));
+            }
         }
         let http_request = self.build_request(&ctx)?;
 
@@ -890,10 +906,18 @@ impl Middleware<BasicContext> for HttpPipeline {
 
         // `abortDownloadOfBody`, then the user's hooks: all before the body is read.
         let content_type = ContentType::from_response(&response.headers, &response.url);
-        self.check_content_type(ctx.status_codes(), &request_url, response.status.as_u16(), &content_type)?;
+        if let Err(err) =
+            self.check_content_type(ctx.status_codes(), &request_url, response.status.as_u16(), &content_type)
+        {
+            ctx.request_mut().no_retry = true;
+            return Err(err);
+        }
         let mut navigated = PostNavigationContext { context: ctx, response };
         for hook in &self.options.post_navigation_hooks {
             navigated = self.within_window(&window, hook(navigated)).await?;
+            if navigated.context.request().skip_navigation() {
+                return Ok(skipped(navigated.context));
+            }
         }
         // A hook may have replaced the response, or extended the window the body is read in.
         let PostNavigationContext { context: ctx, mut response } = navigated;
@@ -939,9 +963,12 @@ impl Middleware<BasicContext> for HttpPipeline {
                 encoding = Charset::utf_8();
             }
             content_type.charset = Some("utf8".to_owned());
-        } else if content_type.charset.is_none() && self.options.suggest_response_encoding.is_none() {
-            // No charset to go by: `utf8`, as `encodeResponse` falls back to.
-            content_type.charset = Some("utf8".to_owned());
+        } else if let Some(forced) = self.options.force_response_encoding {
+            content_type.charset = forced.buffer_encoding().map(str::to_owned);
+        } else if content_type.charset.is_none() {
+            // The suggested one, or `utf8`, as `encodeResponse` falls back to.
+            let suggested = self.options.suggest_response_encoding.and_then(|suggested| suggested.buffer_encoding());
+            content_type.charset = Some(suggested.unwrap_or("utf8").to_owned());
         }
 
         ctx.status_codes().throw_on_blocked_request(status)?;
@@ -954,12 +981,11 @@ impl Middleware<BasicContext> for HttpPipeline {
 
         let response =
             Response { status: status_code, headers, url, content_type, body: Arc::new(Body::new(body, encoding)) };
-        // `context.body` is a string, which error snapshots save, only for HTML and XML in JS.
-        if response.content_type.is_html_or_xml() {
-            let body = response.body.clone();
-            ctx.set_error_snapshot_html(move || body.text().to_owned());
-        }
         let http_ctx = HttpContext { basic: ctx, response: Some(response), document: Arc::default() };
+        // `context.body` is a string, which error snapshots save, only for HTML and XML in JS.
+        if http_ctx.content_type().is_html_or_xml() {
+            http_ctx.save_body_in_error_snapshots();
+        }
         if http_ctx.status_codes().retry_on_blocked
             && let Some(reason) = self.blocked_reason(&http_ctx).await?
         {
@@ -1054,6 +1080,11 @@ mod tests {
         assert_eq!(error(r#"{"message":"","code":7}"#), "500 - { message: '', code: 7 }");
         assert_eq!(error(r#"{"error":"x"}"#), "500 - { error: 'x' }");
 
+        // The first 100 UTF-16 units of another body, as `slice` counts.
+        let text = parse_content_type("text/plain");
+        let error = |body: &str| pipeline.error_status(&StatusCodeOptions::default(), 500, &text, body).to_string();
+        assert_eq!(error(&"😀".repeat(60)), format!("500 - Internal Server Error: {}", "😀".repeat(50)));
+
         // The allowed types in the order they were added, as JS's `Set`.
         let error = pipeline
             .check_content_type(&StatusCodeOptions::default(), "https://a.test/", 200, &parse_content_type("image/png"))
@@ -1087,6 +1118,7 @@ mod tests {
         assert_eq!(content_type(Some("text/html; foo"), url), pair("text/html", None));
         assert_eq!(content_type(Some(r#"text/html;;charset="x""#), url), pair("text/html", Some("x")));
         assert_eq!(content_type(Some("text/html; charset=a; charset=b"), url), pair("text/html", Some("a")));
+        assert_eq!(content_type(Some("text/html; charset="), url), pair("text/html", None), "an empty one is none");
     }
 
     /// Without a valid `Content-Type`, the type comes from the extension of the URL's path, as

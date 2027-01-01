@@ -45,10 +45,10 @@ enum Repr {
 
 /// A character encoding of response bodies.
 ///
-/// The second field is whether its label is one of Node's `Buffer` encodings, which Crawlee for
+/// The second field is its label if that is one of Node's `Buffer` encodings, which Crawlee for
 /// JS reads a body in as it is, where it transcodes the others to UTF-8.
 #[derive(Clone, Copy)]
-pub struct Charset(Repr, bool);
+pub struct Charset(Repr, Option<&'static str>);
 
 impl PartialEq for Charset {
     fn eq(&self, other: &Self) -> bool {
@@ -58,24 +58,24 @@ impl PartialEq for Charset {
 
 impl Eq for Charset {}
 
-/// `Buffer.isEncoding(label)` for the labels that name a character encoding.
-fn is_buffer_encoding(label: &str) -> bool {
+/// The label, if it is one `Buffer.isEncoding(label)` accepts that names a character encoding.
+fn buffer_encoding(label: &str) -> Option<&'static str> {
     ["utf8", "utf-8", "ascii", "latin1", "binary", "ucs2", "ucs-2", "utf16le", "utf-16le"]
-        .iter()
-        .any(|encoding| label.eq_ignore_ascii_case(encoding))
+        .into_iter()
+        .find(|encoding| label.eq_ignore_ascii_case(encoding))
 }
 
 impl Charset {
     /// UTF-8.
     pub fn utf_8() -> Self {
-        Charset(Repr::Whatwg(UTF_8), true)
+        Charset(Repr::Whatwg(UTF_8), Some("utf-8"))
     }
 
     /// The encoding of a `charset` label: as the WHATWG Encoding Standard resolves it (browsers),
     /// else as `iconv-lite` does (Crawlee for JS). `None` for a label neither knows.
     pub fn for_label(label: &str) -> Option<Self> {
         let label = label.trim();
-        let buffer_encoding = is_buffer_encoding(label);
+        let buffer_encoding = buffer_encoding(label);
         if let Some(encoding) = Encoding::for_label(label.as_bytes()) {
             return Some(Charset(Repr::Whatwg(encoding), buffer_encoding));
         }
@@ -128,6 +128,11 @@ impl Charset {
     /// `Buffer` encodings (`utf8`, `latin1`, `ascii`, `utf16le`, …). Bodies in the others are
     /// transcoded to UTF-8.
     pub fn is_buffer_encoding(&self) -> bool {
+        self.1.is_some()
+    }
+
+    /// The label of an encoding that [`is_buffer_encoding`](Self::is_buffer_encoding).
+    pub(crate) fn buffer_encoding(&self) -> Option<&'static str> {
         self.1
     }
 
@@ -159,7 +164,7 @@ impl Default for Charset {
 
 impl From<&'static Encoding> for Charset {
     fn from(encoding: &'static Encoding) -> Self {
-        Charset(Repr::Whatwg(encoding), encoding == UTF_8 || encoding == encoding_rs::UTF_16LE)
+        Charset(Repr::Whatwg(encoding), buffer_encoding(encoding.name()))
     }
 }
 

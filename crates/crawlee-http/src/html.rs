@@ -652,6 +652,8 @@ pub struct HtmlLayer;
 impl Middleware<HttpContext> for HtmlLayer {
     type Out = HtmlContext;
     async fn run(&self, http: HttpContext) -> anyhow::Result<HtmlContext> {
+        // `context.body` is a string for every type in `CheerioCrawler`, and error snapshots save it.
+        http.save_body_in_error_snapshots();
         Ok(HtmlContext { http })
     }
 }
