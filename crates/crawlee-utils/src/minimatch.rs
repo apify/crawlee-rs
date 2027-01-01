@@ -31,6 +31,8 @@ const ESC_OPEN: &str = "\0OPEN\0";
 const ESC_CLOSE: &str = "\0CLOSE\0";
 const ESC_COMMA: &str = "\0COMMA\0";
 const ESC_PERIOD: &str = "\0PERIOD\0";
+/// A `}` that closes nothing, because a comma set goes on after it (`{a},b}`).
+const ESC_REWRITTEN_CLOSE: &str = "\0RCLOS\0";
 
 fn escape_braces(s: &str) -> String {
     s.replace("\\\\", ESC_SLASH)
@@ -44,6 +46,7 @@ fn unescape_braces(s: &str) -> String {
     s.replace(ESC_SLASH, "\\")
         .replace(ESC_OPEN, "{")
         .replace(ESC_CLOSE, "}")
+        .replace(ESC_REWRITTEN_CLOSE, "}")
         .replace(ESC_COMMA, ",")
         .replace(ESC_PERIOD, ".")
 }
@@ -188,7 +191,7 @@ fn expand_sequence(body: &str, alpha: bool) -> Vec<String> {
     if reverse {
         incr = -incr;
     }
-    let pad = n.iter().any(|s| is_padded(s));
+    let pad = is_padded(n[0]) || is_padded(n[1]);
     let mut out = Vec::new();
     let mut i = x;
     while (if reverse { i >= y } else { i <= y }) && out.len() < EXPANSION_MAX {
@@ -233,7 +236,7 @@ fn combine(acc: &[String], pre: &str, values: &[String], drop_empties: bool) -> 
 fn is_numeric_sequence(body: &str) -> bool {
     let parts: Vec<&str> = body.split("..").collect();
     let int = |s: &str| {
-        let d = s.strip_prefix('-').unwrap_or(s);
+        let d = s.strip_prefix(['-', '+']).unwrap_or(s);
         !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
     };
     (parts.len() == 2 || parts.len() == 3) && parts.iter().all(|p| int(p))
@@ -243,13 +246,98 @@ fn is_alpha_sequence(body: &str) -> bool {
     let parts: Vec<&str> = body.split("..").collect();
     let letter = |s: &str| s.len() == 1 && s.bytes().all(|b| b.is_ascii_alphabetic());
     let int = |s: &str| {
-        let d = s.strip_prefix('-').unwrap_or(s);
+        let d = s.strip_prefix(['-', '+']).unwrap_or(s);
         !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
     };
     (parts.len() == 2 || parts.len() == 3)
         && letter(parts[0])
         && letter(parts[1])
         && (parts.len() == 2 || int(parts[2]))
+}
+
+/// What is in braces that are neither a set nor a sequence (`scanLiteralBody`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LiteralBody {
+    Plain,
+    /// It has a `..` outside of nested braces.
+    TopLevelSequence,
+    /// A sequence in nested braces expands.
+    NestedSequence,
+}
+
+fn scan_literal_body(body: &str, max_inner_depth: usize) -> LiteralBody {
+    #[derive(Default)]
+    struct Frame {
+        start: usize,
+        dollar: bool,
+        has_child: bool,
+        has_dots: bool,
+        has_valid: bool,
+    }
+    if !body.contains("..") {
+        return LiteralBody::Plain;
+    }
+    let bytes = body.as_bytes();
+    let mut frames: Vec<Frame> = Vec::new();
+    let mut has_nested = false;
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'{' => {
+                if let Some(top) = frames.last_mut() {
+                    top.has_child = true;
+                }
+                frames.push(Frame { start: i, dollar: i > 0 && bytes[i - 1] == b'$', ..Frame::default() });
+            }
+            b'}' => {
+                let Some(frame) = frames.pop() else { continue };
+                let inner = &body[frame.start + 1..i];
+                let expands = !frame.dollar
+                    && if frame.has_child {
+                        !frame.has_dots && frame.has_valid
+                    } else {
+                        frame.has_dots
+                            && frames.len() < max_inner_depth
+                            && (is_numeric_sequence(inner) || is_alpha_sequence(inner))
+                    };
+                match frames.last_mut() {
+                    Some(parent) => parent.has_valid |= expands,
+                    None => has_nested |= expands,
+                }
+            }
+            b'.' if bytes.get(i + 1) == Some(&b'.') => {
+                let rest = &body[i + 2..];
+                let closes = rest.starts_with(ESC_REWRITTEN_CLOSE);
+                match frames.last_mut() {
+                    Some(top) => top.has_dots |= !closes && !rest.starts_with('}'),
+                    None if !closes && !rest.is_empty() => return LiteralBody::TopLevelSequence,
+                    None => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    if has_nested { LiteralBody::NestedSequence } else { LiteralBody::Plain }
+}
+
+/// Where a `}` in `post` closes the braces before it in bash, which has a `,` or `..` in front of
+/// it (`runsPast`).
+fn runs_past(post: &str) -> Option<usize> {
+    let bytes = post.as_bytes();
+    let (mut depth, mut separated) = (0usize, false);
+    for (i, &c) in bytes.iter().enumerate() {
+        match c {
+            b'{' => depth += 1,
+            b'}' if depth > 0 => depth -= 1,
+            b'}' if separated => return Some(i),
+            b',' if depth == 0 => separated = true,
+            b'.' if depth == 0 && bytes.get(i + 1) == Some(&b'.') => {
+                let rest = &post[i + 2..];
+                separated |= !rest.starts_with('}') && !rest.starts_with(ESC_REWRITTEN_CLOSE);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn expand_inner(s: &str, depth: usize, mut is_top: bool) -> Vec<String> {
@@ -262,17 +350,21 @@ fn expand_inner(s: &str, depth: usize, mut is_top: bool) -> Vec<String> {
     let mut first_group = true;
     let mut s = s.to_owned();
     let mut masked = s.clone();
+    // Once one of these fails, it does for every later tail.
+    let (mut comma_set_may_follow, mut may_run_past) = (true, true);
+    // Literal text in front of the next set, as in `{a}{1..3}`.
+    let mut pending = String::new();
     loop {
-        let Some(m) = balanced(&s, &masked) else {
-            return combine(&acc, &s, &[String::new()], drop_empties);
+        let Some(mut m) = balanced(&s, &masked) else {
+            return combine(&acc, &(pending + &s), &[String::new()], drop_empties);
         };
         if m.unmatched {
             masked = mask_unmatched_opens(&masked);
         }
-        let literal = |acc: &[String]| {
-            combine(acc, &format!("{}{{{}}}{}", m.pre, m.body, m.post), &[String::new()], drop_empties)
-        };
-        if m.pre.ends_with('$') {
+        let after_dollar = m.pre.ends_with('$');
+        let own_pre = m.pre.len();
+        m.pre = std::mem::take(&mut pending) + &m.pre;
+        if after_dollar {
             acc =
                 combine(&acc, &format!("{}{{{}}}", m.pre, m.body), &[String::new()], drop_empties && m.post.is_empty());
             first_group = false;
@@ -287,14 +379,47 @@ fn expand_inner(s: &str, depth: usize, mut is_top: bool) -> Vec<String> {
         let is_sequence = is_numeric_sequence(&m.body) || alpha;
         let is_options = m.body.contains(',');
         if !is_sequence && !is_options {
-            if rewrites < EXPANSION_MAX_REWRITES && comma_set_follows(&m.post) {
-                rewrites += 1;
-                masked = format!("{}{ESC_CLOSE}{}", &masked[..m.end], &masked[m.end + 1..]);
-                s = format!("{}{{{}{ESC_CLOSE}{}", m.pre, m.body, m.post);
-                is_top = true;
+            let literal = scan_literal_body(&m.body, EXPANSION_MAX_DEPTH - depth);
+            if !m.post.is_empty() && literal != LiteralBody::TopLevelSequence {
+                if comma_set_may_follow && rewrites < EXPANSION_MAX_REWRITES {
+                    if comma_set_follows(&m.post) {
+                        rewrites += 1;
+                        masked = format!("{}{ESC_REWRITTEN_CLOSE}{}", &masked[..m.end], &masked[m.end + 1..]);
+                        let own_pre = m.pre.split_off(m.pre.len() - own_pre);
+                        s = format!("{own_pre}{{{}{ESC_REWRITTEN_CLOSE}{}", m.body, m.post);
+                        pending = m.pre;
+                        is_top = true;
+                        continue;
+                    }
+                    comma_set_may_follow = false;
+                }
+                if may_run_past {
+                    if let Some(past) = runs_past(&m.post) {
+                        first_group = false;
+                        pending = format!("{}{{{}}}{}", m.pre, m.body, &m.post[..=past]);
+                        s = m.post.split_off(past + 1);
+                        masked = masked[m.end + 1 + past + 1..].to_owned();
+                        continue;
+                    }
+                    may_run_past = false;
+                }
+            }
+            first_group = false;
+            masked = masked[m.end + 1..].to_owned();
+            if literal != LiteralBody::NestedSequence {
+                pending = format!("{}{{{}}}", m.pre, m.body);
+                s = m.post;
                 continue;
             }
-            return literal(&acc);
+            // Bash keeps the braces around a sequence: `{a{1..2}}` is `{a1} {a2}`.
+            let inner: Vec<String> =
+                expand_inner(&m.body, depth + 1, false).into_iter().map(|v| format!("{{{v}}}")).collect();
+            acc = combine(&acc, &m.pre, &inner, drop_empties && m.post.is_empty());
+            if m.post.is_empty() {
+                break;
+            }
+            s = m.post;
+            continue;
         }
         if first_group {
             drop_empties = is_top && !is_sequence;
@@ -1229,6 +1354,31 @@ mod tests {
         assert_eq!(expand("a{b}c"), ["a{b}c"]);
         assert_eq!(expand("${a,b}"), ["${a,b}"]);
         assert_eq!(expand("a\\{b,c}"), ["a{b,c}"]);
+    }
+
+    /// The sets in and after braces that are no set themselves are expanded.
+    #[test]
+    fn braces_with_literal_ones_as_in_js() {
+        let cases: &[(&str, &[&str])] = &[
+            ("{{1..3}}", &["{1}", "{2}", "{3}"]),
+            ("{id}/{1..3}", &["{id}/1", "{id}/2", "{id}/3"]),
+            ("x{a{1..2}b}y{c,d}", &["x{a1b}yc", "x{a1b}yd", "x{a2b}yc", "x{a2b}yd"]),
+            ("{{1..2}..3}", &["{{1..2}..3}"]),
+            ("{a}b,c}{1..2}", &["a}b1", "a}b2", "c1", "c2"]),
+            ("{a}..c}{1..2}", &["{a}..c}1", "{a}..c}2"]),
+            ("{a}{b,c}", &["{a}b", "{a}c"]),
+            ("{1..3..02}", &["1", "3"]),
+            ("{+1..+3}", &["1", "2", "3"]),
+            ("{a..c..+2}", &["a", "c"]),
+            ("{${1..2}}", &["{${1..2}}"]),
+            ("{a},b}", &["a}", "b"]),
+            ("{{a..b},c}", &["a", "b", "c"]),
+            ("{x{1..}{1..2}}", &["{x{1..}1}", "{x{1..}2}"]),
+            ("{${a},b}{c,d}", &["${a}c", "${a}d", "bc", "bd"]),
+        ];
+        for (glob, expected) in cases {
+            assert_eq!(expand(glob), *expected, "{glob}");
+        }
     }
 
     #[test]
