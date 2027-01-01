@@ -10,6 +10,8 @@ use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use html5ever::ns;
+use html5ever::serialize::{HtmlSerializer, Serialize, SerializeOpts, TraversalScope};
 use parking_lot::Mutex;
 use url::Url;
 
@@ -439,12 +441,32 @@ impl<'a> Element<'a> {
         self.0.text().collect()
     }
 
+    /// The element and its contents as HTML.
     pub fn html(&self) -> String {
-        self.0.html()
+        self.serialize(TraversalScope::IncludeNode)
     }
 
+    /// The element's contents as HTML. The text of an element that holds raw text (`script`,
+    /// `style`, `noscript`…) is written as it is, as cheerio's `.html()` does.
     pub fn inner_html(&self) -> String {
-        self.0.inner_html()
+        self.serialize(TraversalScope::ChildrenOnly(None))
+    }
+
+    /// Not `scraper`'s own `html()` and `inner_html()`: they escape the text of a `noscript`,
+    /// which the parser reads as raw text, and the latter that of every other raw text element.
+    fn serialize(&self, scope: TraversalScope) -> String {
+        let name = &self.0.value().name;
+        // The serializer knows the parent of the text it writes only when it is told: the element
+        // itself is not written. In XML no element holds raw text.
+        let parent = (scope != TraversalScope::IncludeNode && name.ns == ns!(html)).then(|| name.clone());
+        let options = SerializeOpts {
+            scripting_enabled: true,
+            traversal_scope: TraversalScope::ChildrenOnly(parent),
+            create_missing_parent: false,
+        };
+        let mut serializer = HtmlSerializer::new(Vec::new(), options);
+        self.0.serialize(&mut serializer, scope).expect("writing to memory does not fail");
+        String::from_utf8(serializer.writer).expect("the text of the document is UTF-8")
     }
 
     pub fn select(&self, css: &str) -> Result<Selection<'a>, SelectorError> {
@@ -685,6 +707,42 @@ mod tests {
         assert_eq!(lang.select(r"[xml\:lang]").unwrap().len(), 1);
         assert_eq!(lang.select("[lang]").unwrap().len(), 0);
         assert_eq!(lang.select("b").unwrap().len(), 0, "XML names keep their case");
+    }
+
+    /// The text of raw text elements is written as it is, as by cheerio, whether the element, its
+    /// contents or a parent is serialized.
+    #[test]
+    fn raw_text_is_serialized_unescaped() {
+        let doc = Document::parse(
+            r#"<body><script>{"u":"a?b=1&c=<2>"}</script><style>a>b{}</style><xmp>a & <b></xmp><iframe>a & <b></iframe><noembed>a & <i>b</i></noembed><noframes>a & <i>b</i></noframes><noscript><img src="/1?a=1&amp;b=2"></noscript><p>a &amp; b &lt;<br></p><textarea>a &amp; &lt;b></textarea></body>"#,
+        );
+        let cases = [
+            ("script", r#"{"u":"a?b=1&c=<2>"}"#),
+            ("style", "a>b{}"),
+            ("xmp", "a & <b>"),
+            ("iframe", "a & <b>"),
+            ("noembed", "a & <i>b</i>"),
+            ("noframes", "a & <i>b</i>"),
+            ("noscript", r#"<img src="/1?a=1&amp;b=2">"#),
+            ("p", "a &amp; b &lt;<br>"),
+            ("textarea", "a &amp; &lt;b&gt;"),
+        ];
+        let body = doc.select("body").unwrap().first().unwrap().inner_html();
+        for (name, inner) in cases {
+            let element = doc.select(name).unwrap().first().unwrap();
+            let outer = format!("<{name}>{inner}</{name}>");
+            assert_eq!(element.inner_html(), inner);
+            assert_eq!(element.html(), outer);
+            assert!(body.contains(&outer), "{name} in {body}");
+        }
+    }
+
+    #[test]
+    fn xml_has_no_raw_text_elements() {
+        let doc = Document::parse_xml("<r><script>a &amp; b</script></r>");
+        let script = doc.select("script").unwrap().first().unwrap();
+        assert_eq!(script.inner_html(), "a &amp; b");
+        assert_eq!(script.html(), "<script>a &amp; b</script>");
     }
 
     #[test]

@@ -491,6 +491,7 @@ dependencies = [
  "fancy-regex",
  "flate2",
  "futures",
+ "html5ever",
  "http",
  "indexmap",
  "parking_lot",

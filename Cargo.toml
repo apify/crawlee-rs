@@ -31,6 +31,8 @@ encoding_rs = "0.8"
 fancy-regex = "0.20"
 flate2 = "1"
 futures = "0.3"
+# The serializer behind `Element::html`; keep its version with scraper's.
+html5ever = "0.39"
 http = "1"
 indexmap = { version = "2", features = ["serde"] }
 # JSON5, which Crawlee for JS parses crawlee.json and JSON key-value records with.
