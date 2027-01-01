@@ -4,14 +4,21 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
+pub use crate::date::parse_date;
+
 /// `Number(text)` of JavaScript: `None` for `NaN`.
 pub(crate) fn number(text: &str) -> Option<f64> {
-    let text = text.trim();
+    let text = trim(text);
     if text.is_empty() {
         return Some(0.0);
     }
-    if let Some(hex) = text.strip_prefix("0x").or_else(|| text.strip_prefix("0X")) {
-        return u64::from_str_radix(hex, 16).ok().map(|n| n as f64);
+    for (prefix, radix) in [("0x", 16), ("0o", 8), ("0b", 2)] {
+        if let Some((start, digits)) = text.split_at_checked(2)
+            && start.eq_ignore_ascii_case(prefix)
+        {
+            // `from_str_radix` takes a sign, which JavaScript does not accept here.
+            return u64::from_str_radix(digits, radix).ok().filter(|_| !digits.starts_with('+')).map(|n| n as f64);
+        }
     }
     match text {
         "Infinity" | "+Infinity" => return Some(f64::INFINITY),
@@ -146,26 +153,29 @@ fn case_variants(c: char) -> impl Iterator<Item = char> {
 /// terminator, and escaped punctuation is a literal. `case_insensitive` is the `i` flag, which
 /// folds case as JavaScript does without `u`: a literal letter also matches the letters with the
 /// same upper case, but the Kelvin sign and the long `ſ` match no ASCII letter.
+///
+/// A source that cannot be translated is returned as it is; [`parse_regex`] says what is wrong.
 pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
+    translate(source, case_insensitive, false).unwrap_or_else(|_| source.to_owned())
+}
+
+/// See [`translate_regex`]; `dot_all` is the `s` flag. The error says what JavaScript does not
+/// accept, or what has no translation.
+fn translate(source: &str, case_insensitive: bool, dot_all: bool) -> Result<String, String> {
     let mut out = String::with_capacity(source.len() * 2);
     let mut chars = source.chars();
     let mut in_class = false;
-    while let Some(c) = chars.next() {
+    'chars: while let Some(c) = chars.next() {
         let (literal, escaped) = match c {
             '\\' => {
                 let Some(next) = chars.next() else {
-                    out.push_str("\\\\");
-                    break;
+                    return Err(r"\ at the end of the pattern".to_owned());
                 };
                 if let Some((negated, set)) = class_escape(next) {
                     match (in_class, negated) {
-                        // Inside a class, only the positive sets can be spliced in.
+                        // Inside a class, a positive set is spliced in and a negated one nested.
                         (true, false) => out.push_str(set),
-                        (true, true) => {
-                            out.push('\\');
-                            out.push(next);
-                        }
-                        (false, _) => {
+                        (false, _) | (true, true) => {
                             out.push_str(if negated { "[^" } else { "[" });
                             out.push_str(set);
                             out.push(']');
@@ -175,22 +185,44 @@ pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
                 }
                 match escaped_literal(next, &mut chars, in_class) {
                     Some(literal) => (literal, true),
-                    None => {
-                        out.push('\\');
-                        out.push(next);
+                    None if !in_class && matches!(next, 'b' | 'B') => {
+                        // The boundaries of ASCII words.
+                        out.push_str(if next == 'b' { WORD_BOUNDARY } else { NO_WORD_BOUNDARY });
                         continue;
                     }
+                    None if !in_class && matches!(next, 'k' | '1'..='9') => {
+                        // The rest of a backreference, which is no pattern.
+                        let rest = chars.as_str();
+                        let end = match next {
+                            'k' => rest.find('>').map_or(0, |end| end + 1),
+                            _ => rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len()),
+                        };
+                        let (group, rest_of_it) = (format!("{next}{}", &rest[..end]), &rest[..end]);
+                        let flag = if case_insensitive { "i" } else { "" };
+                        // A group that took no part in the match refers to an empty text.
+                        let name = if next == 'k' { rest_of_it } else { &group };
+                        out.push_str(&format!(r"(?{flag}:(?({name})\{group}|))"));
+                        chars = rest[end..].chars();
+                        continue;
+                    }
+                    None => return Err(format!(r"\{next} is no escape of a JavaScript pattern without the u flag")),
                 }
             }
             '[' if !in_class => {
+                // A `]` right after the `[` or `[^` ends the class: it matches nothing, or anything.
+                for (empty, class) in [("]", r"[^\s\S]"), ("^]", r"[\s\S]")] {
+                    if let Some(rest) = chars.as_str().strip_prefix(empty) {
+                        out.push_str(class);
+                        chars = rest.chars();
+                        continue 'chars;
+                    }
+                }
                 in_class = true;
                 out.push('[');
                 if chars.as_str().starts_with('^') {
                     chars.next();
                     out.push('^');
                 }
-                // A leading `]` or `^]` is no literal in JavaScript, but it does not occur in
-                // the expressions this translates.
                 continue;
             }
             ']' if in_class => {
@@ -199,9 +231,38 @@ pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
                 continue;
             }
             '.' if !in_class => {
-                out.push_str(r"[^\n\r\u{2028}\u{2029}]");
+                out.push_str(if dot_all { r"[\s\S]" } else { r"[^\n\r\u{2028}\u{2029}]" });
                 continue;
             }
+            '(' if !in_class && chars.as_str().starts_with('?') => {
+                let group = &chars.as_str()[1..];
+                if !group.starts_with([':', '=', '!', '<']) {
+                    return Err(format!(
+                        "(?{} is no group of a JavaScript pattern",
+                        group.chars().next().unwrap_or(' ')
+                    ));
+                }
+                out.push_str("(?");
+                chars = group.chars();
+                if group.starts_with('<') && !group.starts_with("<=") && !group.starts_with("<!") {
+                    // The name of the group is no pattern.
+                    let name = group.find('>').map_or("", |end| &group[..=end]);
+                    out.push_str(name);
+                    chars = group[name.len()..].chars();
+                }
+                continue;
+            }
+            // Braces that are no quantifier are literals.
+            '{' if !in_class => match quantifier(chars.as_str()) {
+                Some(quantifier) => {
+                    out.push('{');
+                    out.push_str(quantifier);
+                    chars = chars.as_str()[quantifier.len()..].chars();
+                    continue;
+                }
+                None => (c, true),
+            },
+            '}' | ']' if !in_class => (c, true),
             _ => (c, false),
         };
         if in_class {
@@ -214,9 +275,10 @@ pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
                     Some(']') | None => None,
                     hi => hi,
                 };
-                if let Some(hi) = hi
-                    && hi >= literal
-                {
+                if let Some(hi) = hi {
+                    if hi < literal {
+                        return Err(format!("the range {literal}-{hi} of a character class is out of order"));
+                    }
                     chars = ahead;
                     range = literal..=hi;
                 }
@@ -249,8 +311,23 @@ pub fn translate_regex(source: &str, case_insensitive: bool) -> String {
             out.push(literal);
         }
     }
-    out
+    if in_class {
+        return Err("a character class is not closed".to_owned());
+    }
+    Ok(out)
 }
+
+/// The rest of the quantifier that `rest` continues after its `{` (`2,3}`), if it is one.
+fn quantifier(rest: &str) -> Option<&str> {
+    let end = rest.find('}')?;
+    let (min, max) = rest[..end].split_once(',').unwrap_or((&rest[..end], ""));
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    (!min.is_empty() && digits(min) && digits(max)).then(|| &rest[..=end])
+}
+
+/// `\b` and `\B` of JavaScript without the `u` flag: between ASCII word characters and others.
+const WORD_BOUNDARY: &str = r"(?:(?<![0-9A-Za-z_])(?=[0-9A-Za-z_])|(?<=[0-9A-Za-z_])(?![0-9A-Za-z_]))";
+const NO_WORD_BOUNDARY: &str = r"(?:(?<![0-9A-Za-z_])(?![0-9A-Za-z_])|(?<=[0-9A-Za-z_])(?=[0-9A-Za-z_]))";
 
 /// The set of a JavaScript class escape (`\w`, `\d`, `\s` and their negations) without `u`, for
 /// a Rust character class, with whether it is negated.
@@ -267,18 +344,28 @@ fn class_escape(c: char) -> Option<(bool, &'static str)> {
 }
 
 /// The character a JavaScript escape `\c…` stands for, consuming the rest of it from `rest`:
-/// escaped punctuation (`\/`, `\'` and the like are literals), `\xHH`, `\uHHHH` and the control
-/// escapes. `None` for an escape that is no single character (`\b`, a backreference).
+/// escaped punctuation (`\/`, `\'` and the like are literals), `\xHH`, `\uHHHH`, `\cX` and the
+/// control escapes. `None` for an escape that is no single character (`\b`, a backreference).
 fn escaped_literal(c: char, rest: &mut std::str::Chars<'_>, in_class: bool) -> Option<char> {
     let hex = |rest: &mut std::str::Chars<'_>, digits: usize| {
         let text = rest.as_str().get(..digits).filter(|text| text.bytes().all(|b| b.is_ascii_hexdigit()))?;
-        let c = char::from_u32(u32::from_str_radix(text, 16).ok()?)?;
+        let code = u32::from_str_radix(text, 16).ok()?;
         *rest = rest.as_str()[digits..].chars();
-        Some(c)
+        Some(code)
     };
     match c {
-        'x' => hex(rest, 2),
-        'u' => hex(rest, 4),
+        'x' => hex(rest, 2).and_then(char::from_u32),
+        'u' => match hex(rest, 4)? {
+            // The two escapes of a character above U+FFFF.
+            high @ 0xD800..=0xDBFF if !in_class && rest.as_str().starts_with("\\u") => {
+                rest.nth(1);
+                let low = hex(rest, 4).filter(|low| (0xDC00..=0xDFFF).contains(low))?;
+                char::from_u32(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00))
+            }
+            code => char::from_u32(code),
+        },
+        'c' => rest.next().filter(char::is_ascii_alphabetic).map(|letter| (letter as u8 % 32) as char),
+        '0' if !rest.as_str().starts_with(|c: char| c.is_ascii_digit()) => Some('\0'),
         't' => Some('\t'),
         'n' => Some('\n'),
         'v' => Some('\x0B'),
@@ -307,10 +394,27 @@ fn regex_syntax_escape(c: char) -> String {
 /// A JavaScript regular expression (without the `u` flag) compiled with `fancy_regex`, with a
 /// backtracking budget large enough for whole pages.
 pub fn regex(source: &str, case_insensitive: bool) -> fancy_regex::Regex {
-    fancy_regex::RegexBuilder::new(&translate_regex(source, case_insensitive))
-        .backtrack_limit(100_000_000)
-        .build()
+    translate(source, case_insensitive, false)
+        .and_then(|pattern| {
+            let mut builder = fancy_regex::RegexBuilder::new(&pattern);
+            builder.backtrack_limit(100_000_000).build().map_err(|err| err.to_string())
+        })
         .unwrap_or_else(|err| panic!("invalid JavaScript regular expression /{source}/: {err}"))
+}
+
+/// `new RegExp(pattern)` of JavaScript, compiled with `fancy_regex`. The flags `i`, `m` and `s`
+/// are given in front of the pattern: `(?i)` for `i`. Fails for an invalid pattern, and for what
+/// `fancy_regex` cannot match; also for an escape JavaScript reads as the letter itself without
+/// the `u` flag (`\p`, `\A`), which is hardly what was meant.
+pub fn parse_regex(pattern: &str) -> Result<fancy_regex::Regex, fancy_regex::Error> {
+    let (flags, source) = pattern
+        .strip_prefix("(?")
+        .and_then(|rest| rest.split_once(')'))
+        .filter(|(flags, _)| !flags.is_empty() && flags.bytes().all(|flag| b"ims".contains(&flag)))
+        .unwrap_or(("", pattern));
+    let translated = translate(source, flags.contains('i'), flags.contains('s'))
+        .map_err(|message| fancy_regex::Error::ParseError(0, fancy_regex::ParseError::GeneralParseError(message)))?;
+    fancy_regex::Regex::new(&if flags.contains('m') { format!("(?m){translated}") } else { translated })
 }
 
 /// The array index a property key is (`"0"` to `"4294967294"`, written as JavaScript writes the
@@ -618,5 +722,15 @@ mod tests {
         assert!(regex(r"^[!#~-]$", true).is_match("-").unwrap());
         assert!(regex(r"^\u0041$", true).is_match("a").unwrap());
         assert!(!regex("^\u{10400}$", true).is_match("\u{10428}").unwrap(), "no folding outside the BMP");
+    }
+
+    #[test]
+    fn number_prefixes_like_javascript() {
+        assert_eq!(number("0b101"), Some(5.0));
+        assert_eq!(number("0O17"), Some(15.0));
+        assert_eq!(number("\u{feff}2"), Some(2.0));
+        for invalid in ["0x+a", "0x", "0b2", "0o8", "-0x1", "\u{85}2"] {
+            assert_eq!(number(invalid), None, "{invalid}");
+        }
     }
 }

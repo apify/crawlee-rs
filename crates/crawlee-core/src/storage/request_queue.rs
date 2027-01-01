@@ -168,8 +168,8 @@ pub async fn download_list_of_urls(
 }
 
 /// What the URLs of a remote list look like: a pattern in the syntax of a JS `RegExp`,
-/// look-around and backreferences included (`fancy-regex`, which leaves patterns without them to
-/// the `regex` crate), or a pattern of the `regex` crate.
+/// look-around and backreferences included, which matches what it matches in JS, or a compiled
+/// pattern of `fancy_regex` or the `regex` crate.
 #[derive(Clone, Debug)]
 pub enum UrlRegex {
     Js(fancy_regex::Regex),
@@ -177,9 +177,9 @@ pub enum UrlRegex {
 }
 
 impl UrlRegex {
-    /// A pattern in JS `RegExp` syntax.
+    /// A pattern in JS `RegExp` syntax, with its flags in front of it: `(?i)` for `i`.
     pub fn new(pattern: &str) -> Result<Self, fancy_regex::Error> {
-        Ok(UrlRegex::Js(fancy_regex::Regex::new(pattern)?))
+        Ok(UrlRegex::Js(crawlee_utils::js::parse_regex(pattern)?))
     }
 
     /// Every match in `line`. A JS pattern that hits the backtracking limit stops matching there.
@@ -1512,6 +1512,11 @@ mod tests {
         assert_eq!(extract_urls(text, Some(&not_draft)), ["https://a.com/page-2"]);
         let repeated = UrlRegex::new(r"https://b\.com/(\w)/\1/\S*").unwrap();
         assert_eq!(extract_urls(text, Some(&repeated)), ["https://b.com/b/b/x"]);
+        // `\w` is ASCII only, and `[^]` is any character.
+        let text = "https://a.com/caf\u{e9} https://b.com/{id}";
+        assert_eq!(extract_urls(text, Some(&UrlRegex::new(r"https://a\.com/\w+").unwrap())), ["https://a.com/caf"]);
+        assert_eq!(extract_urls(text, Some(&UrlRegex::new(r"https://b[^]*{id}").unwrap())), ["https://b.com/{id}"]);
+        assert!(UrlRegex::new(r"\p{L}").is_err());
     }
 
     /// crawlee#4380: internationalized and punycode top-level domains, and combining marks.

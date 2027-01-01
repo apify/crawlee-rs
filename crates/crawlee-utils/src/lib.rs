@@ -3,6 +3,7 @@
 //! Everything here is a pure function or a small value type, and most of it has a counterpart in
 //! `@crawlee/utils` or `@apify/utilities` whose behavior it reproduces.
 
+mod date;
 pub mod entities;
 pub mod http;
 pub mod js;
