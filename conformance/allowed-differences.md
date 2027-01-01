@@ -119,6 +119,7 @@ to Crawlee for JS; once it is fixed there, the two behave the same and the entry
 | Microdata properties named like members of `Object` | `extractMicrodata` looks a property up on a plain object, so `itemprop="toString"` gives `[null, …]` | It finds `Object.prototype.toString` as an earlier value | The value |
 | A pause while a run starts | `crawler.pause()` between the call of `run()` and its first task logs `Cannot pause a crawler that is not running.`, though `crawler.running` is true | The pause is lost and the crawl goes on | The run starts paused, until `resume()` |
 | `Request` instances given to `addRequests` | The instance is spread into options, which leaves out what it keeps in `userData.__crawlee` | With `maxCrawlDepth`, an instance past the limit is added. With a `label` of the call, the instance loses its `crawlDepth`, `skipNavigation`, `sessionId` and `maxRetries`. A transform that changes its URL leaves it the `uniqueKey` of the old one, so it is deduplicated as the wrong page | The depth is checked, the request keeps its options, and a computed unique key follows the URL |
+| Request options given to `addRequests` again | `addRequests` writes `crawlDepth` into the options object it is given | The same object added from a deeper page keeps the depth of its first use, so `maxCrawlDepth` lets it pass, or skips it, by the wrong depth | The options are not changed: every call sets the depth of the page |
 | Expected processing time of domain queues | `ThrottlingRequestManager.setExpectedRequestProcessingTime` remembers the time for a manager opened later, but passes it only to a lazily opened inner one | The queue of a domain discovered during the crawl locks its requests for the default time, however long the handler may take | Every queue opened later gets the time |
 | `.find('A B')` and `.has('A B')` (cheerio) | The whole selector has to match below the context: with `<div><ul><li>`, `$('ul').find('div li')` finds nothing | jQuery and browsers match the selector in the whole document and keep the descendants of the context | As jQuery: finds the `li` |
 | Entries of a broken sitemap | When the XML or gzip data of a sitemap is broken, the entries read before the error but not yet handed on are lost: of 1,000 entries before a bare `&`, 828 arrive | How many pages are lost depends on the size of a stream buffer | Every entry before the error is kept, and then the error is reported |
@@ -228,6 +229,13 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
 - **Public Suffix List version.** Domains are computed with the `psl` crate's built-in list and
   `tldts`'s default ICANN-only mode is emulated. The two list snapshots can differ for newly added
   suffixes.
+- **Error messages.** The HTTP client and the JSON parser word their errors on their own, and
+  messages name the Rust API (``The `status` method is not available - `skip_navigation` was used``).
+- **Stored records.**
+  - The session pool is loaded when the run starts, and not for the first session. A run that takes
+    no session then saves an empty pool, where JS saves none.
+  - JS renames the `cookie` header of a request to `Cookie` when it sends it, also in the stored
+    request. Here the request keeps its header as it was given.
 - **Rare inputs.**
   - Sitemaps: a declaration other than the document type (`<!a>`), and zero bytes after the gzip
     data, are reported as an error, after the entries before them. sax and zlib skip them.
@@ -242,8 +250,9 @@ Things crawlee-rs has that Crawlee for JS does not, kept on purpose.
     (`x-a: 1, 2`). A header with an empty value is sent, and JS leaves it out; `crawlee-impit`
     does too.
   - A redirect with two `Location` headers goes to the first one; JS joins them to one URL.
-  - Cookies with `Domain=..example.com` or `Domain=[::1]` are refused, and a cookie with a space in
-    its `Path` is not sent.
+  - Cookies with `Domain=..example.com` or `Domain=[::1]` are refused. The path of a cookie is
+    compared with the path of the URL as it is written, as browsers do; JS decodes the URL first,
+    and sends a cookie with `Path=/p1` to `/%70%31`.
   - Links after a `<plaintext>` are text, as in browsers; htmlparser2 finds them.
 
 ## Differences to fix
