@@ -275,7 +275,8 @@ pub struct CrawlerAddRequestsOptions {
     /// fails the call, as in JS.
     pub include: Option<Vec<UrlPattern>>,
     pub exclude: Vec<UrlPattern>,
-    /// Sets the label of every request.
+    /// Sets the label of every request, except those built with
+    /// [`RequestOptions::label`](crawlee_core::RequestOptions::label), which keep theirs.
     pub label: Option<String>,
     /// The `user_data` of requests that have none.
     pub user_data: Option<Map<String, Value>>,
@@ -494,7 +495,8 @@ impl CrawlerShared {
             _ => {}
         }
         match &self.on_skipped_request {
-            Some(callback) => callback(skipped).await,
+            // What it stores is kept even if the handler whose requests were skipped fails.
+            Some(callback) => crawlee_core::with_direct_storage_access(callback(skipped)).await,
             None => Ok(()),
         }
     }
@@ -716,7 +718,9 @@ impl RequestFilter {
                 request.user_data.insert("label".to_owned(), label);
             }
         }
-        if let Some(label) = &options.label {
+        // The `label` option of a source wins, as the `Request` constructor sets it over the one in
+        // `userData`, where JS puts the label of the call.
+        if let Some(label) = options.label.as_ref().filter(|_| !request.built_with_label()) {
             request.set_label(label.clone());
         }
         if options.skip_navigation {

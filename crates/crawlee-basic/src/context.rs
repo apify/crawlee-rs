@@ -262,14 +262,18 @@ impl RequestScope {
 
     /// The scope of an error handler of the attempt of `attempt` (or of an attempt that failed
     /// before it had a scope): the attempt's session, data and transaction, which is closed by
-    /// then.
-    pub(crate) fn for_error_handler(shared: Arc<CrawlerShared>, attempt: Option<&RequestScope>) -> Arc<Self> {
+    /// then. `timeouts` are the ones the error handling runs in.
+    pub(crate) fn for_error_handler(
+        shared: Arc<CrawlerShared>,
+        attempt: Option<&RequestScope>,
+        timeouts: Arc<TimeoutExtensions>,
+    ) -> Arc<Self> {
         Arc::new(RequestScope {
             shared,
             session: attempt.and_then(|attempt| attempt.session.clone()),
             transaction: attempt.and_then(|attempt| attempt.transaction.clone()),
             returned: Mutex::new(None),
-            timeouts: Arc::default(),
+            timeouts,
             unpersisted_state: attempt.map(|attempt| attempt.unpersisted_state.clone()).unwrap_or_default(),
             id: attempt.map_or_else(|| crypto_random_object_id(10).into(), |attempt| attempt.id.clone()),
             cleanups: attempt.map(|attempt| attempt.cleanups.clone()).unwrap_or_default(),

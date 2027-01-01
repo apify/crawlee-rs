@@ -40,8 +40,10 @@ use crate::handler::{BoxFuture, ErrorHandler, Identity, Middleware, RequestHandl
 use crate::proxy::ProxySource;
 use crate::robots::RobotsCache;
 use crate::session::{CrawlerSession, SessionPool, SessionPoolOptions, SessionSource, proxied_session_function};
+use crate::sitemap_loader::READY_ONLY;
 use crate::statistics::{FinalStatistics, StatisticState, Statistics, StatisticsRecorder};
 use crate::throttling::{InnerFactory, ThrottleBy, ThrottledDomains, ThrottlingOptions, ThrottlingRequestManager};
+use crate::timeout::TimeoutExtensions;
 pub use crawlee_core::{StorageWriteMode, StorageWritePolicy};
 
 /// How often the task loop checks whether a task can start (`maybeRunIntervalSecs`).
@@ -1448,7 +1450,7 @@ where
                 let message = if failed_delta > 0 {
                     format!(
                         "Experiencing problems, {failed_delta} failed requests in the past {} seconds.",
-                        interval.as_secs()
+                        interval.as_secs_f64()
                     )
                 } else {
                     let total = shared.request_manager.total_count().await.unwrap_or(0);
@@ -1583,7 +1585,9 @@ where
         R: Into<Request>,
     {
         let span = telemetry::run_span(&crawler_name::<P::Out>());
-        let result = self.run_in_span(requests, options.into()).instrument(span.clone()).await;
+        // A crawl run by a handler of another crawler is not part of the handler's transaction.
+        let run = crawlee_core::with_direct_storage_access(self.run_in_span(requests, options.into()));
+        let result = run.instrument(span.clone()).await;
         telemetry::record_result(&span, &result);
         result
     }
@@ -1644,21 +1648,8 @@ where
             if let Some(pool) = &inner.session_pool {
                 pool.initialize(&inner.services).await?;
             }
-            let added = self.add_requests_with_options(requests, options).await?;
-            if let Some(rest) = added.wait_for_all_requests_to_be_added {
-                // The requests of a failed batch, and of the batches after it, are not crawled:
-                // said at error level, where JS stays silent.
-                tokio::spawn(async move {
-                    let failure = match rest.await {
-                        Ok(Ok(_)) => return,
-                        Ok(Err(err)) => err.to_string(),
-                        Err(err) => err.to_string(),
-                    };
-                    tracing::error!(
-                        "Failed to add some of the requests passed to run(), they will not be crawled: {failure}"
-                    );
-                });
-            }
+            // The batches after the first are added in the background, which logs those that fail.
+            self.add_requests_with_options(requests, options).await?;
             // A borrowed one that is not running is rejected by the task loop.
             if let Some(system) = &owned_concurrency {
                 system.start(&inner.services).await?;
@@ -1839,7 +1830,7 @@ where
     /// added, when the request manager said a request would be ready, and every 500 ms
     /// (`maybeRunIntervalSecs`). Once no task runs and none is ready, the crawl ends if the
     /// request manager is finished.
-    async fn task_loop(&self, shared: &Arc<CrawlerShared>, run: &RunState) -> anyhow::Result<()> {
+    async fn task_loop(&self, shared: &Arc<CrawlerShared>, run: &Arc<RunState>) -> anyhow::Result<()> {
         let concurrency = &run.concurrency;
         if !concurrency.is_running() {
             return Err(anyhow::Error::from(CriticalError::new(
@@ -1871,16 +1862,16 @@ where
                     && self.is_task_ready(shared, run, &mut wake_at).await.inspect_err(|err| {
                         tracing::error!(error = %format!("{err:#}"), "isTaskReadyFunction failed");
                     })?;
-                // The run may have been ended or paused during the check: then nothing starts, and
-                // whether the crawl is finished is not asked.
+                // The run may have been ended or paused during the check, or a request may have
+                // stopped it: then nothing starts, and whether the crawl is finished is not asked.
                 if run.aborted.load(Ordering::Acquire) {
                     continue;
                 }
-                let paused = run.paused.load(Ordering::Acquire);
+                let held = run.paused.load(Ordering::Acquire) || run.failed.load(Ordering::Acquire);
                 let task_id = run.next_task_id.fetch_add(1, Ordering::Relaxed).to_string();
-                if ready && !paused && concurrency.try_register_task_start(consumer, &task_id) {
+                if ready && !held && concurrency.try_register_task_start(consumer, &task_id) {
                     let crawler = self.clone();
-                    let shared = shared.clone();
+                    let (shared, run) = (shared.clone(), run.clone());
                     let slot =
                         ConcurrencySlot { governor: concurrency.clone(), consumer: consumer.to_owned(), task_id };
                     let in_flight = InFlight::new(shared.clone());
@@ -1888,7 +1879,7 @@ where
                         async move {
                             let _slot = slot;
                             let _in_flight = in_flight;
-                            crawler.run_task(shared).await
+                            crawler.run_task(shared, run).await
                         }
                         .in_current_span(),
                     );
@@ -1901,7 +1892,7 @@ where
                         tracing::error!(error = %format!("{err:#}"), "isFinishedFunction failed.");
                     })
                 };
-                if !ready && !paused && tasks.is_empty() && finished().await? {
+                if !ready && !held && tasks.is_empty() && finished().await? {
                     return Ok(());
                 }
             }
@@ -2024,19 +2015,25 @@ where
     }
 
     /// One task: fetches a request and processes it (`runTaskFunction`).
-    async fn run_task(&self, shared: Arc<CrawlerShared>) -> anyhow::Result<()> {
+    async fn run_task(&self, shared: Arc<CrawlerShared>, run: Arc<RunState>) -> anyhow::Result<()> {
         let internal_timeout = self.internal_timeout();
         let manager = shared.request_manager.clone();
         let fetched = with_deadline(
             internal_timeout,
             &format!("Fetching next request timed out after {} seconds.", internal_timeout.as_secs_f64()),
-            async { Ok(manager.fetch_next_request().await?) },
+            READY_ONLY.scope((), async { Ok(manager.fetch_next_request().await?) }),
         )
         .await?;
         let Some(mut request) = fetched else { return Ok(()) };
+        if run.failed.load(Ordering::Acquire) {
+            // The crawl is stopping, and this may be the request that stopped it, given back after
+            // this task was started.
+            let _ = tokio::time::timeout(internal_timeout, manager.reclaim_request(&request, true)).await;
+            return Ok(());
+        }
         // An old one must not be carried over to a retry.
         request.loaded_url = None;
-        self.process_request(shared, request).await
+        self.process_request(shared, &run, request).await
     }
 
     /// The timeout of the crawler's own operations: storage calls, error handling, and the
@@ -2111,7 +2108,12 @@ where
     }
 
     /// Processes one request. Returns `Err` only for errors that must stop the crawl.
-    async fn process_request(&self, shared: Arc<CrawlerShared>, request: Request) -> anyhow::Result<()> {
+    async fn process_request(
+        &self,
+        shared: Arc<CrawlerShared>,
+        run: &RunState,
+        request: Request,
+    ) -> anyhow::Result<()> {
         shared.statistics.record_request_start(statistics_id(&request));
         let internal_timeout = self.internal_timeout();
         // The phases have timeouts of their own, but what is between them has not: the internal
@@ -2125,7 +2127,7 @@ where
 
         let allowed = match tokio::time::timeout(request_timeout, shared.is_allowed_by_robots(&request.url)).await {
             Ok(Ok(allowed)) => allowed,
-            Ok(Err(err)) => return self.handle_request_failure(&shared, None, request, err).await,
+            Ok(Err(err)) => return self.handle_request_failure(&shared, run, None, request, err).await,
             Err(_) => return self.request_timed_out(&shared, None, request, request_timeout).await,
         };
         if !allowed {
@@ -2139,7 +2141,7 @@ where
                 Ok(()) => Ok(()),
                 Err(failed) => {
                     let (request, err) = *failed;
-                    self.handle_request_failure(&shared, None, request, err).await
+                    self.handle_request_failure(&shared, run, None, request, err).await
                 }
             };
         }
@@ -2148,7 +2150,7 @@ where
         let session = with_deadline(internal_timeout, &session_timed_out, self.session_for(&request));
         let session = match tokio::time::timeout(remaining(), session).await {
             Ok(Ok(session)) => session,
-            Ok(Err(err)) => return self.handle_request_failure(&shared, None, request, err).await,
+            Ok(Err(err)) => return self.handle_request_failure(&shared, run, None, request, err).await,
             Err(_) => return self.request_timed_out(&shared, None, request, request_timeout).await,
         };
         // The attempt runs in a storage transaction of its own (`runInStorageTransaction`).
@@ -2232,13 +2234,16 @@ where
             // the crawl.
             Err(err) if timed_out => {
                 let kind = ErrorKind::of(&err);
-                let handled = self.request_function_error_handler(&shared, Some(&scope), &mut request, err, kind).await;
+                let timeouts = Arc::default();
+                let handled = self
+                    .request_function_error_handler(&shared, Some(&scope), &mut request, err, kind, &timeouts)
+                    .await;
                 if handled.is_ok() && !kind.absolves_session() {
                     session.mark_bad();
                 }
                 handled
             }
-            Err(err) => self.handle_request_failure(&shared, Some(&scope), request, err).await,
+            Err(err) => self.handle_request_failure(&shared, run, Some(&scope), request, err).await,
         };
         // After the error handlers have seen the context, as the cleanups of the context
         // pipeline in Crawlee for JS. A failing one is critical, and takes over the outcome.
@@ -2261,7 +2266,7 @@ where
             request.id.as_deref().unwrap_or_default()
         );
         let kind = ErrorKind::of(&err);
-        self.request_function_error_handler(shared, attempt, &mut request, err, kind).await
+        self.request_function_error_handler(shared, attempt, &mut request, err, kind, &Arc::default()).await
     }
 
     /// The request handler timeout of a request: its route's, or the crawler's.
@@ -2304,6 +2309,7 @@ where
     async fn handle_request_failure(
         &self,
         shared: &Arc<CrawlerShared>,
+        run: &RunState,
         attempt: Option<&RequestScope>,
         request: Request,
         err: anyhow::Error,
@@ -2323,7 +2329,7 @@ where
             }
             None => (request, err),
         };
-        self.run_error_handler(shared, attempt, request, err).await
+        self.run_error_handler(shared, run, attempt, request, err).await
     }
 
     /// Settles a skipped request: reports it, then marks it as handled (`trySkipRequest`).
@@ -2368,6 +2374,7 @@ where
     async fn run_error_handler(
         &self,
         shared: &Arc<CrawlerShared>,
+        run: &RunState,
         attempt: Option<&RequestScope>,
         mut request: Request,
         err: anyhow::Error,
@@ -2378,15 +2385,15 @@ where
         let session = attempt.and_then(|attempt| attempt.session.as_ref());
         // Set before the request is reclaimed for a retry, so that it is stored with it, as in JS.
         request.set_state(RequestState::ErrorHandler);
-        let handled = tokio::time::timeout(
-            internal_timeout,
-            self.request_function_error_handler(shared, attempt, &mut request, err, kind),
-        )
-        .await;
-        let timed_out = handled.is_err();
+        let timeouts = Arc::new(TimeoutExtensions::default());
+        let handled = timeouts
+            .window(internal_timeout)
+            .run(self.request_function_error_handler(shared, attempt, &mut request, err, kind, &timeouts))
+            .await;
+        let timed_out = handled.is_none();
         let secondary = match handled {
-            Ok(Ok(())) => None,
-            Ok(Err(secondary)) => {
+            Some(Ok(())) => None,
+            Some(Err(secondary)) => {
                 if ErrorKind::of(&secondary) != ErrorKind::Critical {
                     tracing::error!(
                         "An exception occurred during handling of failed request. This places the crawler and its \
@@ -2395,7 +2402,7 @@ where
                 }
                 Some(secondary)
             }
-            Err(_) => {
+            None => {
                 // Not worth stopping the crawl for. The request is retried, and the retry counted, so that
                 // an error handling that always times out does not retry it forever.
                 tracing::warn!(
@@ -2416,6 +2423,11 @@ where
         } else if request.state() != RequestState::Skipped {
             request.set_state(RequestState::Done);
         }
+        let stops_the_crawl = secondary.as_ref().is_some_and(|err| ErrorKind::of(err) != ErrorKind::Session);
+        if stops_the_crawl {
+            // Before the request is given back, so that the task loop does not start it again.
+            run.failed.store(true, Ordering::Release);
+        }
         if secondary.is_some() || timed_out {
             // Neither marked as handled nor reclaimed (e.g. after a `CriticalError`): given back to
             // the queue. Reclaiming a request that is no longer in progress does nothing.
@@ -2423,15 +2435,17 @@ where
             let _ = tokio::time::timeout(internal_timeout, reclaim).await;
         }
         if let Some(secondary) = secondary {
-            if ErrorKind::of(&secondary) != ErrorKind::Session {
+            if stops_the_crawl {
                 return Err(secondary);
             }
             // A `SessionError` of the error handling takes the normal error flow again, as the
             // catch of `runTaskFunction` gives it: retried or failed for good, its session
             // retired. Without the internal timeout or a state of its own; an error now stops the
             // crawl.
-            self.request_function_error_handler(shared, attempt, &mut request, secondary, ErrorKind::Session).await?;
-            return Ok(());
+            let timeouts = Arc::default();
+            return self
+                .request_function_error_handler(shared, attempt, &mut request, secondary, ErrorKind::Session, &timeouts)
+                .await;
         }
         // An error that retires the session (or is the domain's) does not count against it.
         if !kind.absolves_session()
@@ -2443,7 +2457,8 @@ where
     }
 
     /// The retry logic of `requestFunctionErrorHandler` in Crawlee for JS. Returns `Err` for an
-    /// error that stops the crawl: a `CriticalError`, or an error handler that failed.
+    /// error that stops the crawl: a `CriticalError`, or an error handler that failed. The error
+    /// handlers extend the windows of `timeouts` (`extend_timeout`).
     async fn request_function_error_handler(
         &self,
         shared: &Arc<CrawlerShared>,
@@ -2451,6 +2466,7 @@ where
         request: &mut Request,
         error: anyhow::Error,
         kind: ErrorKind,
+        timeouts: &Arc<TimeoutExtensions>,
     ) -> anyhow::Result<()> {
         let manager = &shared.request_manager;
         let session = attempt.and_then(|attempt| attempt.session.as_ref());
@@ -2499,8 +2515,8 @@ where
                     .call_error_handler(
                         handler,
                         RequestSpan::RequestFunctionErrorHandler,
-                        shared,
-                        attempt,
+                        RequestScope::for_error_handler(shared.clone(), attempt, timeouts.clone()),
+                        attempt.is_some(),
                         request,
                         error.clone(),
                     )
@@ -2573,7 +2589,14 @@ where
 
         if let Some(handler) = &self.inner.failed_request_handler
             && let Err(handler_error) = self
-                .call_error_handler(handler, RequestSpan::HandleFailedRequestHandler, shared, attempt, request, error)
+                .call_error_handler(
+                    handler,
+                    RequestSpan::HandleFailedRequestHandler,
+                    RequestScope::for_error_handler(shared.clone(), attempt, timeouts.clone()),
+                    attempt.is_some(),
+                    request,
+                    error,
+                )
                 .await
         {
             if skip_of(&handler_error).is_none() {
@@ -2598,21 +2621,21 @@ where
         request.retry_count < request.max_retries().unwrap_or(self.inner.options.max_request_retries)
     }
 
-    /// Runs an error handler with a fresh context, which has the session and the data of the
-    /// failed attempt; its storage writes are committed if it succeeds. Changes it makes to the
-    /// request are kept, whatever the outcome.
+    /// Runs an error handler with a fresh context of `scope`, which has the session and the data of
+    /// the failed attempt, if it `had_attempt`; its storage writes are committed if it succeeds.
+    /// Changes it makes to the request are kept, whatever the outcome.
     async fn call_error_handler(
         &self,
         handler: &Arc<dyn ErrorHandler>,
         kind: RequestSpan,
-        shared: &Arc<CrawlerShared>,
-        attempt: Option<&RequestScope>,
+        scope: Arc<RequestScope>,
+        had_attempt: bool,
         request: &mut Request,
         error: Arc<anyhow::Error>,
     ) -> anyhow::Result<()> {
         let span = telemetry::request_span(kind, request);
         let result =
-            self.call_error_handler_in_span(handler, shared, attempt, request, error).instrument(span.clone()).await;
+            self.call_error_handler_in_span(handler, scope, had_attempt, request, error).instrument(span.clone()).await;
         telemetry::record_result(&span, &result);
         result
     }
@@ -2620,14 +2643,13 @@ where
     async fn call_error_handler_in_span(
         &self,
         handler: &Arc<dyn ErrorHandler>,
-        shared: &Arc<CrawlerShared>,
-        attempt: Option<&RequestScope>,
+        scope: Arc<RequestScope>,
+        had_attempt: bool,
         request: &mut Request,
         error: Arc<anyhow::Error>,
     ) -> anyhow::Result<()> {
         // In the attempt's transaction, rolled back by now: the handler's writes are made right
         // away, as the error handlers run after the rollback in JS.
-        let scope = RequestScope::for_error_handler(shared.clone(), attempt);
         let handled = handler.handle(BasicContext::new(request.clone(), scope.clone()), error);
         let outcome = scope.in_transaction(AssertUnwindSafe(handled).catch_unwind()).await;
         if let Some(returned) = scope.take_returned() {
@@ -2638,7 +2660,7 @@ where
             Err(panic) => Err(panic_error(panic)),
         };
         // Without an attempt, nothing else runs what the handler registered.
-        if attempt.is_none() {
+        if !had_attempt {
             scope.run_deferred_cleanups().await?;
         }
         result
@@ -2703,6 +2725,8 @@ struct RunState {
     stop_requested: std::sync::atomic::AtomicBool,
     /// Set by a SIGINT or `teardown()`: the run ends without waiting for the running requests.
     aborted: std::sync::atomic::AtomicBool,
+    /// Set by a request whose error stops the crawl: the loop starts nothing while that task ends.
+    failed: std::sync::atomic::AtomicBool,
     /// Wakes the task loop.
     nudge: Notify,
     /// Set by [`pause`](BasicCrawler::pause): the loop starts nothing until
@@ -2720,6 +2744,7 @@ impl RunState {
             next_task_id: AtomicU64::new(0),
             stop_requested: Default::default(),
             aborted: Default::default(),
+            failed: Default::default(),
             nudge: Notify::new(),
             paused: Default::default(),
             resumed: Notify::new(),

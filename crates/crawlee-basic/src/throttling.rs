@@ -107,6 +107,39 @@ impl Default for ThrottlingOptions {
     }
 }
 
+impl ThrottlingOptions {
+    /// Checks the options as JS's `throttlingRequestManagerOptionsSchema` does, in its order.
+    fn validate(&self) -> StorageResult<()> {
+        let empty = "Too small: expected string to have >=1 characters";
+        let positive = "Expected a number greater than 0";
+        let mut issues = Vec::new();
+        let mut issue = |message: &str, path: &str, value: &str| {
+            issues.push(format!("{message} at `{path}`, got `{value}` in `ThrottlingRequestManagerOptions`"));
+        };
+        if let ThrottledDomains::List(domains) = &self.domains {
+            for (index, _) in domains.iter().enumerate().filter(|(_, domain)| domain.is_empty()) {
+                issue(empty, &format!("domains[{index}]"), "''");
+            }
+        }
+        if self.base_delay.is_zero() {
+            issue(positive, "baseDelaySecs", "0");
+        }
+        if self.max_delay.is_zero() {
+            issue(positive, "maxDelaySecs", "0");
+        }
+        if self.max_domain_stall.is_zero() {
+            issue(positive, "maxDomainStallSecs", "0");
+        }
+        if self.max_throttled_domains == 0 {
+            issue(positive, "maxThrottledDomains", "0");
+        }
+        if self.persist_state_key.as_deref() == Some("") {
+            issue(empty, "persistStateKey", "''");
+        }
+        if issues.is_empty() { Ok(()) } else { Err(StorageError::InvalidArgument(issues.join("\n"))) }
+    }
+}
+
 /// Time in milliseconds since the Unix epoch.
 fn now_millis() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -281,6 +314,7 @@ impl ThrottlingRequestManager {
         factory: InnerFactory,
         crawler: Option<&CrawlerDescription>,
     ) -> StorageResult<Self> {
+        options.validate()?;
         let mut state = Inner {
             states: IndexMap::new(),
             listed: HashSet::new(),
@@ -945,6 +979,8 @@ impl RequestManager for ThrottlingRequestManager {
 
     /// Drops the wrapped manager and every domain queue (`drop`), opening the wrapped one first.
     async fn drop_storage(&self) -> StorageResult<()> {
+        // The queues of the saved domains are opened, to be dropped too.
+        self.0.ensure_ready().await?;
         let inner = self.0.inner().await?;
         let queues = self.0.all_queues();
         inner.drop_storage().await?;
@@ -1126,6 +1162,44 @@ mod tests {
         let second = ThrottlingRequestManager::with_default_queue(ThrottlingOptions::default(), &services).unwrap();
         assert_ne!(first.id(), second.id());
         assert_eq!(second.0.persist_state_key, format!("CRAWLEE_THROTTLED_DOMAINS_{}", second.id()));
+    }
+
+    /// Dropping a manager drops the queues of the domains saved by an earlier run too.
+    #[tokio::test]
+    async fn dropping_a_reopened_manager_drops_its_saved_queues() {
+        let services = Services::in_memory();
+        let open = || {
+            let options = ThrottlingOptions { id: Some("reopened".into()), ..Default::default() };
+            ThrottlingRequestManager::with_default_queue(options, &services).unwrap()
+        };
+        open().add_requests(vec!["https://a.test/1".into()], false).await.unwrap();
+        assert_eq!(open().pending_count().await.unwrap(), 1);
+        open().drop_storage().await.unwrap();
+        assert_eq!(open().pending_count().await.unwrap(), 0);
+    }
+
+    #[test]
+    fn options_are_validated_as_in_js() {
+        let options = ThrottlingOptions {
+            domains: ThrottledDomains::List(vec!["a.test".into(), String::new()]),
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            max_domain_stall: Duration::ZERO,
+            max_throttled_domains: 0,
+            persist_state_key: Some(String::new()),
+            ..Default::default()
+        };
+        let error = ThrottlingRequestManager::with_default_queue(options, &Services::in_memory()).unwrap_err();
+        let expected = [
+            "Too small: expected string to have >=1 characters at `domains[1]`, got `''`",
+            "Expected a number greater than 0 at `baseDelaySecs`, got `0`",
+            "Expected a number greater than 0 at `maxDelaySecs`, got `0`",
+            "Expected a number greater than 0 at `maxDomainStallSecs`, got `0`",
+            "Expected a number greater than 0 at `maxThrottledDomains`, got `0`",
+            "Too small: expected string to have >=1 characters at `persistStateKey`, got `''`",
+        ]
+        .map(|issue| format!("{issue} in `ThrottlingRequestManagerOptions`"));
+        assert_eq!(error.to_string(), expected.join("\n"));
     }
 
     #[tokio::test]
