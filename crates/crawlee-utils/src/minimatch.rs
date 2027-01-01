@@ -14,8 +14,9 @@
 //!   and `.` and `..` only match literal dots.
 //! - **Case.** Matching ignores case.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 // ---------------------------------------------------------------------------------------------
 // Brace expansion (brace-expansion 5)
@@ -383,6 +384,9 @@ fn brace_expand(pattern: &str) -> Vec<String> {
 #[derive(Debug)]
 enum Class {
     Never,
+    Any,
+    /// The digits of one place of a numeric range.
+    Digits(char, char),
     Re(regex::Regex),
 }
 
@@ -390,6 +394,8 @@ impl Class {
     fn test(&self, c: char) -> bool {
         match self {
             Class::Never => false,
+            Class::Any => true,
+            Class::Digits(lo, hi) => (*lo..=*hi).contains(&c),
             Class::Re(re) => re.is_match(c.encode_utf8(&mut [0; 4])),
         }
     }
@@ -412,12 +418,12 @@ const POSIX_CLASSES: [(&str, &str, bool); 14] = [
     ("[:xdigit:]", r"A-Fa-f0-9", false),
 ];
 
-/// Escapes a char for a class: as JS does (`[ ] \ -`), and `& ~`, which Rust's class syntax
+/// Escapes a char for a class: as JS does (`[ ] \ ^ -`), and `& ~`, which Rust's class syntax
 /// reads as set operations when doubled.
 fn class_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if matches!(c, '[' | ']' | '\\' | '-' | '&' | '~') {
+        if matches!(c, '[' | ']' | '\\' | '^' | '-' | '&' | '~') {
             out.push('\\');
         }
         out.push(c);
@@ -436,6 +442,7 @@ fn parse_class(glob: &[char], pos: usize, nocase: bool) -> (Class, usize) {
     let mut negate = false;
     let mut end_pos = pos;
     let mut range_start: Option<char> = None;
+    let mut invalid = false;
     'outer: while i < glob.len() {
         let c = glob[i];
         if (c == '!' || c == '^') && i == pos + 1 {
@@ -457,9 +464,8 @@ fn parse_class(glob: &[char], pos: usize, nocase: bool) -> (Class, usize) {
             for (name, unicode, negated) in POSIX_CLASSES {
                 let name: Vec<char> = name.chars().collect();
                 if glob[i..].starts_with(&name) {
-                    if range_start.is_some() {
-                        return (Class::Never, glob.len() - pos);
-                    }
+                    // `[a-[:alpha:]]` matches nothing.
+                    invalid |= range_start.is_some();
                     i += name.len();
                     if negated {
                         negs.push(unicode);
@@ -496,8 +502,10 @@ fn parse_class(glob: &[char], pos: usize, nocase: bool) -> (Class, usize) {
     if end_pos < i {
         return (Class::Never, 0);
     }
-    if ranges.is_empty() && negs.is_empty() {
-        return (Class::Never, glob.len() - pos);
+    // Ranges in reverse order are left out. When nothing is left, the class matches nothing, or
+    // anything when it is negated.
+    if invalid || (ranges.is_empty() && negs.is_empty()) {
+        return (if negate && !invalid { Class::Any } else { Class::Never }, end_pos - pos);
     }
     let sranges = format!("[{}{}]", if negate { "^" } else { "" }, ranges.join(""));
     let snegs = format!("[{}{}]", if negate { "" } else { "^" }, negs.join(""));
@@ -522,9 +530,11 @@ enum Tok {
     Close,
     Star,
     Any,
+    /// A numeric range, as the alternatives that match its numbers.
+    Range(Vec<Vec<Item>>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Item {
     Lit(char),
     Class(Arc<Class>),
@@ -533,11 +543,23 @@ enum Item {
     Ext(char, Vec<Vec<Item>>),
 }
 
-fn tokenize(p: &[char], nocase: bool, noext: bool) -> Vec<Tok> {
+fn tokenize(p: &[char], nocase: bool, noext: bool, range_mark: Option<char>) -> Vec<Tok> {
     let mut toks = Vec::new();
     let mut i = 0;
     while i < p.len() {
         let c = p[i];
+        if let Some(mark) = range_mark {
+            // A `\` in front of a range would escape its first char only.
+            let start = i + usize::from(c == '\\') + 1;
+            if p.get(start - 1) == Some(&mark)
+                && let Some(len) = p[start..].iter().position(|&c| c == mark)
+            {
+                let range: String = p[start..start + len].iter().collect();
+                toks.push(Tok::Range(numeric_range(&range)));
+                i = start + len + 1;
+                continue;
+            }
+        }
         if c == '\\' {
             // A trailing `\` is a literal `\`.
             toks.push(Tok::Lit(p.get(i + 1).copied().unwrap_or('\\')));
@@ -567,6 +589,79 @@ fn tokenize(p: &[char], nocase: bool, noext: bool) -> Vec<Tok> {
         i += 1;
     }
     toks
+}
+
+/// The strings of digits from `lo` to `hi`, which have the same length, as a few sequences of
+/// digit classes (`fixed` of JS): `17` to `42` are `1[7-9]`, `[2-3][0-9]` and `4[0-2]`.
+fn digit_sequences(lo: &[char], hi: &[char]) -> Vec<Vec<Item>> {
+    let digits = |lo: char, hi: char| match lo == hi {
+        true => Item::Lit(lo),
+        false => Item::Class(Arc::new(Class::Digits(lo, hi))),
+    };
+    let equal = lo.iter().zip(hi).take_while(|(lo, hi)| lo == hi).count();
+    let head = |first: Item, rest: Vec<Vec<Item>>| {
+        let head: Vec<Item> = lo[..equal].iter().map(|&c| Item::Lit(c)).chain([first]).collect();
+        rest.into_iter().map(move |rest| head.iter().cloned().chain(rest).collect())
+    };
+    if equal == lo.len() {
+        return vec![lo.iter().map(|&c| Item::Lit(c)).collect()];
+    }
+    let (mut first, mut last) = (lo[equal], hi[equal]);
+    let (lo_rest, hi_rest) = (&lo[equal + 1..], &hi[equal + 1..]);
+    let (zeros, nines) = (vec!['0'; lo_rest.len()], vec!['9'; lo_rest.len()]);
+    let mut out = Vec::new();
+    if lo_rest != zeros {
+        out.extend(head(Item::Lit(first), digit_sequences(lo_rest, &nines)));
+        first = (first as u8 + 1) as char;
+    }
+    let mut tail = Vec::new();
+    if hi_rest != nines {
+        tail.extend(head(Item::Lit(last), digit_sequences(&zeros, hi_rest)));
+        last = (last as u8 - 1) as char;
+    }
+    if first <= last {
+        out.extend(head(digits(first, last), vec![lo_rest.iter().map(|_| digits('0', '9')).collect()]));
+    }
+    out.extend(tail);
+    out
+}
+
+/// The numbers from `lo` to `hi` (neither negative), with leading zeros up to `width`.
+fn number_sequences(lo: i64, hi: i64, width: usize) -> Vec<Vec<Item>> {
+    let chars = |n: i64| format!("{n:0width$}").chars().collect::<Vec<char>>();
+    let mut out = Vec::new();
+    let mut lo = lo;
+    loop {
+        // Up to the last number with as many digits as `lo`.
+        let first = chars(lo);
+        let end = 10_i64.checked_pow(first.len() as u32).map_or(hi, |next| hi.min(next - 1));
+        out.extend(digit_sequences(&first, &chars(end)));
+        if end == hi {
+            return out;
+        }
+        lo = end + 1;
+    }
+}
+
+/// `numericRange` of JS: the alternatives that match the numbers that `{lo..hi}` expands to.
+fn numeric_range(range: &str) -> Vec<Vec<Item>> {
+    let (lo_text, hi_text) = range.split_once("..").expect("a marked range has two ends");
+    let (lo, hi) = (numeric(lo_text), numeric(hi_text));
+    let (lo, hi) = (lo.min(hi), lo.max(hi));
+    // A leading zero pads every number to the longer end, the `-` of a negative one included.
+    let padded = is_padded(lo_text) || is_padded(hi_text);
+    let width = if padded { lo_text.len().max(hi_text.len()) } else { 0 };
+    let mut out = Vec::new();
+    if lo < 0 {
+        for mut number in number_sequences((-hi).max(1), -lo, width.saturating_sub(1)) {
+            number.insert(0, Item::Lit('-'));
+            out.push(number);
+        }
+    }
+    if hi >= 0 {
+        out.extend(number_sequences(lo.max(0), hi, width));
+    }
+    out
 }
 
 /// The close token of each open token.
@@ -613,6 +708,7 @@ fn build(toks: &[Tok], pairs: &HashMap<usize, usize>, start: usize, end: usize, 
             Tok::Class(class) => seq.push(Item::Class(class.clone())),
             Tok::Star => seq.push(Item::Star),
             Tok::Any => seq.push(Item::Any),
+            Tok::Range(alts) => seq.push(Item::Ext('@', alts.clone())),
         }
         i += 1;
     }
@@ -734,8 +830,6 @@ impl Building {
 struct Sim<'a> {
     nodes: &'a [Node],
     nocase: bool,
-    /// The string is `.` or `..`, which only literal dots match.
-    dots: bool,
     /// The string starts with `.`, which a wildcard does not match.
     dot_start: bool,
 }
@@ -744,7 +838,7 @@ impl Sim<'_> {
     /// Wildcards do not match a leading dot. In a negated sub-pattern this does not apply,
     /// because the negation itself cannot match a leading dot.
     fn restricted(&self, i: usize, top: bool) -> bool {
-        top && (self.dots || (self.dot_start && i == 0))
+        top && self.dot_start && i == 0
     }
 
     fn add(&self, b: &mut Building, node: usize, i: usize, top: bool) {
@@ -797,7 +891,12 @@ impl Sim<'_> {
     }
 
     fn lit_match(&self, l: char, c: char) -> bool {
-        c == l || (self.nocase && (c.to_lowercase().eq(l.to_lowercase()) || c.to_uppercase().eq(l.to_uppercase())))
+        // The dotless `ı` has the upper case of `i`, but folds to neither.
+        c == l
+            || (self.nocase
+                && l != 'ı'
+                && c != 'ı'
+                && (c.to_lowercase().eq(l.to_lowercase()) || c.to_uppercase().eq(l.to_uppercase())))
     }
 
     /// The threads after char `c` at index `i`.
@@ -838,12 +937,12 @@ struct PortionMatcher {
 }
 
 impl PortionMatcher {
-    fn new(pattern: &str, nocase: bool) -> Self {
+    fn new(pattern: &str, nocase: bool, range_mark: Option<char>) -> Self {
         let chars: Vec<char> = pattern.chars().collect();
         // A pattern that is only an empty extglob is literal, except for `!()`, which matches any
         // non-empty string.
         let literal = chars.len() == 3 && "?*+@".contains(chars[0]) && chars[1] == '(' && chars[2] == ')';
-        let toks = tokenize(&chars, nocase, literal);
+        let toks = tokenize(&chars, nocase, literal, range_mark);
         let alts = build(&toks, &pair(&toks), 0, toks.len(), true);
         let mut graph = Graph { nodes: vec![Node::Match] };
         let start = graph.seq(&alts[0], MATCH);
@@ -851,8 +950,11 @@ impl PortionMatcher {
     }
 
     fn test(&self, s: &str) -> bool {
-        let dots = s == "." || s == "..";
-        let sim = Sim { nodes: &self.nodes, nocase: self.nocase, dots, dot_start: !dots && s.starts_with('.') };
+        // Only these portions themselves match `.` and `..` (see [`Portion::Dots`]).
+        if is_dots(s) {
+            return false;
+        }
+        let sim = Sim { nodes: &self.nodes, nocase: self.nocase, dot_start: s.starts_with('.') };
         let mut b = Building::default();
         sim.add(&mut b, self.start, 0, true);
         let mut state = b.done();
@@ -876,6 +978,8 @@ enum Portion {
     Globstar,
     /// An empty portion, as before a leading or after a trailing `/`.
     Empty,
+    /// `.` or `..`.
+    Dots(&'static str),
     Matcher(PortionMatcher),
 }
 
@@ -884,6 +988,7 @@ impl Portion {
         match self {
             Portion::Globstar => false,
             Portion::Empty => f.is_empty(),
+            Portion::Dots(dots) => f == *dots,
             Portion::Matcher(m) => !f.is_empty() && m.test(f),
         }
     }
@@ -903,6 +1008,74 @@ enum Kind {
 pub struct Minimatch {
     negate: bool,
     kind: Kind,
+}
+
+fn is_dots(s: &str) -> bool {
+    s == "." || s == ".."
+}
+
+/// `.` and `..` without the backslashes that may escape their dots.
+fn unescape_dots(part: &str) -> &str {
+    match part {
+        r"\." => ".",
+        r"\.\." | r"\.." | r".\." => "..",
+        part => part,
+    }
+}
+
+/// `{lo..hi}` of this many numbers or more is matched as a range rather than expanded.
+const RANGE_MIN: u64 = 100;
+/// `Number.MAX_SAFE_INTEGER` of JS.
+const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
+
+/// `#expandBraces` of minimatch: the brace expansion of `pattern`, in which its large numeric
+/// ranges are kept as `<mark>lo..hi<mark>`, with that mark. They are expanded too where a range
+/// cannot be matched in place: after a `[`, or in an extglob that repeats or negates it.
+fn expand_braces(pattern: &str) -> (Vec<String>, Option<char>) {
+    static RANGE: LazyLock<regex::Regex> =
+        LazyLock::new(|| regex::Regex::new(r"\{(-?[0-9]+)\.\.(-?[0-9]+)\}").expect("valid regex"));
+    let Some(mark) = ('\u{e000}'..='\u{f8ff}').find(|mark| !pattern.contains(*mark)) else {
+        return (brace_expand(pattern), None);
+    };
+    let marked = RANGE.replace_all(pattern, |range: &regex::Captures<'_>| {
+        let safe = |n: &str| n.parse::<i64>().ok().filter(|n| n.unsigned_abs() <= MAX_SAFE_INTEGER);
+        let escaped = pattern[..range.get_match().start()].ends_with(['\\', '$']);
+        match (safe(&range[1]), safe(&range[2])) {
+            (Some(lo), Some(hi)) if !escaped && lo.abs_diff(hi) + 1 >= RANGE_MIN => {
+                format!("{mark}{}..{}{mark}", &range[1], &range[2])
+            }
+            _ => range[0].to_owned(),
+        }
+    });
+    if matches!(marked, Cow::Borrowed(_)) || !marked.contains(mark) {
+        return (brace_expand(pattern), None);
+    }
+    let globs = brace_expand(&marked);
+    let in_place = globs.iter().flat_map(|glob| glob.split('/')).all(|portion| {
+        let class = portion.find('[').is_some_and(|class| portion.rfind(mark).is_some_and(|range| class < range));
+        !class && !is_repeated_or_negated(portion, mark)
+    });
+    if in_place { (globs, Some(mark)) } else { (brace_expand(pattern), None) }
+}
+
+/// `inRepeatOrNegExt`: whether a marked range is in a `*(...)`, `+(...)` or `!(...)`.
+fn is_repeated_or_negated(portion: &str, mark: char) -> bool {
+    let mut stack = Vec::new();
+    let mut chars = portion.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if c == mark {
+            if stack.iter().any(|kind| !matches!(kind, '@' | '?')) {
+                return true;
+            }
+        } else if "!?+*@".contains(c) && chars.next_if_eq(&'(').is_some() {
+            stack.push(c);
+        } else if c == ')' {
+            stack.pop();
+        }
+    }
+    false
 }
 
 /// Splits on runs of `/`, as `split(/\/+/)` does in JS.
@@ -960,21 +1133,22 @@ impl Minimatch {
         let negate = bangs % 2 == 1;
         let pattern = &pattern[bangs..];
 
-        let mut globs: Vec<String> = Vec::new();
-        for glob in brace_expand(pattern) {
-            if !globs.contains(&glob) {
-                globs.push(glob);
-            }
+        let (mut globs, range_mark) = expand_braces(pattern);
+        if globs.len() > 1 {
+            let mut seen = HashSet::new();
+            globs.retain(|glob| seen.insert(glob.clone()));
         }
         let rows = globs
             .iter()
             .map(|glob| {
-                level_one_optimize(slash_split(glob))
+                level_one_optimize(slash_split(glob).into_iter().map(unescape_dots).collect())
                     .into_iter()
                     .map(|part| match part {
                         "**" => Portion::Globstar,
                         "" => Portion::Empty,
-                        part => Portion::Matcher(PortionMatcher::new(part, nocase)),
+                        "." => Portion::Dots("."),
+                        ".." => Portion::Dots(".."),
+                        part => Portion::Matcher(PortionMatcher::new(part, nocase, range_mark)),
                     })
                     .collect()
             })
@@ -1059,7 +1233,7 @@ mod tests {
 
     #[test]
     fn portions_as_in_js() {
-        let m = |p: &str, s: &str| PortionMatcher::new(p, true).test(s);
+        let m = |p: &str, s: &str| PortionMatcher::new(p, true, None).test(s);
         assert!(m("*.js", "a.js"));
         assert!(!m("*.js", ".a.js"));
         assert!(m(".*", ".a"));
@@ -1075,5 +1249,49 @@ mod tests {
         assert!(m("[!a-c]", "d"));
         assert!(m("!()", "x"));
         assert!(m("@()", "@()"));
+    }
+
+    /// The results of `new Minimatch(glob, { nocase: true }).match(url)` in Node.
+    #[test]
+    fn rare_forms_as_in_js() {
+        for (glob, url, expected) in [
+            ("@([z-a]|b)", "b", true),
+            ("[z-a]b", "b", false),
+            ("[!z-a]", "x", true),
+            ("[!z-a]b", "xb", true),
+            ("[\\^a]", "^", true),
+            ("[\\^a]", "b", false),
+            ("a/@(.)", "a/.", false),
+            ("a/.?(b)", "a/.", false),
+            ("a/.*", "a/..", false),
+            ("a/.", "a/.", true),
+            ("a/\\.", "a/.", true),
+            ("x/b/\\.\\./a", "x/a", true),
+            ("\u{131}", "I", false),
+            ("a{1..200000}", "a150000", true),
+            ("a{1..200000}", "a200001", false),
+            ("a{1..200000}", "a0150", false),
+            ("a{200..1}b", "a200b", true),
+            ("a{-150..3}", "a-149", true),
+            ("a{-150..3}", "a-151", false),
+            ("a{0001..1000}", "a0042", true),
+            ("a{0001..1000}", "a42", false),
+            ("{a,b{1..500}}/*", "b77/x", true),
+            // Expanded, as in JS: the other 199 globs match.
+            ("b/!(a{1..200})", "b/a7", true),
+            ("b/!(a{1..200})", "b/a201", true),
+            ("\\{1..200}", "{1..200}", true),
+            ("[{1..200}]", "x", false),
+        ] {
+            assert_eq!(Minimatch::new(glob, true).is_match(url), expected, "{glob} on {url}");
+        }
+    }
+
+    /// A numeric range is matched, not expanded: this would be 10^12 globs.
+    #[test]
+    fn large_numeric_ranges_compile() {
+        let glob = Minimatch::new("a{1..1000000}/b{1..1000000}", true);
+        assert!(glob.is_match("a999999/b1000000"));
+        assert!(!glob.is_match("a1000001/b1"));
     }
 }
